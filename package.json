@@ -58,7 +58,7 @@
     "@types/compression": "^1.8.1",
     "@types/cors": "^2.8.17",
     "@types/express": "^5.0.6",
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.11",
     "@types/pg": "^8.23.1",
     "eslint": "^10.15.0",
     "globals": "^17.14.0",
