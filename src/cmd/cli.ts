@@ -51,6 +51,8 @@ import {
   listMandateCharges,
   planTokensByIds,
 } from "../lib/queries.ts";
+import { exportMerchant } from "../lib/merchant-export.ts";
+import { addressSchema } from "../routes/validate.ts";
 import { Indexer } from "../indexer.ts";
 import { Keeper } from "../keeper.ts";
 import { MAX_LIMIT } from "../routes/helpers.ts";
@@ -300,6 +302,27 @@ const COMMAND_LIST: CommandSpec[] = [
       "Writes a transactionally consistent snapshot of the database to",
       "`<path>` using SQLite's VACUUM INTO. The running service keeps serving",
       "requests while the backup is taken.",
+    ],
+  },
+  {
+    name: "export",
+    summary: "Write a merchant's plans, mandates, charges and analytics as one JSON document",
+    usage: "export --merchant <address>",
+    positionals: [],
+    options: [
+      {
+        name: "merchant",
+        value: true,
+        placeholder: "<address>",
+        description: "The merchant whose state is exported (required)",
+      },
+    ],
+    notes: [
+      "Writes one JSON document to stdout (redirect it to a file). Tables are",
+      "read in pages and written row by row, so a large merchant is streamed",
+      "rather than held in memory. The top-level schema and schemaVersion",
+      "identify the format for a future import. Errors go to stderr, and the",
+      "output is JSON whether or not --json is given.",
     ],
   },
   {
@@ -1460,6 +1483,29 @@ async function backupCommand(context: CommandContext): Promise<number> {
   }
 }
 
+/** The export command: stream one merchant's state as a single JSON document. */
+async function exportCommand(context: CommandContext): Promise<number> {
+  const { deps, args, write } = context;
+  const merchant = optionValue(args.options, "merchant");
+  if (merchant === undefined) throw new CliError("--merchant <address> is required");
+  if (!addressSchema.safeParse(merchant).success) {
+    throw new CliError("--merchant must be a Stellar address (a G... account or a C... contract)");
+  }
+  const openDb = deps.openDb ?? openDatabase;
+  const db = openDb(databasePath(context.network, args.options));
+  try {
+    const lines = exportMerchant(asStorage(db), {
+      merchant,
+      network: context.network.name,
+      exportedAt: new Date(context.now * 1000),
+    });
+    for await (const line of lines) write(line);
+    return 0;
+  } finally {
+    db.close();
+  }
+}
+
 /** Show applied and pending database migrations for the configured store. */
 async function migrationsCommand(context: CommandContext): Promise<number> {
   const { deps, args, write } = context;
@@ -1504,6 +1550,8 @@ async function runCommand(context: CommandContext): Promise<number> {
       return reindexCommand(context);
     case "backup":
       return backupCommand(context);
+    case "export":
+      return exportCommand(context);
     case "migrations":
       return migrationsCommand(context);
     default:

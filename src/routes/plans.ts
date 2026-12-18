@@ -8,13 +8,11 @@ import {
   merchantNamesByAddress,
 } from "../lib/queries.ts";
 import type { TokenMetadataService } from "../lib/tokens.ts";
-import { encodeCursor, limitOf, tokenFields } from "./helpers.ts";
+import { nextCursorOf, tokenFields, withPagination } from "./helpers.ts";
 import { sendApiError } from "./errors.ts";
 import {
   addressSchema,
-  cursorSchema,
   idSchema,
-  limitSchema,
   present,
   queryOnly,
   validate,
@@ -50,7 +48,7 @@ export function plansRouter(db: Storage, tokens: TokenMetadataService): Router {
     );
   };
 
-  r.get("/plans", queryOnly("merchant", "q", "cursor", "limit", "sort"), async (req, res) => {
+  r.get("/plans", queryOnly("merchant", "q", "cursor", "limit", "sort"), withPagination(async (req, res, paging) => {
     const merchant = validate(
       req,
       res,
@@ -67,16 +65,6 @@ export function plansRouter(db: Storage, tokens: TokenMetadataService): Router {
       present(req.query.q),
     );
     if (!q.ok) return;
-    const cursor = validate(
-      req,
-      res,
-      "cursor",
-      cursorSchema.optional(),
-      present(req.query.cursor),
-    );
-    if (!cursor.ok) return;
-    const limit = validate(req, res, "limit", limitSchema.optional(), present(req.query.limit));
-    if (!limit.ok) return;
     const sort = validate(req, res, "sort", planSortSchema.optional(), present(req.query.sort));
     if (!sort.ok) return;
 
@@ -84,7 +72,7 @@ export function plansRouter(db: Storage, tokens: TokenMetadataService): Router {
     // a position in the newest-first order, which this ranking does not have,
     // so combining the two is refused rather than silently ignored.
     if (sort.value === "subscribers") {
-      if (cursor.value !== undefined) {
+      if (paging.cursor !== undefined) {
         sendApiError(res, req, 400, "invalid_request", undefined, [
           { path: "cursor", message: "is not supported with sort=subscribers" },
         ]);
@@ -93,7 +81,7 @@ export function plansRouter(db: Storage, tokens: TokenMetadataService): Router {
       const rows = await listPlansBySubscribers(db, {
         merchant: merchant.value,
         q: q.value,
-        limit: limitOf(limit.value),
+        limit: paging.limit,
       });
       const body: PlanPage = { plans: await enrich(rows), nextCursor: null };
       res.json(body);
@@ -103,15 +91,15 @@ export function plansRouter(db: Storage, tokens: TokenMetadataService): Router {
     const page = await listPlans(db, {
       merchant: merchant.value,
       q: q.value,
-      cursor: cursor.value,
-      limit: limitOf(limit.value),
+      cursor: paging.cursor,
+      limit: paging.limit,
     });
     const body: PlanPage = {
       plans: await enrich(page.rows),
-      nextCursor: page.nextCursorId === null ? null : encodeCursor(page.nextCursorId),
+      nextCursor: nextCursorOf(page.nextCursorId),
     };
     res.json(body);
-  });
+  }));
 
   r.get("/plans/:id", queryOnly(), async (req, res) => {
     const id = validate(req, res, "id", idSchema, req.params.id);

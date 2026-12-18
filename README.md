@@ -189,6 +189,7 @@ written through the same code, so it cannot drift from what the service does.
 | `due` | The mandates that are due for charging, each with the `funded` flag the last indexed vault balance gives |
 | `charge <id>` | Trigger a charge for one mandate, through the keeper |
 | `reindex` | Rebuild the projection from a ledger |
+| `export --merchant <address>` | One merchant's profile, plans, mandates, charges and churn log as a single JSON document on stdout, streamed in pages; carries `schema` and `schemaVersion` |
 
 Every command has its own help:
 
@@ -584,7 +585,7 @@ unversioned `/api/<network>/...` paths remain as aliases.
 | `GET` | `/api/plans?merchant=&limit=&sort=` | Published plans, each with its merchant's self-declared `merchantName` and distinct `activeSubscribers`; `sort=subscribers` ranks them by that maintained count (ties by plan id) |
 | `GET` | `/api/plans/:id` | One plan |
 | `GET` | `/api/plans/:id/stats` | Per-plan statistics: active and total mandates, cancellations, total collected, average charges per mandate, average and median lifetime value per subscriber net of fee |
-| `GET` | `/api/mandates?ids=&subscriber=&merchant=&status=` | Mandates |
+| `GET` | `/api/mandates?ids=&subscriber=&merchant=&status=&cursor=&limit=` | Mandates, newest first; `subscriber` is served by an index, and adding `merchant` scopes a subscriber's mandates to one merchant |
 | `GET` | `/api/mandates/:id` | One mandate |
 | `GET` | `/api/mandates/:id/charges?from=&to=` | Settlement history, optionally bounded by ledger close time |
 | `GET` | `/api/mandates/:id/attempts?limit=` | The keeper's charge attempts over the last 90 days, newest first: result (`settled`, `failed`, `skipped`), error code, tx hash, vault shortfall, failure streak and next retry |

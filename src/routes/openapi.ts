@@ -469,7 +469,9 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         tags: ["mandates"],
         summary: "List mandates",
         description:
-          "Mandates, newest first. The filters can be combined; an empty value means \"no filter\".",
+          "Mandates, newest first. The filters can be combined; an empty value means \"no filter\". " +
+          "`subscriber` is served by an index. To list one subscriber's mandates with a merchant, " +
+          "pass both `subscriber` and `merchant`.",
         operationId: `listMandates${operationSuffix(root)}`,
         parameters: [
           {
