@@ -53,6 +53,9 @@ route is never removed in the release that deprecates it.
 Nothing is deprecated today: there are no `Deprecation` or `Sunset` headers in
 any response, and no `deprecated: true` in the OpenAPI document.
 
+When a v2 ships, the breaking changes are listed in
+[docs/MIGRATION_V2.md](docs/MIGRATION_V2.md).
+
 ## Since 0.2.0 (unreleased)
 
 Compiled from the `[Unreleased]` section of [CHANGELOG.md](CHANGELOG.md); the
