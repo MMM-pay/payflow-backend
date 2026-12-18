@@ -109,6 +109,7 @@ const ROUTES: RouteSpec[] = [
   { file: "subscriber_summary", method: "GET", path: `/api/subscribers/${SUBSCRIBER}/summary`, status: 200 },
   { file: "subscriber_upcoming", method: "GET", path: `/api/subscribers/${SUBSCRIBER}/upcoming`, status: 200 },
   { file: "stats", method: "GET", path: "/api/stats", status: 200 },
+  { file: "webhook_events", method: "GET", path: "/api/webhooks/events", status: 200 },
   { file: "error_plan_not_found", method: "GET", path: "/api/plans/9999", status: 404 },
   { file: "error_mandate_not_found", method: "GET", path: "/api/mandates/9999", status: 404 },
   { file: "error_invalid_ids", method: "GET", path: "/api/mandates?ids=1,nope", status: 400 },

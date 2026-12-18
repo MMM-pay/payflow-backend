@@ -355,6 +355,20 @@ All notable changes to payflow-backend. The format follows
   model, the controls in place, and fifteen known risks with the code they
   live in and what contains them. It is linked from the README and
   SECURITY.md.
+- **Webhook event catalogue (#481).** `GET /api/webhooks/events` lists every
+  event type a delivery can carry (`charged`, `charge.failing`,
+  `charge.recovered`, `ping`) with a JSON Schema draft-07 for its body.
+- **A subscriber's next three charges (#483).**
+  `GET /api/subscribers/:address/upcoming-charges` returns
+  `{mandate_id, plan_name, amount, token, expected_at}` across all active
+  mandates, soonest first.
+- **Protocol health on `/api/stats` (#484).** The existing response gained
+  `total_active_mandates`, `total_volume_usd_30d`, `total_merchants` and
+  `indexed_through_ledger`, and is now cached for one minute. The USD figure
+  sums tokens at par; there is no price feed.
+- **`check` CLI command (#487).** `npm run cli -- check [--api <url>] [--json]`
+  exits 0 when the API, database and Soroban RPC are all reachable, else 1.
+
 
 ### Changed
 

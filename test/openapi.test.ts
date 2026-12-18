@@ -218,6 +218,8 @@ describe("the OpenAPI document", () => {
       "/api/merchants/{address}/forecast",
       "/api/subscribers/{address}/summary",
       "/api/subscribers/{address}/upcoming",
+      "/api/subscribers/{address}/upcoming-charges",
+      "/api/webhooks/events",
       "/api/vault/{address}",
       "/api/vault/{address}/events",
       "/api/tokens/{id}",

@@ -4,6 +4,7 @@ import {
   getSubscriberExport,
   getSubscriberSummary,
   listSubscriberChargesAfter,
+  listSubscriberUpcomingChargeMandates,
   listSubscriberUpcomingMandates,
   type ChargeKey,
 } from "../lib/queries.ts";
@@ -16,7 +17,11 @@ import {
   validate,
 } from "./validate.ts";
 import { tokenUnits } from "./merchants.ts";
-import type { UpcomingCharge, UpcomingChargesResponse } from "./types.ts";
+import type {
+  SubscriberUpcomingCharge,
+  UpcomingCharge,
+  UpcomingChargesResponse,
+} from "./types.ts";
 import { sendApiError } from "./errors.ts";
 import { sessionOf, type Sep10Auth } from "./auth.ts";
 
@@ -24,6 +29,8 @@ const DAY_S = 86_400;
 const DEFAULT_FORECAST_DAYS = 30;
 const MAX_FORECAST_DAYS = 365;
 const MAX_UPCOMING_PER_MANDATE = 400;
+/** Charges `upcoming-charges` lists. */
+export const UPCOMING_CHARGES_COUNT = 3;
 /** Rows read per query while streaming the charges CSV. */
 const CSV_PAGE = 500;
 const CSV_HEADER = "date,merchant,plan,amount,fee,tx_hash";
@@ -181,6 +188,43 @@ export function subscribersRouter(db: Storage, auth?: Sep10Auth): Router {
       ],
     };
     res.json(body);
+  });
+
+  /**
+   * `GET /subscribers/:address/upcoming-charges`: the subscriber's next three
+   * charges across every active mandate, soonest first.
+   *
+   * Uses the scheduling rule of `/upcoming`. The projection stores each
+   * mandate's `next_charge` as unix seconds already (the indexer converts the
+   * contract's value when it applies the event), so no ledger-to-time
+   * conversion happens here. A mandate already due is listed at the current
+   * time; later occurrences step by `period` and stop at the mandate's
+   * remaining `max_charges`.
+   */
+  r.get("/subscribers/:address/upcoming-charges", queryOnly(), async (req, res) => {
+    const address = validate(req, res, "address", addressSchema, req.params.address);
+    if (!address.ok) return;
+
+    const now = Math.floor(Date.now() / 1000);
+    const mandates = await listSubscriberUpcomingChargeMandates(db, address.value);
+    const upcoming: SubscriberUpcomingCharge[] = [];
+    for (const m of mandates) {
+      const remaining = m.max_charges > 0 ? Math.max(0, m.max_charges - m.charges_made) : Infinity;
+      const count = Math.min(remaining, UPCOMING_CHARGES_COUNT);
+      let at = Math.max(m.next_charge, now);
+      for (let i = 0; i < count; i += 1) {
+        upcoming.push({
+          mandate_id: m.id,
+          plan_name: m.plan_name ?? "",
+          amount: m.amount,
+          token: m.token ?? "",
+          expected_at: at,
+        });
+        at += m.period;
+      }
+    }
+    upcoming.sort((a, b) => a.expected_at - b.expected_at || a.mandate_id - b.mandate_id);
+    res.json(upcoming.slice(0, UPCOMING_CHARGES_COUNT));
   });
 
   /**

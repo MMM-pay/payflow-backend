@@ -185,6 +185,7 @@ written through the same code, so it cannot drift from what the service does.
 |---|---|
 | `status` | The indexer's and the API's health for a network: cursor, lag, counts, due mandates, keeper channels |
 | `doctor` | One line per check — environment, keeper key, database reachability, RPC connectivity and projection lag |
+| `check` | Whether the API, database and Soroban RPC are reachable; exit 0 or 1, `--json` for machines. `--api <url>` sets the API to probe (default `http://127.0.0.1:$PORT`), so an init container can point it at the service |
 | `mandate <id>` | One mandate, its plan, its token and the charges it has settled |
 | `due` | The mandates that are due for charging, each with the `funded` flag the last indexed vault balance gives |
 | `charge <id>` | Trigger a charge for one mandate, through the keeper |
@@ -612,7 +613,9 @@ unversioned `/api/<network>/...` paths remain as aliases.
 | `GET` | `/api/subscribers/:address/summary` | Mandates and total paid |
 | `GET` | `/api/subscribers/:address/charges.csv?from=&to=` | CSV of the subscriber's payments: date, merchant, plan, amount, fee and tx hash |
 | `GET` | `/api/subscribers/:address/upcoming?days=30` | Charges due over the next N days, with projected times |
-| `GET` | `/api/stats` | Protocol totals, charge volume, fees and last indexed ledger |
+| `GET` | `/api/subscribers/:address/upcoming-charges` | The next three charges across all active mandates: `mandate_id`, `plan_name`, `amount`, `token`, `expected_at` (unix seconds) |
+| `GET` | `/api/webhooks/events` | Every webhook event type with the JSON Schema (draft-07) of its delivery body |
+| `GET` | `/api/stats` | Protocol totals, charge volume, fees and last indexed ledger, plus `total_active_mandates`, `total_volume_usd_30d` (tokens summed at par, no price feed), `total_merchants` and `indexed_through_ledger`; cached for one minute |
 
 Merchant webhook preferences default to all supported events:
 `charged`, `charge.failing` and `charge.recovered`. `PUT
@@ -1139,7 +1142,8 @@ try {
 Every endpoint is covered: `health`, `plans`, `plan`, `planStats`, `mandates`,
 `mandate`, `charges`, `chargeAttempts`, `due`, `merchantSummary`,
 `merchantForecast`, `merchantSubscribers`, `merchantChurn`, `merchantRevenue`,
-`subscriberSummary`, `subscriberUpcoming`, `stats`, `protocol`, `vault`,
+`subscriberSummary`, `subscriberUpcoming`, `subscriberUpcomingCharges`,
+`webhookEvents`, `stats`, `protocol`, `vault`,
 `vaultEvents`, and `keeper`.
 The client calls the versioned `/api/v1` paths; `health` stays at the service
 root.

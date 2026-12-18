@@ -716,6 +716,23 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         },
       },
     },
+    [p("/webhooks/events")]: {
+      get: {
+        tags: ["webhooks"],
+        summary: "The webhook event catalogue",
+        description:
+          "Every event type a webhook can receive, with the JSON Schema (draft-07) of its delivery body. Public and static; an SDK generator can build typed event models from it. `subscribable` says whether the type can be listed in a webhook's `events`; `ping` is always delivered by `POST /webhooks/{id}/test` and is not.",
+        operationId: `listWebhookEvents${operationSuffix(root)}`,
+        responses: {
+          "200": {
+            description: "The event types and their schemas.",
+            content: {
+              "application/json": { schema: { $ref: "#/components/schemas/WebhookEvents" } },
+            },
+          },
+        },
+      },
+    },
     [p("/webhooks/{id}")]: {
       delete: {
         tags: ["webhooks"],
@@ -1273,6 +1290,30 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         },
       },
     },
+    [p("/subscribers/{address}/upcoming-charges")]: {
+      get: {
+        tags: ["subscribers"],
+        summary: "A subscriber's next three charges",
+        description:
+          "The next three charges across all of the subscriber's active mandates, soonest first. `expected_at` is unix seconds, read from the mandate's stored `next_charge` (the projection holds a timestamp, not a ledger number, so no ledger conversion is involved). A mandate that is already due is listed at the current time; later occurrences step by the mandate's period and stop at its remaining `max_charges`. An address with no active mandates gets an empty array.",
+        operationId: `getSubscriberUpcomingCharges${operationSuffix(root)}`,
+        parameters: [addressParameter()],
+        responses: {
+          "200": {
+            description: "At most three upcoming charges.",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "array",
+                  items: { $ref: "#/components/schemas/SubscriberUpcomingCharge" },
+                },
+              },
+            },
+          },
+          "400": invalidRequest(),
+        },
+      },
+    },
     [p("/subscribers/{address}/export")]: {
       get: {
         tags: ["subscribers"],
@@ -1411,7 +1452,7 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         tags: ["stats"],
         summary: "Protocol-wide totals",
         description:
-          "Counts of plans, mandates and charges, the gross volume over the last 24 hours and all time, the fees collected and the last indexed ledger.",
+          "Counts of plans, mandates and charges, the gross volume over the last 24 hours and all time, the fees collected and the last indexed ledger, plus `total_active_mandates`, `total_volume_usd_30d`, `total_merchants` and `indexed_through_ledger`. Public. The answer is cached for one minute, so it can trail the projection by up to that long.",
         operationId: `getStats${operationSuffix(root)}`,
         responses: {
           "200": {
@@ -2647,6 +2688,40 @@ function componentSchemas(): Record<string, SchemaObject> {
       },
       required: ["mandateId", "merchant", "amount", "at"],
     },
+    SubscriberUpcomingCharge: {
+      type: "object",
+      properties: {
+        mandate_id: { type: "integer" },
+        plan_name: { type: "string", description: "The plan's name; empty when it has none." },
+        amount: amount(),
+        token: { type: "string", description: "Token contract id." },
+        expected_at: { type: "integer", description: "When the charge is expected, in unix seconds." },
+      },
+      required: ["mandate_id", "plan_name", "amount", "token", "expected_at"],
+    },
+    WebhookEvents: {
+      type: "object",
+      properties: {
+        events: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              type: { type: "string", description: "The `event` value of a delivery body." },
+              description: { type: "string" },
+              subscribable: { type: "boolean" },
+              schema: {
+                type: "object",
+                additionalProperties: true,
+                description: "JSON Schema draft-07 for the delivery body.",
+              },
+            },
+            required: ["type", "description", "subscribable", "schema"],
+          },
+        },
+      },
+      required: ["events"],
+    },
     WebhookRegistrationRequest: {
       type: "object",
       properties: {
@@ -2937,6 +3012,14 @@ function componentSchemas(): Record<string, SchemaObject> {
         totalFees: amount(),
         activeMerchants: { type: "integer" },
         lastIndexedLedger: { type: "integer" },
+        total_active_mandates: { type: "integer", description: "Same figure as `activeMandates`." },
+        total_volume_usd_30d: {
+          type: "string",
+          description:
+            "Gross charge volume over the last 30 days, a decimal in token units with seven decimals. Tokens are summed at par: there is no price feed, so this is USD only when every token is a USD-pegged stablecoin.",
+        },
+        total_merchants: { type: "integer", description: "Distinct merchants that have created a plan." },
+        indexed_through_ledger: { type: "integer", description: "Same figure as `lastIndexedLedger`." },
       },
       required: [
         "plans",
@@ -2948,6 +3031,10 @@ function componentSchemas(): Record<string, SchemaObject> {
         "totalFees",
         "activeMerchants",
         "lastIndexedLedger",
+        "total_active_mandates",
+        "total_volume_usd_30d",
+        "total_merchants",
+        "indexed_through_ledger",
       ],
     },
     KeeperPass: {
