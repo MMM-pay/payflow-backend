@@ -58,6 +58,13 @@ export interface PlanRow extends TokenFields {
   merchantName?: string | null;
   /** The plan's self-declared payout address. */
   payoutAddress?: string | null;
+  /**
+   * Share of the keeper's charge attempts on this plan's mandates that settled
+   * over the last 30 days: settled / (settled + failed), between 0 and 1.
+   * Skipped attempts (an underfunded vault) count as neither. Null when the
+   * window holds no settled or failed attempt.
+   */
+  charge_success_rate_30d?: number | null;
 }
 
 /**
@@ -562,6 +569,22 @@ export interface MerchantRevenueResponse {
   buckets: RevenueBucket[];
   /** The same figures summed over every bucket in the report. */
   totals: Omit<RevenueBucket, "bucket">;
+}
+
+/** The sizes a volume series can be grouped by. */
+export type VolumeGranularity = "hour" | "day" | "week";
+
+/** One point of a merchant's per-token volume series. */
+export interface VolumePoint {
+  /**
+   * The start of the bucket, in UTC: `2025-01-15` for a day, the Monday's date
+   * (`2025-01-13`) for a week and `2025-01-15T09:00:00Z` for an hour.
+   */
+  date: string;
+  /** The token's contract id. */
+  token: string;
+  /** What was billed in the bucket (charge amount plus fee), token's smallest unit. */
+  volume: string;
 }
 
 export interface UpcomingCharge {

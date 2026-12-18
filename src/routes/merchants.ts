@@ -10,6 +10,7 @@ import {
   getMerchantChurn,
   getMerchantCohorts,
   getMerchantRevenue,
+  getMerchantVolume,
 } from "../lib/queries.ts";
 import { churnBucketSize } from "../lib/churn.ts";
 import { sendApiError } from "./errors.ts";
@@ -22,17 +23,21 @@ import type {
   MerchantSubscribersResponse,
   MerchantSummary,
   MerchantUnpaidResponse,
+  VolumePoint,
 } from "./types.ts";
 import {
   DEFAULT_REVENUE_BUCKETS,
   limitOf,
   MAX_CHURN_BUCKETS,
   MAX_REVENUE_BUCKETS,
+  MAX_VOLUME_POINTS,
 } from "./helpers.ts";
 import {
   addressSchema,
   bucketSchema,
+  contractIdSchema,
   daysSchema,
+  granularitySchema,
   limitSchema,
   present,
   queryOnly,
@@ -300,6 +305,60 @@ export function merchantsRouter(
     );
     res.json(body);
   });
+
+  /**
+   * `GET /merchants/:address/volume?token=&from=&to=&granularity=day`: how
+   * much of each token the merchant billed over time, as an array of
+   * `{ date, token, volume }`.
+   *
+   * `volume` is the gross amount (charge plus protocol fee) of the settled
+   * charges in the bucket, in the token's smallest unit. `granularity` is
+   * `hour`, `day` (the default) or `week`; the buckets are UTC calendar
+   * periods of the ledger close time. `token` keeps one token, `from` and
+   * `to` bound the range in unix seconds (half-open) and `limit` keeps the
+   * most recent points. Only buckets with charges appear.
+   */
+  r.get(
+    "/merchants/:address/volume",
+    queryOnly("token", "from", "to", "granularity", "limit"),
+    async (req, res) => {
+      const address = validate(req, res, "address", addressSchema, req.params.address);
+      if (!address.ok) return;
+      const token = validate(req, res, "token", contractIdSchema.optional(), present(req.query.token));
+      if (!token.ok) return;
+      const from = validate(req, res, "from", unixSecondsSchema.optional(), present(req.query.from));
+      if (!from.ok) return;
+      const to = validate(req, res, "to", unixSecondsSchema.optional(), present(req.query.to));
+      if (!to.ok) return;
+      const granularity = validate(
+        req,
+        res,
+        "granularity",
+        granularitySchema.optional(),
+        present(req.query.granularity),
+      );
+      if (!granularity.ok) return;
+      const limit = validate(req, res, "limit", limitSchema.optional(), present(req.query.limit));
+      if (!limit.ok) return;
+      if (from.value !== undefined && to.value !== undefined && to.value <= from.value) {
+        sendApiError(res, req, 400, "invalid_request", undefined, [
+          { path: "to", message: "must be after from" },
+        ]);
+        return;
+      }
+
+      const body: VolumePoint[] = await getMerchantVolume(
+        db,
+        address.value,
+        granularity.value ?? "day",
+        { token: token.value, from: from.value, to: to.value },
+        limit.value === undefined
+          ? MAX_VOLUME_POINTS
+          : Math.min(limit.value, MAX_VOLUME_POINTS),
+      );
+      res.json(body);
+    },
+  );
 
   /**
    * `GET /merchants/:address/charges.csv?from=&to=`: every settled charge

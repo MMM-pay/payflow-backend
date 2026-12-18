@@ -164,6 +164,28 @@ jobs:
       - run: npm ci
       - run: npm test
 
+  # Response-time SLO (#480): seeds a deterministic database, serves the real
+  # API from it and fails when the p99 of a key endpoint exceeds its limit in
+  # benchmarks/slo.json. The request count is fixed and requests do not
+  # overlap, so the result does not depend on how long the job runs.
+  perf:
+    name: perf
+    runs-on: ubuntu-latest
+    # Check the code out and read it. The report goes to the job summary.
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      - name: enforce the response-time SLO
+        env:
+          LOG_LEVEL: fatal
+        run: npm run perf
+
   # Fails on high and critical advisories in production dependencies. Dev
   # advisories do not fail the job, and Dependabot keeps both current.
   audit:

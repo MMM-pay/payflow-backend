@@ -17,7 +17,8 @@
       "tokenSymbol": null,
       "decimals": null,
       "open": true,
-      "merchantName": null
+      "merchantName": null,
+      "charge_success_rate_30d": null
     }
   ],
   "nextCursor": null
