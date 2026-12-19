@@ -116,6 +116,21 @@ describe("typed api client", () => {
     assert.equal(mandate.fee_bps, 100);
   });
 
+  test("looks up a batch of mandates", async () => {
+    const result = await client.batchMandates([1, 999]);
+    assert.equal(result.mandates["1"]?.id, 1);
+    assert.equal(result.errors["999"]?.code, "mandate_not_found");
+  });
+
+  test("batch mandate lookups surface API errors", async () => {
+    const ids = Array.from({ length: 51 }, (_, i) => i + 1);
+    await assert.rejects(() => client.batchMandates(ids), (err: unknown) => {
+      assert.ok(err instanceof PayflowApiError);
+      assert.equal(err.status, 400);
+      return true;
+    });
+  });
+
   test("fetches per-plan statistics", async () => {
     const stats = await client.planStats(1);
     assert.equal(stats.planId, 1);

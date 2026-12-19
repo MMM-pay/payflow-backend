@@ -62,3 +62,8 @@ export function decodeCursor(raw: string): number | null {
   }
   return null;
 }
+
+/** Encode a charge-history cursor: the (ledger, tx_hash) keyset position. */
+export function encodeChargeCursor(cursor: { ledger: number; txHash: string }): string {
+  return Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url");
+}
