@@ -277,7 +277,7 @@ export function isAmbiguousHttpRequest(req: Request): boolean {
  * Paths a platform probes over its private network in plain HTTP (Fly and
  * Render health checks, a Prometheus scrape). They carry no credentials.
  */
-const PLAINTEXT_EXEMPT = new Set(["/health", "/ready", "/metrics"]);
+const PLAINTEXT_EXEMPT = new Set(["/health", "/ready", "/healthz", "/readyz", "/metrics"]);
 
 /**
  * Refuse a request that reached the app over plaintext HTTP (#277).
@@ -525,7 +525,7 @@ export function createApp(
     next();
   });
 
-  app.get(["/health", "/ready"], queryOnly(), (_req, res, next) => {
+  app.get(["/health", "/ready", "/healthz", "/readyz"], queryOnly(), (_req, res, next) => {
     res.setHeader("Cache-Control", "no-store");
     next();
   });
@@ -594,6 +594,37 @@ export function createApp(
       res.send(metrics.render());
     });
   }
+
+  // Liveness: the process answers, nothing else is checked.
+  app.get("/healthz", queryOnly(), (_req, res) => {
+    res.json({ status: "ok" });
+  });
+
+  // Readiness: the database and the RPC both answer.
+  app.get("/readyz", queryOnly(), async (_req, res) => {
+    let dbOk: boolean;
+    try {
+      await asStorage(defaultRuntime.db).get("SELECT 1 AS ok");
+      dbOk = true;
+    } catch {
+      dbOk = false;
+    }
+    let rpcOk = false;
+    const rpc = defaultRuntime.rpc as { getHealth?: () => Promise<unknown> } | undefined;
+    if (typeof rpc?.getHealth === "function") {
+      try {
+        await rpc.getHealth();
+        rpcOk = true;
+      } catch {
+        rpcOk = false;
+      }
+    }
+    const ready = dbOk && rpcOk;
+    res.status(ready ? 200 : 503).json({
+      status: ready ? "ready" : "not_ready",
+      checks: { db: dbOk, rpc: rpcOk },
+    });
+  });
 
   // Always 200 so a slow backfill does not get the service restarted; the
   // body says whether the projection is current.

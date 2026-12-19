@@ -6,7 +6,7 @@ import { openDatabase } from "../src/lib/db.ts";
 import { FailoverRpc, makeRpc, type Dial, type RpcLike } from "../src/lib/stellar.ts";
 import { createApp } from "../src/app.ts";
 import { Indexer } from "../src/indexer.ts";
-import type { Config } from "../src/config.ts";
+import type { Config, NetworkConfig } from "../src/config.ts";
 
 const MERCHANT = "GB343X4K4TIYARSAAQZ55RIZY2YLFNOQCM3LNQSRBV56TMVGIF55WCOH";
 const CONTRACT = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
@@ -231,4 +231,9 @@ describe("rpc failover", () => {
       db.close();
     }
   });
+});
+
+test("a network whose rpcUrl is a list gets every endpoint", () => {
+  const client = makeRpc({ rpcUrl: ["http://a", "http://b"] } as unknown as NetworkConfig, (() => ({}) as unknown as RpcLike));
+  assert.deepEqual([...client.endpoints], ["http://a", "http://b"]);
 });

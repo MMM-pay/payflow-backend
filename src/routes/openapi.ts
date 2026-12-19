@@ -31,6 +31,7 @@ export interface SchemaObject {
   enum?: unknown[];
   items?: SchemaObject;
   /** The fewest entries an array must have. */
+  maxLength?: number;
   minItems?: number;
   /** The most entries an array may have. */
   maxItems?: number;
@@ -56,12 +57,13 @@ export interface ParameterObject {
   required?: boolean;
   description?: string;
   schema: SchemaObject;
+  example?: unknown;
 }
 
 /** One response of an operation. */
 export interface ResponseObject {
   description: string;
-  content?: Record<string, { schema: SchemaObject }>;
+  content?: Record<string, { schema: SchemaObject; example?: unknown }>;
   headers?: Record<string, { description?: string; schema: SchemaObject }>;
 }
 
@@ -76,7 +78,7 @@ export interface OperationObject {
   security?: { [scheme: string]: string[] }[];
   requestBody?: {
     required?: boolean;
-    content: Record<string, { schema: SchemaObject }>;
+    content: Record<string, { schema: SchemaObject; example?: unknown }>;
   };
   responses: Record<string, ResponseObject>;
 }
@@ -388,6 +390,36 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         operationId: `listPlans${operationSuffix(root)}`,
         parameters: [
           merchantParameter(),
+          {
+            name: "q",
+            in: "query",
+            required: false,
+            description: "Case-insensitive substring match on the plan name.",
+            schema: { type: "string", maxLength: 256 },
+          },
+          {
+            name: "name_prefix",
+            in: "query",
+            required: false,
+            description:
+              "Case-insensitive plan-name prefix for discovery search, served by the normalized-name index. Unlike `q`, it matches only from the start of the name.",
+            schema: { type: "string", maxLength: 256 },
+          },
+          {
+            name: "active",
+            in: "query",
+            required: false,
+            description:
+              "Only plans with this active status: `true` for open plans, `false` for deactivated ones.",
+            schema: { type: "string", enum: ["true", "false"] },
+          },
+          {
+            name: "token",
+            in: "query",
+            required: false,
+            description: "Only plans for this token: `native` or a contract address.",
+            schema: { type: "string" },
+          },
           cursorParameter(),
           limitParameter(),
           {
@@ -518,6 +550,36 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         },
       },
     },
+    [p("/mandates/batch")]: {
+      post: {
+        tags: ["mandates"],
+        summary: "Batch mandate lookup",
+        description:
+          "Look up up to 50 mandates by id in one request, avoiding N+1 round trips. The body is `{ \"ids\": [\"1\", \"2\"] }`. Ids that exist are returned in `mandates`, keyed by their decimal id; ids that do not exist get an entry in `errors`, keyed by the same id. More than 50 ids is refused with `400` and `error.code = \"too_many_ids\"`; a malformed body or id is `400` with `error.code = \"invalid_ids\"`. Public read endpoint: no authentication is required.",
+        operationId: `batchMandates${operationSuffix(root)}`,
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: { $ref: "#/components/schemas/BatchMandateRequest" },
+            },
+          },
+        },
+        responses: {
+          "200": {
+            description: "The found mandates and the per-id errors.",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/BatchMandatesResponse" },
+              },
+            },
+          },
+          "400": errorResponse(
+            'More than 50 ids (error.code = "too_many_ids"), or a malformed body or id (error.code = "invalid_ids").',
+          ),
+        },
+      },
+    },
     [p("/mandates/{id}")]: {
       get: {
         tags: ["mandates"],
@@ -582,11 +644,12 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         tags: ["mandates"],
         summary: "A mandate's settlement history",
         description:
-          "The charges settled for this mandate, newest first. `from` and `to` filter by the charge's ledger close time and are both inclusive; `to` covers the whole second. Each accepts unix seconds or an ISO 8601 date/date-time. A date-only `2026-10-01` covers the whole UTC day, while `2026-10-01T12:00:00Z` is that exact instant. A `from` later than `to` is `400 invalid_request`.",
+          "The charges settled for this mandate, newest first, cursor-paginated: pass `nextCursor` back as `cursor` for the next page (null on the final page). Each charge carries its amount/fee breakdown: `gross_amount` is what the subscriber paid (`amount + fee`) and `net_amount` what the merchant kept (`amount`). `from` and `to` filter by the charge's ledger close time and are both inclusive; `to` covers the whole second. Each accepts unix seconds or an ISO 8601 date/date-time. A date-only `2026-10-01` covers the whole UTC day, while `2026-10-01T12:00:00Z` is that exact instant. A `from` later than `to` is `400 invalid_request`.",
         operationId: `listMandateCharges${operationSuffix(root)}`,
         parameters: [
           idParameter(),
           limitParameter(),
+          cursorParameter(),
           dateBoundParameter("from", "Start of the range, inclusive. Unbounded when absent."),
           dateBoundParameter("to", "End of the range, inclusive. Unbounded when absent."),
         ],
@@ -598,9 +661,13 @@ function apiPaths(root: string): Record<string, PathItemObject> {
                 schema: {
                   type: "object",
                   properties: {
-                    charges: { type: "array", items: { $ref: "#/components/schemas/Charge" } },
+                    charges: { type: "array", items: { $ref: "#/components/schemas/ChargeHistoryItem" } },
+                    nextCursor: {
+                      type: ["string", "null"],
+                      description: "Opaque cursor to fetch the next page; null when this is the final page.",
+                    },
                   },
-                  required: ["charges"],
+                  required: ["charges", "nextCursor"],
                 },
               },
             },
@@ -812,10 +879,21 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         tags: ["webhooks"],
         summary: "A webhook's delivery history",
         description:
-          "The webhook's last 100 delivery attempts, newest first; a delivery that failed and was retried shows every attempt. A deleted webhook keeps its history. " +
+          "The webhook's last 100 delivery attempts, paginated newest first; a delivery that failed and was retried shows every attempt. Each attempt includes the SHA-256 request-body hash, a response-body snippet capped at 512 bytes, and latency. A deleted webhook keeps its history. " +
           MERCHANT_PROOF("payflow-webhook-deliveries:v1:<merchant>:<id>:<timestamp>"),
         operationId: `listWebhookDeliveries${operationSuffix(root)}`,
-        parameters: [webhookIdParameter(), ...merchantProofQuery("payflow-webhook-deliveries:v1:<merchant>:<id>:<timestamp>")],
+        parameters: [
+          webhookIdParameter(),
+          ...merchantProofQuery("payflow-webhook-deliveries:v1:<merchant>:<id>:<timestamp>"),
+          cursorParameter(),
+          {
+            name: "limit",
+            in: "query",
+            required: false,
+            description: "Number of attempts per page, capped at 100; defaults to 100.",
+            schema: { type: "integer", minimum: 1, maximum: 100, default: 100 },
+          },
+        ],
         responses: {
           "200": {
             description: "The attempts.",
@@ -826,8 +904,12 @@ function apiPaths(root: string): Record<string, PathItemObject> {
                   properties: {
                     webhookId: { type: "integer" },
                     deliveries: { type: "array", items: { $ref: "#/components/schemas/WebhookDelivery" } },
+                    nextCursor: {
+                      type: ["string", "null"],
+                      description: "Opaque cursor to fetch the next page; null on the final page.",
+                    },
                   },
-                  required: ["webhookId", "deliveries"],
+                  required: ["webhookId", "deliveries", "nextCursor"],
                 },
               },
             },
@@ -835,6 +917,39 @@ function apiPaths(root: string): Record<string, PathItemObject> {
           "400": invalidRequest(),
           "401": unauthorizedProof(),
           "404": errorResponse('No webhook with that id belongs to the merchant (error.code = "not_found").'),
+        },
+      },
+    },
+    [p("/webhooks/{id}/deliveries/{deliveryId}/redeliver")]: {
+      post: {
+        tags: ["webhooks"],
+        summary: "Redeliver a webhook delivery",
+        description:
+          "Immediately retries a recorded delivery through the normal signed delivery path. The delivery keeps its original idempotency key and payload. " +
+          MERCHANT_PROOF("payflow-webhook-redeliver:v1:<merchant>:<id>:<deliveryId>:<timestamp>"),
+        operationId: `redeliverWebhookDelivery${operationSuffix(root)}`,
+        parameters: [
+          webhookIdParameter(),
+          {
+            name: "deliveryId",
+            in: "path",
+            required: true,
+            description: "The deliveryId returned in the delivery history.",
+            schema: { type: "integer", minimum: 1 },
+          },
+        ],
+        requestBody: merchantProofBody(
+          "payflow-webhook-redeliver:v1:<merchant>:<id>:<deliveryId>:<timestamp>",
+        ),
+        responses: {
+          "200": {
+            description: "The result of the immediate attempt.",
+            content: { "application/json": { schema: { $ref: "#/components/schemas/WebhookTestResult" } } },
+          },
+          "400": invalidRequest(),
+          "401": unauthorizedProof(),
+          "404": errorResponse('No active webhook delivery with that id belongs to the merchant (error.code = "not_found").'),
+          "409": errorResponse('A redelivery is already in progress (error.code = "conflict").'),
         },
       },
     },
@@ -1649,6 +1764,77 @@ function servicePaths(): Record<string, PathItemObject> {
         },
       },
     },
+    "/healthz": {
+      get: {
+        tags: ["service"],
+        summary: "Liveness",
+        description: "Always answers 200 while the process is running. Checks nothing else.",
+        operationId: "getHealthz",
+        responses: {
+          "200": {
+            description: "The process is up.",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: { status: { type: "string", enum: ["ok"] } },
+                  required: ["status"],
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+    "/readyz": {
+      get: {
+        tags: ["service"],
+        summary: "Readiness: database and RPC reachable",
+        description:
+          "Answers 200 when the database and the Stellar RPC both answer, and 503 otherwise. Each dependency is reported in `checks`.",
+        operationId: "getReadyz",
+        responses: {
+          "200": {
+            description: "The database and RPC are reachable.",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    status: { type: "string", enum: ["ready"] },
+                    checks: {
+                      type: "object",
+                      properties: { db: { type: "boolean" }, rpc: { type: "boolean" } },
+                      required: ["db", "rpc"],
+                    },
+                  },
+                  required: ["status", "checks"],
+                },
+              },
+            },
+          },
+          "503": {
+            description: "The database or RPC is not reachable.",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    status: { type: "string", enum: ["not_ready"] },
+                    checks: {
+                      type: "object",
+                      properties: { db: { type: "boolean" }, rpc: { type: "boolean" } },
+                      required: ["db", "rpc"],
+                    },
+                  },
+                  required: ["status", "checks"],
+                },
+              },
+            },
+          },
+        },
+      },
+    },
     "/health": {
       get: {
         tags: ["service"],
@@ -2362,6 +2548,47 @@ function componentSchemas(): Record<string, SchemaObject> {
         },
       ],
     },
+    BatchMandateRequest: {
+      type: "object",
+      properties: {
+        ids: {
+          type: "array",
+          description: "Up to 50 mandate ids, each a positive integer string (or integer).",
+          maxItems: 50,
+          items: {
+            oneOf: [
+              { type: "string", pattern: "^[0-9]+$" },
+              { type: "integer", minimum: 1 },
+            ],
+          },
+        },
+      },
+      required: ["ids"],
+    },
+    BatchMandateError: {
+      type: "object",
+      properties: {
+        code: { type: "string", example: "mandate_not_found" },
+        message: { type: "string" },
+      },
+      required: ["code", "message"],
+    },
+    BatchMandatesResponse: {
+      type: "object",
+      properties: {
+        mandates: {
+          type: "object",
+          description: "Found mandates, keyed by their decimal id.",
+          additionalProperties: { $ref: "#/components/schemas/Mandate" },
+        },
+        errors: {
+          type: "object",
+          description: "Ids that do not exist, keyed by their decimal id.",
+          additionalProperties: { $ref: "#/components/schemas/BatchMandateError" },
+        },
+      },
+      required: ["mandates", "errors"],
+    },
     Charge: {
       type: "object",
       properties: {
@@ -2390,6 +2617,19 @@ function componentSchemas(): Record<string, SchemaObject> {
         "next_charge",
         "ledger",
         "created_at",
+      ],
+    },
+    ChargeHistoryItem: {
+      allOf: [
+        { $ref: "#/components/schemas/Charge" },
+        {
+          type: "object",
+          properties: {
+            gross_amount: { ...amount(), description: "What the subscriber paid: amount + fee." },
+            net_amount: { ...amount(), description: "What the merchant kept: the charge amount." },
+          },
+          required: ["gross_amount", "net_amount"],
+        },
       ],
     },
     DueMandate: {
@@ -2855,8 +3095,30 @@ function componentSchemas(): Record<string, SchemaObject> {
         },
         nextRetryAt: { type: ["integer", "null"], description: "Unix seconds." },
         attemptedAt: { type: "integer", description: "Unix seconds." },
+        requestBodyHash: {
+          type: ["string", "null"],
+          description: "SHA-256 hex digest of the exact JSON request body; null for historical attempts predating this field.",
+        },
+        responseBodySnippet: {
+          type: ["string", "null"],
+          description: "Response-body prefix capped at 512 bytes; null if no response arrived.",
+        },
+        latencyMs: { type: ["integer", "null"], description: "Round-trip time in milliseconds; null for older attempts." },
       },
-      required: ["id", "deliveryId", "eventId", "attempt", "status", "statusCode", "error", "nextRetryAt", "attemptedAt"],
+      required: [
+        "id",
+        "deliveryId",
+        "eventId",
+        "attempt",
+        "status",
+        "statusCode",
+        "error",
+        "nextRetryAt",
+        "attemptedAt",
+        "requestBodyHash",
+        "responseBodySnippet",
+        "latencyMs",
+      ],
     },
     AuthChallenge: {
       type: "object",
@@ -3164,6 +3426,98 @@ function componentSchemas(): Record<string, SchemaObject> {
   };
 }
 
+
+/**
+ * A concrete example value for a schema (#230), so every operation in the
+ * rendered docs shows a usable request/response instead of a bare type.
+ * Values are derived from the schema itself (enum, pattern, format, name),
+ * so an example cannot drift from the shape it illustrates; component
+ * `$ref`s resolve against the document's own schemas.
+ */
+function exampleFor(
+  schema: SchemaObject,
+  schemas: Record<string, SchemaObject>,
+  name = "",
+  depth = 0,
+): unknown {
+  if (schema.example !== undefined) return schema.example;
+  if (schema.examples?.length) return schema.examples[0];
+  if (schema.$ref) {
+    const target = schemas[schema.$ref.replace("#/components/schemas/", "")];
+    return target && depth < 6 ? exampleFor(target, schemas, name, depth + 1) : {};
+  }
+  if (schema.allOf?.length) {
+    const merged: Record<string, unknown> = {};
+    for (const part of schema.allOf) {
+      const value = exampleFor(part, schemas, name, depth + 1);
+      if (value && typeof value === "object" && !Array.isArray(value)) Object.assign(merged, value);
+    }
+    return merged;
+  }
+  if (schema.oneOf?.length) return exampleFor(schema.oneOf[0]!, schemas, name, depth + 1);
+  if (schema.enum?.length) return schema.enum[0];
+  const type = Array.isArray(schema.type)
+    ? schema.type.find((t) => t !== "null") ?? "null"
+    : schema.type;
+  if (type === "object" || schema.properties) {
+    const out: Record<string, unknown> = {};
+    for (const [key, child] of Object.entries(schema.properties ?? {})) {
+      out[key] = exampleFor(child, schemas, key, depth + 1);
+    }
+    return out;
+  }
+  if (type === "array") return [exampleFor(schema.items ?? {}, schemas, name, depth + 1)];
+  if (type === "boolean") return true;
+  if (type === "integer" || type === "number") {
+    if (/ledger/i.test(name)) return 123456;
+    if (/(^|_)(at|time|timestamp|next_charge|last_charge|created|updated|expires|retry)/i.test(name)) return 1750000000;
+    if (/bps/i.test(name)) return 100;
+    if (/decimals/i.test(name)) return 7;
+    return 1;
+  }
+  if (type === "null") return null;
+  // Strings: name- and format-aware so examples read like real values.
+  if (schema.pattern?.includes("0-9")) return "10000000";
+  if (/address|merchant|subscriber|counterparty|account|user/i.test(name) || schema.description?.includes("Stellar address")) {
+    return "GB343X4K4TIYARSAAQZ55RIZY2YLFNOQCM3LNQSRBV56TMVGIF55WCOH";
+  }
+  if (/tx_?hash|hash/i.test(name)) return "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+  if (/url/i.test(name) || schema.format === "uri") return "https://example.com/webhooks/payflow";
+  if (/cursor/i.test(name)) return "eyJpZCI6MX0";
+  if (/token/i.test(name)) return "native";
+  if (/symbol/i.test(name)) return "XLM";
+  if (/secret|signature|token/i.test(name)) return "example-secret";
+  if (/bucket/i.test(name)) return "2026-10-01";
+  if (/date|day/i.test(name)) return "2026-10-01";
+  if (/status|state/i.test(name)) return "Active";
+  if (/name/i.test(name)) return "Pro Monthly";
+  if (/code/i.test(name)) return "invalid_request";
+  if (/message/i.test(name)) return "The request was not valid.";
+  if (/requestId/i.test(name)) return "req_01JEXAMPLE";
+  return "example";
+}
+
+/** Attach a request/response example to every operation (#230). */
+function withExamples(document: OpenApiDocument): OpenApiDocument {
+  const schemas = document.components?.schemas ?? {};
+  for (const item of Object.values(document.paths)) {
+    for (const operation of Object.values(item)) {
+      for (const parameter of operation.parameters ?? []) {
+        parameter.example ??= exampleFor(parameter.schema, schemas, parameter.name);
+      }
+      for (const content of Object.values(operation.requestBody?.content ?? {})) {
+        content.example ??= exampleFor(content.schema, schemas);
+      }
+      for (const response of Object.values(operation.responses)) {
+        for (const content of Object.values(response.content ?? {})) {
+          content.example ??= exampleFor(content.schema, schemas);
+        }
+      }
+    }
+  }
+  return document;
+}
+
 /**
  * Build the OpenAPI document for this instance.
  *
@@ -3188,7 +3542,7 @@ export function buildOpenApiDocument(options: OpenApiOptions): OpenApiDocument {
     Object.assign(paths, apiPaths(`${API_ALIAS}/${network}`));
   }
 
-  return {
+  return withExamples({
     openapi: "3.1.0",
     info: {
       title: "Payflow API",
@@ -3240,5 +3594,5 @@ export function buildOpenApiDocument(options: OpenApiOptions): OpenApiDocument {
         },
       },
     },
-  };
+  });
 }
