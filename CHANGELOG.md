@@ -7,6 +7,10 @@ All notable changes to payflow-backend. The format follows
 ## [Unreleased]
 
 ### Added
+- **Batch mandate status lookup (#453).** `POST /api/mandates/batch` takes up to
+  50 ids in one request and returns a map of id to mandate object, with a
+  per-id error for ids that do not exist; more than 50 ids is
+  `400 too_many_ids`. Documented in the OpenAPI spec.
 - **Graceful keeper shutdown finishes in-flight charges (#255).** `Keeper.stop()`
   now returns a promise that resolves once every running pass — scheduled or
   triggered from `/admin` — has finished, and the API process's shutdown waits

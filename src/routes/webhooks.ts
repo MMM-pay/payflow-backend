@@ -10,7 +10,16 @@ import type { Storage } from "../lib/store/types.ts";
 import type { WebhookDeliveriesResponse, WebhookListResponse } from "./types.ts";
 import { sessionOf, type Sep10Auth } from "./auth.ts";
 import { sendApiError } from "./errors.ts";
-import { addressSchema, idSchema, queryOnly, validate } from "./validate.ts";
+import { encodeCursor, limitOf } from "./helpers.ts";
+import {
+  addressSchema,
+  cursorSchema,
+  idSchema,
+  limitSchema,
+  present,
+  queryOnly,
+  validate,
+} from "./validate.ts";
 
 /** A registration proves control of the merchant's Stellar address: the
  *  merchant signs `payflow-webhook:v1:<merchant>:<url>:<timestamp>` with
@@ -30,6 +39,8 @@ const ROTATE_MESSAGE_PREFIX = "payflow-webhook-rotate:v1";
 const TEST_MESSAGE_PREFIX = "payflow-webhook-test:v1";
 /** The history signs `payflow-webhook-deliveries:v1:<merchant>:<id>:<timestamp>`. */
 const DELIVERIES_MESSAGE_PREFIX = "payflow-webhook-deliveries:v1";
+/** Manual redelivery signs `payflow-webhook-redeliver:v1:<merchant>:<id>:<deliveryId>:<timestamp>`. */
+const REDELIVER_MESSAGE_PREFIX = "payflow-webhook-redeliver:v1";
 /** Registration signatures older than this are refused (replay window). */
 const SIGNATURE_TOLERANCE_S = 10 * 60;
 
@@ -194,6 +205,7 @@ function merchantOf(
  * `POST /api/webhooks/:id/rotate`: replace its signing secret.
  * `POST /api/webhooks/:id/test`: send it a signed `ping`.
  * `GET /api/webhooks/:id/deliveries`: its recent delivery attempts.
+ * `POST /api/webhooks/:id/deliveries/:deliveryId/redeliver`: retry a delivery.
  *
  * Every route also accepts a SEP-10 JWT (`Authorization: Bearer`, see
  * `auth.ts`) in place of its signed message.
@@ -364,26 +376,85 @@ export function webhooksRouter(db: Storage, dispatcher: WebhookDispatcher, auth?
   });
 
   /**
-   * The webhook's last 100 delivery attempts, newest first: event, attempt
-   * number, status, HTTP status, error and next retry. A deleted webhook
-   * keeps its history. The proof travels in the query string, signed over
-   * `payflow-webhook-deliveries:v1:<merchant>:<id>:<timestamp>`.
+   * Retry a recorded delivery immediately. The body proof is signed over
+   * `payflow-webhook-redeliver:v1:<merchant>:<id>:<deliveryId>:<timestamp>`.
    */
-  r.get("/webhooks/:id/deliveries", queryOnly("merchant", "timestamp", "signature"), async (req, res) => {
+  r.post("/webhooks/:id/deliveries/:deliveryId/redeliver", queryOnly(), async (req, res) => {
     const id = validate(req, res, "id", idSchema, req.params.id);
     if (!id.ok) return;
-    const merchant = merchantOf(req, res, auth, "query", req.query, (m, t) => `${DELIVERIES_MESSAGE_PREFIX}:${m}:${id.value}:${t}`);
+    const deliveryId = validate(req, res, "deliveryId", idSchema, req.params.deliveryId);
+    if (!deliveryId.ok) return;
+    const merchant = merchantOf(
+      req,
+      res,
+      auth,
+      "body",
+      req.body,
+      (m, t) => `${REDELIVER_MESSAGE_PREFIX}:${m}:${id.value}:${deliveryId.value}:${t}`,
+    );
     if (merchant === null) return;
 
-    const deliveries = await dispatcher.history(merchant, id.value);
-    if (deliveries === null) {
-      sendApiError(res, req, 404, "not_found", "No webhook with that id is registered for this merchant.");
+    const result = await dispatcher.redeliver(merchant, id.value, deliveryId.value);
+    if (result === null) {
+      sendApiError(res, req, 404, "not_found", "No active webhook delivery with that id belongs to this merchant.");
       return;
     }
-    const body: WebhookDeliveriesResponse = { webhookId: id.value, deliveries };
+    if (result === "in_progress") {
+      sendApiError(res, req, 409, "conflict", "This delivery is already being redelivered.");
+      return;
+    }
     res.setHeader("Cache-Control", "no-store");
-    res.json(body);
+    res.json(result);
   });
+
+  /**
+   * The webhook's last 100 delivery attempts, newest first, with keyset
+   * pagination. A deleted webhook keeps its history. The proof travels in
+   * the query string, signed over
+   * `payflow-webhook-deliveries:v1:<merchant>:<id>:<timestamp>`.
+   */
+  r.get(
+    "/webhooks/:id/deliveries",
+    queryOnly("merchant", "timestamp", "signature", "cursor", "limit"),
+    async (req, res) => {
+      const id = validate(req, res, "id", idSchema, req.params.id);
+      if (!id.ok) return;
+      const cursor = validate(req, res, "cursor", cursorSchema.optional(), present(req.query.cursor));
+      if (!cursor.ok) return;
+      const limit = validate(req, res, "limit", limitSchema.optional(), present(req.query.limit));
+      if (!limit.ok) return;
+      const proofQuery = {
+        ...(req.query.merchant === undefined ? {} : { merchant: req.query.merchant }),
+        ...(req.query.timestamp === undefined ? {} : { timestamp: req.query.timestamp }),
+        ...(req.query.signature === undefined ? {} : { signature: req.query.signature }),
+      };
+      const merchant = merchantOf(
+        req,
+        res,
+        auth,
+        "query",
+        proofQuery,
+        (m, t) => `${DELIVERIES_MESSAGE_PREFIX}:${m}:${id.value}:${t}`,
+      );
+      if (merchant === null) return;
+
+      const page = await dispatcher.history(merchant, id.value, {
+        ...(cursor.value === undefined ? {} : { cursor: cursor.value }),
+        limit: limitOf(limit.value, 100),
+      });
+      if (page === null) {
+        sendApiError(res, req, 404, "not_found", "No webhook with that id is registered for this merchant.");
+        return;
+      }
+      const body: WebhookDeliveriesResponse = {
+        webhookId: id.value,
+        deliveries: page.deliveries,
+        nextCursor: page.nextCursorId === null ? null : encodeCursor(page.nextCursorId),
+      };
+      res.setHeader("Cache-Control", "no-store");
+      res.json(body);
+    },
+  );
 
   return r;
 }

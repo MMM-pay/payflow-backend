@@ -196,6 +196,8 @@ describe("reindex", () => {
     const snapshot = (database: ReturnType<typeof openDatabase>) => Object.fromEntries(
       tables.map((table) => [
         table,
+        // Table names come from the fixed list above, never from input.
+        // eslint-disable-next-line no-restricted-syntax
         (database.prepare(`SELECT * FROM ${table}`).all() as Record<string, unknown>[])
           .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
       ]),

@@ -1,21 +1,24 @@
 import { Router } from "express";
+import { z } from "zod";
 import type { Storage } from "../lib/store/types.ts";
 import {
   getMandateById,
+  getMandatesByIds,
   isFunded,
   lastKnownBalances,
   listChargeAttempts,
   listDueMandates,
-  listMandateCharges,
+  listMandateChargePage,
   listMandateTimeline,
   listMandates,
   planTokensByIds,
 } from "../lib/queries.ts";
 import type { TokenMetadataService } from "../lib/tokens.ts";
-import { limitOf, nextCursorOf, tokenFields, withPagination } from "./helpers.ts";
+import { encodeChargeCursor, limitOf, nextCursorOf, tokenFields, withPagination } from "./helpers.ts";
 import { sendApiError } from "./errors.ts";
 import {
   addressSchema,
+  chargeCursorSchema,
   dateBoundSchema,
   idSchema,
   limitSchema,
@@ -25,6 +28,7 @@ import {
   validate,
 } from "./validate.ts";
 import type {
+  BatchMandatesResponse,
   ChargeAttemptPage,
   ChargePage,
   DueMandateRow,
@@ -34,6 +38,21 @@ import type {
 
 /** Upper bound on ids in one batch request. */
 const MAX_IDS = 100;
+
+/** Upper bound on ids in one `POST /mandates/batch` request. */
+const MAX_BATCH_IDS = 50;
+
+/** A mandate id in a batch body: a positive integer string or number. */
+const batchIdSchema = z
+  .union([
+    z.string().regex(/^\d+$/, "must be a positive integer"),
+    z.number().int("must be a positive integer"),
+  ])
+  .transform(Number)
+  .refine(
+    (value) => Number.isSafeInteger(value) && value > 0,
+    "must be a positive integer",
+  );
 
 /**
  * Parse `?ids=1,2,3`. Returns null when any token is not a positive integer
@@ -120,6 +139,62 @@ export function mandatesRouter(db: Storage, tokens: TokenMetadataService): Route
     res.json(body);
   }));
 
+  /**
+   * `POST /mandates/batch`: look up up to 50 mandates in one request.
+   *
+   * The body is `{ "ids": ["1", "2"] }`. The answer maps each found id to
+   * its mandate object and each missing id to a per-id error, so one unknown
+   * id never fails the whole batch. More than 50 ids is a `400 too_many_ids`.
+   */
+  r.post("/mandates/batch", async (req, res) => {
+    const rawIds = (req.body as { ids?: unknown } | undefined)?.ids;
+    if (Array.isArray(rawIds) && rawIds.length > MAX_BATCH_IDS) {
+      sendApiError(
+        res,
+        req,
+        400,
+        "too_many_ids",
+        "The `ids` field accepts at most 50 mandate ids.",
+      );
+      return;
+    }
+    const parsed = z
+      .object({ ids: z.array(batchIdSchema) })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      const details = parsed.error.issues.map((issue) => ({
+        path: "ids",
+        message: issue.message,
+      }));
+      sendApiError(res, req, 400, "invalid_ids", undefined, details);
+      return;
+    }
+    const ids = [...new Set(parsed.data.ids)];
+    const rows = await getMandatesByIds(db, ids);
+    const planTokens = await planTokensByIds(db, rows.map((row) => row.plan_id));
+    const enriched = await Promise.all(
+      rows.map(async (row) => ({
+        ...row,
+        ...(await tokenFields(tokens, planTokens.get(row.plan_id))),
+      })),
+    );
+    const found = new Map(enriched.map((row) => [row.id, row]));
+    const body: BatchMandatesResponse = { mandates: {}, errors: {} };
+    for (const id of ids) {
+      const key = String(id);
+      const mandate = found.get(id);
+      if (mandate) {
+        body.mandates[key] = mandate;
+      } else {
+        body.errors[key] = {
+          code: "mandate_not_found",
+          message: "No mandate exists with that id.",
+        };
+      }
+    }
+    res.json(body);
+  });
+
   r.get("/mandates/:id", queryOnly(), async (req, res) => {
     const id = validate(req, res, "id", idSchema, req.params.id);
     if (!id.ok) return;
@@ -150,11 +225,13 @@ export function mandatesRouter(db: Storage, tokens: TokenMetadataService): Route
     }));
     res.json({ events });
   });
-  r.get("/mandates/:id/charges", queryOnly("limit", "from", "to"), async (req, res) => {
+  r.get("/mandates/:id/charges", queryOnly("limit", "from", "to", "cursor"), async (req, res) => {
     const id = validate(req, res, "id", idSchema, req.params.id);
     if (!id.ok) return;
     const limit = validate(req, res, "limit", limitSchema.optional(), present(req.query.limit));
     if (!limit.ok) return;
+    const cursor = validate(req, res, "cursor", chargeCursorSchema.optional(), present(req.query.cursor));
+    if (!cursor.ok) return;
     const from = validate(
       req,
       res,
@@ -176,14 +253,18 @@ export function mandatesRouter(db: Storage, tokens: TokenMetadataService): Route
       sendApiError(res, req, 404, "mandate_not_found");
       return;
     }
-    const charges = await listMandateCharges(
+    const page = await listMandateChargePage(
       db,
       id.value,
       limitOf(limit.value),
       from.value,
       to.value,
+      cursor.value,
     );
-    const body: ChargePage = { charges };
+    const body: ChargePage = {
+      charges: page.charges,
+      nextCursor: page.nextCursor === null ? null : encodeChargeCursor(page.nextCursor),
+    };
     res.json(body);
   });
 

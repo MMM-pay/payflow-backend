@@ -687,7 +687,10 @@ describe("charge streak webhooks", () => {
       delivery!.signature,
       `sha256=${createHmac("sha256", secret).update(delivery!.raw).digest("hex")}`,
     );
-    assert.equal((await dispatcher.history(merchant, hook.id))![0]!.eventId, "charge.failing:7:42");
+    assert.equal(
+      (await dispatcher.history(merchant, hook.id, { limit: 100 }))!.deliveries[0]!.eventId,
+      "charge.failing:7:42",
+    );
     db.close();
   });
 

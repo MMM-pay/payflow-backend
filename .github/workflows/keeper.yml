@@ -41,6 +41,10 @@ jobs:
       VAULT_ID: CBNQEWSYYQOKNX5KB62OFT6ID5TCVSWN4PS4AXAJK6IWUEXOLVN6DXII
       SUBSCRIPTION_ID: CD5YZUJU6WLFIHGAV4J2BV42GCVZE5ZGDUGSW5CBRIA47TQHSZZW3XMM
       INDEXER_START_LEDGER: "5110418"
+      # The public testnet RPC only serves about a week of events, so the start
+      # ledger above is long gone and there is no archive. Accept the gap: the
+      # demo indexes from the oldest ledger still served.
+      ALLOW_GAPS: "true"
       DATABASE_PATH: ./keeper.db
       KEEPER_ENABLED: "true"
       KEEPER_SECRET: ${{ secrets.KEEPER_SECRET }}
