@@ -204,6 +204,13 @@ export interface PlanStatsResponse {
   medianLtv: string;
 }
 
+export interface PlanFunnelResponse {
+  views: number;
+  subscribes: number;
+  /** Subscriptions divided by views; zero when no views were recorded. */
+  conversion_rate: number;
+}
+
 /** One keeper attempt to charge a mandate. */
 export interface ChargeAttemptRow {
   id: number;
@@ -436,6 +443,20 @@ export interface MerchantSummary {
   /** String ARR: active mandates normalised to a 365-day year. */
   arr: string;
   tokens: TokenRevenue[];
+}
+
+export interface MerchantAnalyticsResponse {
+  merchant: string;
+  avg_mandate_tenure_days: {
+    median: number;
+    p90: number;
+  };
+  /** Median subscriber lifetime value, in the token's smallest unit. */
+  ltv_p50: string;
+  /** Nearest-rank 90th percentile lifetime value, in the token's smallest unit. */
+  ltv_p90: string;
+  /** Cancellations in the last 30 days divided by the current active mandate count. */
+  churn_rate_30d: number;
 }
 
 export interface ForecastResponse {

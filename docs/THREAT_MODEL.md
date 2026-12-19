@@ -14,11 +14,12 @@ describes, not in an issue.
 
 ## 1. Scope
 
-In scope: every path the Express app serves — the read API under `/api/v1`
-(and its `/api` and `/api/<network>` aliases), the SEP-10 sign-in, merchant
-webhook management, the server-sent event stream, the operator routes under
-`/admin`, and `/health`, `/ready`, `/version`, `/metrics` and the API
-documentation.
+In scope: every path the Express app serves — the API under `/api/v1`
+and `/api/v2` (and the `/api` and network aliases), including the public
+plan-view counter, the SEP-10 sign-in,
+merchant webhook management, the server-sent event stream, the operator
+routes under `/admin`, and `/health`, `/ready`, `/version`, `/metrics` and
+the API documentation.
 
 Out of scope: the Soroban contracts (report those in `payflow-contract`), the
 frontend, the keeper's transaction construction except where an API route
@@ -116,13 +117,14 @@ graph LR
 | Surface | Routes | Authentication | Notes |
 |---|---|---|---|
 | Public read API | `GET /api/v1/{plans,mandates,due,merchants,subscribers,stats,protocol,vault,tokens,events}…`, `GET /api/v1/mandates/:id/attempts`, `GET /api/v1/keeper` (with the keeper on) | None | Read-only views of the projection. Rate-limited per IP. |
+| Plan views | `POST /api/v1/plans/:id/views` | None | Increments one plan's minute bucket; rate-limited per IP. |
 | Event stream | `GET /api/v1/stream` | None | Server-sent events; at most 100 open streams per stream router (7.7). |
 | SEP-10 sign-in | `GET`/`POST /api/v1/auth` | None to ask; the signed challenge to exchange | Mounted only with `SEP10_SIGNING_KEY`, `SEP10_JWT_SECRET` and `SEP10_HOME_DOMAIN` set. CORS `*` on these paths, as SEP-10 requires. |
 | Merchant management | `POST /api/v1/webhooks`, `GET /api/v1/webhooks`, `DELETE /api/v1/webhooks/:id`, `POST /api/v1/webhooks/:id/{rotate,test}`, `GET /api/v1/webhooks/:id/deliveries`, `GET`/`PUT /api/v1/merchants/:address/notification-preferences` | Merchant signature or SEP-10 JWT | Writes are scoped to the proven merchant account. |
 | Operator | `POST /admin/{reindex,keeper/run,indexer/pause,indexer/resume,data/prune}`, `GET /admin/{keeper/backoff,audit-logs,past-due}` | Admin bearer token | Absent (404) without `ADMIN_TOKEN`/`ADMIN_TOKENS`. Not rate-limited (7.1). |
 | Probes and metadata | `GET /health`, `/ready`, `/version` | None | `/health` includes the RPC endpoint URLs (7.5). |
 | Metrics | `GET /metrics` | None | Only with `METRICS_ENABLED=true` (7.12). |
-| Documentation | `GET /api/openapi.json`, `/api/docs` and its scripts | None | Static, served from the process. |
+| Documentation | `GET /api/openapi.json`, `/api/v2/openapi.yaml`, `/v2/openapi.yaml`, `/api/docs` and its scripts | None | Static, served from the process. |
 
 Every route is also served under `/api/<network>/…` for each configured
 network, against that network's database.

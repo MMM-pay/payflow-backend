@@ -44,6 +44,12 @@ ALTER TABLE plans ADD COLUMN IF NOT EXISTS updated_at BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE plans ADD COLUMN IF NOT EXISTS deleted_at BIGINT NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS plans_merchant ON plans(merchant);
 CREATE INDEX IF NOT EXISTS plans_name_lower ON plans(LOWER(name) text_pattern_ops);
+CREATE TABLE IF NOT EXISTS plan_views (
+  plan_id BIGINT NOT NULL,
+  minute BIGINT NOT NULL,
+  views BIGINT NOT NULL DEFAULT 0,
+  PRIMARY KEY (plan_id, minute)
+);
 CREATE TABLE IF NOT EXISTS mandates (
   id BIGINT PRIMARY KEY,
   subscriber TEXT NOT NULL,

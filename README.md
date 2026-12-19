@@ -555,11 +555,12 @@ pass history, and only public keys are ever logged.
 
 ## API
 
-Base path `/api/v1`. `/api` answers the same routes as an alias, so a client
-written before versioning keeps working, and a breaking change lands in
-`/api/v2` instead of altering the versioned surface underneath an existing
-client. All amounts are strings in the token's smallest unit (stroops for XLM)
-to avoid JavaScript float precision loss.
+The API is served under `/api/v1` and `/api/v2`; both currently return the same
+response shapes from shared handlers. `/api` remains an alias for v1, so
+existing clients keep working while future breaking changes can be isolated
+to v2. The v2 OpenAPI document is at `/api/v2/openapi.yaml` (also
+`/v2/openapi.yaml`). All amounts are strings in the token's smallest unit
+(stroops for XLM) to avoid JavaScript float precision loss.
 
 `/health` is a **liveness** probe and always answers 200, so a slow backfill
 does not get the service restarted. `/ready` is a **readiness** probe: it
@@ -584,6 +585,8 @@ unversioned `/api/<network>/...` paths remain as aliases.
 | `GET` | `/api/plans?merchant=&limit=&sort=` | Published plans, each with its merchant's self-declared `merchantName` and distinct `activeSubscribers`; `sort=subscribers` ranks them by that maintained count (ties by plan id) |
 | `GET` | `/api/plans/:id` | One plan |
 | `GET` | `/api/plans/:id/stats` | Per-plan statistics: active and total mandates, cancellations, total collected, average charges per mandate, average and median lifetime value per subscriber net of fee |
+| `POST` | `/api/plans/:id/views` | Record a page view in a per-plan minute bucket |
+| `GET` | `/api/plans/:id/funnel?from=&to=` | Views, indexed subscriptions and conversion ratio for a Unix-seconds window (defaults to the previous 30 days) |
 | `GET` | `/api/mandates?ids=&subscriber=&merchant=&status=` | Mandates |
 | `GET` | `/api/mandates/:id` | One mandate |
 | `POST` | `/api/mandates/batch` | Look up up to 50 mandate ids in one request; returns found mandates and per-id errors, keyed by id |
@@ -604,6 +607,7 @@ unversioned `/api/<network>/...` paths remain as aliases.
 | `GET` | `/api/keeper` | Last 20 keeper passes, failures, skipped mandates and mandate backoff (only when enabled) |
 | `GET` | `/api/due` | Mandates chargeable right now, each with a `funded` flag |
 | `GET` | `/api/merchants/:address/summary` | Active mandates, revenue, MRR and ARR |
+| `GET` | `/api/merchants/:address/analytics` | Median/p90 mandate tenure, subscriber LTV p50/p90, and 30-day cancellation ratio |
 | `GET` | `/api/merchants/:address/profile` | The merchant's **self-declared** display name and URL, from the plan registry's `set_profile`; not verified by the contract or this API |
 | `GET` | `/api/merchants/:address/unpaid?limit=` | Due mandates the last known vault balance cannot cover (`/api/due`'s `funded: false`), with the shortfall and time overdue, longest overdue first |
 | `GET` | `/api/merchants/:address/subscribers?limit=` | The merchant's distinct subscribers, grouped by lifetime value, each with `ltv` net of fee |

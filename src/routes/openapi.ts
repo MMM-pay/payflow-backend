@@ -111,6 +111,7 @@ const API_VERSION = "0.2.0";
 
 /** The canonical, versioned root of the read API. */
 const API_V1 = "/api/v1";
+const API_V2 = "/api/v2";
 /** The unversioned root, an alias of `API_V1` for existing clients. */
 const API_ALIAS = "/api";
 
@@ -374,9 +375,8 @@ const unauthorizedProof = (): ResponseObject =>
 /**
  * The paths of the read API, mounted under `root`.
  *
- * `root` is `/api/v1` for the default network and `/api/v1/<name>` for every
- * extra network the instance serves. The unversioned `/api` paths are built
- * from the same function, so the two surfaces cannot drift apart.
+ * `root` is a versioned or unversioned API root for the default network and
+ * that root plus `/<name>` for every extra network the instance serves.
  */
 function apiPaths(root: string): Record<string, PathItemObject> {
   const p = (path: string): string => `${root}${path}`;
@@ -490,6 +490,59 @@ function apiPaths(root: string): Record<string, PathItemObject> {
               "application/json": { schema: { $ref: "#/components/schemas/PlanStats" } },
             },
           },
+          "400": invalidRequest(),
+          "404": notFound("plan_not_found", "plan"),
+          "410": errorResponse('The plan was deactivated and is gone (error.code = "plan_gone").'),
+        },
+      },
+    },
+    [p("/plans/{id}/funnel")]: {
+      get: {
+        tags: ["plans"],
+        summary: "A plan's page-view conversion funnel",
+        description:
+          "Page views and indexed mandate starts in a half-open time window. `from` and `to` are Unix seconds; absent bounds default to the previous 30 days. Views are counted from minute buckets whose bucket start falls within the window. `conversion_rate` is `subscribes / views`, or 0 when there are no views.",
+        operationId: `getPlanFunnel${operationSuffix(root)}`,
+        parameters: [
+          idParameter(),
+          {
+            name: "from",
+            in: "query",
+            required: false,
+            description: "Start of the window, inclusive, in Unix seconds. Defaults to 30 days before `to` (or now).",
+            schema: { type: "integer", minimum: 0 },
+          },
+          {
+            name: "to",
+            in: "query",
+            required: false,
+            description: "End of the window, exclusive, in Unix seconds. Defaults to now.",
+            schema: { type: "integer", minimum: 0 },
+          },
+        ],
+        responses: {
+          "200": {
+            description: "The plan's page-view funnel.",
+            content: {
+              "application/json": { schema: { $ref: "#/components/schemas/PlanFunnel" } },
+            },
+          },
+          "400": invalidRequest(),
+          "404": notFound("plan_not_found", "plan"),
+          "410": errorResponse('The plan was deactivated and is gone (error.code = "plan_gone").'),
+        },
+      },
+    },
+    [p("/plans/{id}/views")]: {
+      post: {
+        tags: ["plans"],
+        summary: "Record a plan page view",
+        description:
+          "Increment this plan's page-view count in the current Unix-minute bucket. Public endpoint for the plan page; rate-limited per IP.",
+        operationId: `recordPlanView${operationSuffix(root)}`,
+        parameters: [idParameter()],
+        responses: {
+          "204": { description: "The view was recorded." },
           "400": invalidRequest(),
           "404": notFound("plan_not_found", "plan"),
           "410": errorResponse('The plan was deactivated and is gone (error.code = "plan_gone").'),
@@ -1054,6 +1107,27 @@ function apiPaths(root: string): Record<string, PathItemObject> {
             description: "The merchant's summary.",
             content: {
               "application/json": { schema: { $ref: "#/components/schemas/MerchantSummary" } },
+            },
+          },
+          "400": invalidRequest(),
+        },
+      },
+    },
+    [p("/merchants/{address}/analytics")]: {
+      get: {
+        tags: ["merchants"],
+        summary: "A merchant's mandate analytics",
+        description:
+          "Current projection analytics: median and p90 mandate tenure in days, median (p50) and nearest-rank p90 lifetime value per distinct subscriber, and cancellations during the previous 30 days divided by the current active mandate count. Values are computed from the projection for each request.",
+        operationId: `getMerchantAnalytics${operationSuffix(root)}`,
+        parameters: [addressParameter()],
+        responses: {
+          "200": {
+            description: "The merchant's analytics.",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/MerchantAnalytics" },
+              },
             },
           },
           "400": invalidRequest(),
@@ -1666,20 +1740,17 @@ function apiPaths(root: string): Record<string, PathItemObject> {
  * A suffix that keeps the operation ids unique across the networks and API
  * versions.
  *
- * The same route is served under `/api/v1/...` and `/api/...`, and under
- * `/api/v1/<network>/...` and `/api/<network>/...`; OpenAPI operation ids
- * must be unique within a document. The unversioned paths keep the ids they
- * had before versioning, and the versioned copies carry a `V1` suffix, so an
- * existing generated client does not have to be regenerated.
+ * OpenAPI operation ids must be unique across the v1, v2, alias and network
+ * copies of each route. The unversioned paths keep their original ids.
  */
 function operationSuffix(root: string): string {
   const rest = root.split("/").filter(Boolean);
   if (rest[0] === "api") rest.shift();
-  const versioned = rest[0] === "v1";
-  if (versioned) rest.shift();
+  const version = rest[0]?.match(/^v(\d+)$/)?.[1];
+  if (version) rest.shift();
   const name = rest[0] ?? "";
   const base = name === "" ? "" : `${name[0]!.toUpperCase()}${name.slice(1)}`;
-  return versioned ? `${base}V1` : base;
+  return version ? `${base}V${version}` : base;
 }
 
 /** The paths that do not belong to the read API. */
@@ -2662,6 +2733,19 @@ function componentSchemas(): Record<string, SchemaObject> {
         "medianLtv",
       ],
     },
+    PlanFunnel: {
+      type: "object",
+      properties: {
+        views: { type: "integer", minimum: 0 },
+        subscribes: { type: "integer", minimum: 0 },
+        conversion_rate: {
+          type: "number",
+          minimum: 0,
+          description: "Subscriptions divided by views; 0 when views is 0.",
+        },
+      },
+      required: ["views", "subscribes", "conversion_rate"],
+    },
     ChargeAttempt: {
       type: "object",
       properties: {
@@ -2717,6 +2801,35 @@ function componentSchemas(): Record<string, SchemaObject> {
         tokens: { type: "array", items: { $ref: "#/components/schemas/TokenRevenue" } },
       },
       required: ["merchant", "activeMandates", "totalCollected", "chargeCount", "mrr", "arr", "tokens"],
+    },
+    MerchantAnalytics: {
+      type: "object",
+      properties: {
+        merchant: { type: "string", description: ADDRESS_DESCRIPTION },
+        avg_mandate_tenure_days: {
+          type: "object",
+          description: "Median and p90 duration from mandate start to departure, or to the current query time if still active.",
+          properties: {
+            median: { type: "number", minimum: 0, description: "Median tenure in 24-hour days; the middle two durations are averaged when even." },
+            p90: { type: "number", minimum: 0, description: "Nearest-rank 90th percentile tenure in 24-hour days." },
+          },
+          required: ["median", "p90"],
+        },
+        ltv_p50: {
+          ...amount(),
+          description: "Median lifetime value per distinct subscriber, net of fees; the middle two are averaged and rounded down when even.",
+        },
+        ltv_p90: {
+          ...amount(),
+          description: "Nearest-rank 90th percentile lifetime value per distinct subscriber, net of fees.",
+        },
+        churn_rate_30d: {
+          type: "number",
+          minimum: 0,
+          description: "Subscriber cancellations in the previous 30 days divided by the current active mandate count; zero when no mandates are active.",
+        },
+      },
+      required: ["merchant", "avg_mandate_tenure_days", "ltv_p50", "ltv_p90", "churn_rate_30d"],
     },
     MerchantSubscriber: {
       type: "object",
@@ -3440,6 +3553,24 @@ function withExamples(document: OpenApiDocument): OpenApiDocument {
 export function buildOpenApiDocument(options: OpenApiOptions): OpenApiDocument {
   const service = servicePaths();
   const legacyOpenApi = service[`${API_ALIAS}/openapi.json`];
+  const openApiYaml: PathItemObject = {
+    get: {
+      tags: ["service"],
+      summary: "This document in YAML format",
+      description: "The OpenAPI 3.1 description of the REST API in YAML format.",
+      operationId: "getOpenApiYamlV2",
+      responses: {
+        "200": {
+          description: "The OpenAPI document in YAML format.",
+          content: {
+            "application/yaml": {
+              schema: { type: "object", description: "An OpenAPI 3.1 document." },
+            },
+          },
+        },
+      },
+    },
+  };
   const paths: Record<string, PathItemObject> = {
     ...service,
     // The document is served under both roots too, with a distinct operation
@@ -3447,11 +3578,20 @@ export function buildOpenApiDocument(options: OpenApiOptions): OpenApiDocument {
     [`${API_V1}/openapi.json`]: {
       get: { ...legacyOpenApi!.get!, operationId: "getOpenApiV1" },
     },
+    [`${API_V2}/openapi.json`]: {
+      get: { ...legacyOpenApi!.get!, operationId: "getOpenApiV2" },
+    },
+    [`${API_V2}/openapi.yaml`]: openApiYaml,
+    "/v2/openapi.yaml": {
+      get: { ...openApiYaml.get!, operationId: "getOpenApiYamlRootV2" },
+    },
     ...apiPaths(API_V1),
+    ...apiPaths(API_V2),
     ...apiPaths(API_ALIAS),
   };
   for (const network of options.networks) {
     Object.assign(paths, apiPaths(`${API_V1}/${network}`));
+    Object.assign(paths, apiPaths(`${API_V2}/${network}`));
     Object.assign(paths, apiPaths(`${API_ALIAS}/${network}`));
   }
 
@@ -3464,8 +3604,8 @@ export function buildOpenApiDocument(options: OpenApiOptions): OpenApiDocument {
       description:
         "The API serves a projection of the Payflow contracts' events: plans, mandates, the charges settled against them and the vault balances behind them.\n\n" +
         "Every amount is a decimal string in the token's smallest unit (stroops for XLM), never a JSON number, so no precision is lost. Every non-2xx response uses the same envelope, `{ \"error\": { \"code\", \"message\", \"requestId\" } }`, where `code` is stable per condition.\n\n" +
-        "The API is versioned: `/api/v1/...` is the canonical surface and `/api/...` is an alias of it, answered by the same router from the same projection. A breaking change goes into the next version instead of altering `/api/v1`.\n\n" +
-        "When the instance serves more than one network, the same paths are also reachable under `/api/v1/<network>/...` and `/api/<network>/...`.\n\n" +
+        "The versioned API serves `/api/v1/...` and `/api/v2/...` from shared handlers with version-specific response serializers; `/api/...` remains an alias of v1. The v2 response contract currently matches v1, while future breaking changes can be isolated to v2.\n\n" +
+        "When the instance serves more than one network, the same paths are also reachable under `/api/v1/<network>/...`, `/api/v2/<network>/...` and `/api/<network>/...`.\n\n" +
         "What changed in the API between releases, and how long a deprecated field or route keeps working before it is removed, is recorded in [API_CHANGELOG.md](API_CHANGELOG.md).",
       license: { name: "Apache-2.0", identifier: "Apache-2.0" },
     },
@@ -3473,7 +3613,7 @@ export function buildOpenApiDocument(options: OpenApiOptions): OpenApiDocument {
       {
         url: "/",
         description:
-          "This service. API paths are absolute: /api/v1/... is the canonical versioned API and /api/... is an alias of it.",
+          "This service. API paths are absolute: /api/v1/... and /api/v2/... are versioned APIs; /api/... is an alias of v1.",
       },
     ],
     tags: [
