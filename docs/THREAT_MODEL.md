@@ -119,7 +119,7 @@ graph LR
 | Event stream | `GET /api/v1/stream` | None | Server-sent events; at most 100 open streams per stream router (7.7). |
 | SEP-10 sign-in | `GET`/`POST /api/v1/auth` | None to ask; the signed challenge to exchange | Mounted only with `SEP10_SIGNING_KEY`, `SEP10_JWT_SECRET` and `SEP10_HOME_DOMAIN` set. CORS `*` on these paths, as SEP-10 requires. |
 | Merchant management | `POST /api/v1/webhooks`, `GET /api/v1/webhooks`, `DELETE /api/v1/webhooks/:id`, `POST /api/v1/webhooks/:id/{rotate,test}`, `GET /api/v1/webhooks/:id/deliveries`, `GET`/`PUT /api/v1/merchants/:address/notification-preferences` | Merchant signature or SEP-10 JWT | Writes are scoped to the proven merchant account. |
-| Operator | `POST /admin/{reindex,keeper/run,indexer/pause,indexer/resume,data/prune}`, `GET /admin/{keeper/backoff,audit-logs,past-due}` | Admin bearer token | Absent (404) without `ADMIN_TOKEN`/`ADMIN_TOKENS`. Not rate-limited (7.1). |
+| Operator | `POST /admin/{reindex,keeper/run,indexer/pause,indexer/resume,data/prune,db/vacuum}`, `GET /admin/{keeper/backoff,audit-logs,past-due}` | Admin bearer token | Absent (404) without `ADMIN_TOKEN`/`ADMIN_TOKENS`. Not rate-limited (7.1). |
 | Probes and metadata | `GET /health`, `/ready`, `/version` | None | `/health` includes the RPC endpoint URLs (7.5). |
 | Metrics | `GET /metrics` | None | Only with `METRICS_ENABLED=true` (7.12). |
 | Documentation | `GET /api/openapi.json`, `/api/docs` and its scripts | None | Static, served from the process. |
@@ -387,6 +387,16 @@ beside the name.
   receivers must drop an `Idempotency-Key` they have already processed.
 - **Opt-in surfaces.** `/admin`, `/metrics`, SEP-10 and the keeper are absent
   unless configured.
+- **Audit records.** Every `POST`, `PUT`, `PATCH` and `DELETE` request that
+  reaches an API or mounted admin router writes a structured row to the
+  per-network `audit_logs` table, including failures. It records the method
+  and route template, actor (`api_key:<id>` or `internal`), resource type and
+  ID when available, Unix timestamp, client IP and success/error code. Audit
+  rows contain no request or response body, query values, authorization
+  credentials, webhook signing secrets or private keys. Existing audit error
+  text redacts Stellar secret seeds and common secret/private-key assignments.
+  The table is part of the database backup/retention boundary and is readable
+  through the authenticated `/admin/audit-logs` endpoint.
 
 ---
 
@@ -396,7 +406,7 @@ beside the name.
   authentication; add it to section 5.
 - A new write route needs a merchant proof (a signed message with its own
   prefix, or a SEP-10 JWT) or an admin token with a scope check, and an entry
-  in section 5.
+  in section 5. The shared audit middleware records its write attempts.
 - A new admin route must call `hasScope` for a named scope.
 - A new outbound request to a caller-chosen destination inherits 7.3 and 7.4.
 - A new field in `/health` or `/version` is public; it must not carry a URL
