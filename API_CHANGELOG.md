@@ -134,8 +134,11 @@ release that ships them numbers them here.
 - `POST /api/webhooks/:id/test` — deliver a signed `ping` event and report the
   attempt's status code and latency. Receivers see a new `event` value,
   `ping`.
-- `GET /api/webhooks/:id/deliveries` — the webhook's last 100 delivery
-  attempts.
+- `GET /api/webhooks/:id/deliveries` — paginated history of the webhook's
+  last 100 delivery attempts, including request-body hash, bounded response
+  snippet and latency.
+- `POST /api/webhooks/:id/deliveries/:deliveryId/redeliver` — immediately
+  retry a recorded delivery with its original payload and idempotency key.
 - `GET /api/auth` and `POST /api/auth` — SEP-10 sign-in. Every webhook route
   also accepts the issued JWT as `Authorization: Bearer <token>`; signed
   messages keep working unchanged.

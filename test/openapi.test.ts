@@ -229,6 +229,7 @@ describe("the OpenAPI document", () => {
       "/api/webhooks/{id}/rotate",
       "/api/webhooks/{id}/test",
       "/api/webhooks/{id}/deliveries",
+      "/api/webhooks/{id}/deliveries/{deliveryId}/redeliver",
     ]) {
       assert.ok(path in spec.paths, `${path} is missing from the OpenAPI document`);
     }

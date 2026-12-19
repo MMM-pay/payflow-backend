@@ -683,11 +683,19 @@ export interface WebhookDelivery {
   nextRetryAt: number | null;
   /** Unix seconds. */
   attemptedAt: number;
+  /** SHA-256 of the exact JSON request body, or null for attempts predating this field. */
+  requestBodyHash: string | null;
+  /** At most 512 bytes of the endpoint's response body; null if no response arrived. */
+  responseBodySnippet: string | null;
+  /** Round-trip time in milliseconds, or null for attempts predating this field. */
+  latencyMs: number | null;
 }
 
 export interface WebhookDeliveriesResponse {
   webhookId: number;
   deliveries: WebhookDelivery[];
+  /** Opaque cursor to fetch the next page; null on the final page. */
+  nextCursor: string | null;
 }
 
 /** `GET /api/auth`: a SEP-10 challenge transaction for the client to sign. */

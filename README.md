@@ -594,7 +594,8 @@ unversioned `/api/<network>/...` paths remain as aliases.
 | `GET` / `PUT` | `/api/merchants/:address/notification-preferences` | Read or set the webhook events enabled for a merchant (`charged`, `charge.failing`, `charge.recovered`); signed merchant proof or SEP-10 bearer token required |
 | `POST` | `/api/webhooks/:id/rotate` | Replace a webhook's signing secret; both secrets sign during the overlap |
 | `POST` | `/api/webhooks/:id/test` | Send a signed `ping` through the normal delivery path; returns status code and latency |
-| `GET` | `/api/webhooks/:id/deliveries` | The webhook's last 100 delivery attempts: event, status code, error, attempt, next retry |
+| `GET` | `/api/webhooks/:id/deliveries?cursor=&limit=` | Paginated history of the webhook's last 100 attempts, including request hash, response snippet and latency |
+| `POST` | `/api/webhooks/:id/deliveries/:deliveryId/redeliver` | Immediately retry a recorded delivery |
 | `GET` / `POST` | `/api/auth` | SEP-10 challenge, and a JWT for a signed challenge (only when `SEP10_SIGNING_KEY` is set) |
 | `GET` | `/api/vault/:address` | Latest balance per token |
 | `GET` | `/api/vault/:address/events?limit=` | Vault deposit, withdrawal and debit history, newest first |
@@ -1032,10 +1033,18 @@ headers, same signatures, same retries — and answers with the attempt's
 
 `GET /api/webhooks/:id/deliveries` (signed over
 `payflow-webhook-deliveries:v1:<merchant>:<id>:<timestamp>`, as query
-parameters) lists the webhook's last 100 delivery attempts, newest first: a
-delivery that failed and was retried shows each attempt, with its status code,
-error and the retry it scheduled. Older attempts are pruned as new ones are
-written.
+parameters) lists the webhook's last 100 delivery attempts, newest first. It
+uses `limit` (default 100, maximum 100) and the opaque `nextCursor` as `cursor`
+to fetch subsequent pages. A delivery that failed and was retried shows each
+attempt, including its status code, error, scheduled retry, SHA-256 hash of the
+exact request body, response-body snippet (at most 512 bytes), and latency in
+milliseconds. Older attempts are pruned as new ones are written.
+
+`POST /api/webhooks/:id/deliveries/:deliveryId/redeliver` (signed over
+`payflow-webhook-redeliver:v1:<merchant>:<id>:<deliveryId>:<timestamp>`)
+immediately retries that delivery using the original payload and idempotency
+key, and returns the same status, status code, latency, error and retry fields
+as the test-event endpoint. A deleted webhook cannot be redelivered.
 
 #### SEP-10 sign-in
 
@@ -1062,6 +1071,7 @@ the server's public key as `SIGNING_KEY` and the endpoint as
 | `invalid_ids` | 400 | `?ids=` contains a non-positive-integer token, or a `POST /api/mandates/batch` body is malformed |
 | `too_many_ids` | 400 | `?ids=` lists more than 100 ids, or a `POST /api/mandates/batch` body lists more than 50 ids |
 | `invalid_request` | 400 | A query or path parameter is not valid; `error.details` says which |
+| `conflict` | 409 | A webhook delivery is already being redelivered |
 | `payload_too_large` | 413 | A JSON or SEP-10 form request body exceeds the 64 KB limit |
 | `invalid_token_id` | 400 | `GET /api/tokens/:id` with a malformed contract id |
 | `token_metadata_unavailable` | 502 | `GET /api/tokens/:id` while the token contract cannot be read |

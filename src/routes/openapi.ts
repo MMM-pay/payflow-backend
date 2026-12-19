@@ -841,10 +841,21 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         tags: ["webhooks"],
         summary: "A webhook's delivery history",
         description:
-          "The webhook's last 100 delivery attempts, newest first; a delivery that failed and was retried shows every attempt. A deleted webhook keeps its history. " +
+          "The webhook's last 100 delivery attempts, paginated newest first; a delivery that failed and was retried shows every attempt. Each attempt includes the SHA-256 request-body hash, a response-body snippet capped at 512 bytes, and latency. A deleted webhook keeps its history. " +
           MERCHANT_PROOF("payflow-webhook-deliveries:v1:<merchant>:<id>:<timestamp>"),
         operationId: `listWebhookDeliveries${operationSuffix(root)}`,
-        parameters: [webhookIdParameter(), ...merchantProofQuery("payflow-webhook-deliveries:v1:<merchant>:<id>:<timestamp>")],
+        parameters: [
+          webhookIdParameter(),
+          ...merchantProofQuery("payflow-webhook-deliveries:v1:<merchant>:<id>:<timestamp>"),
+          cursorParameter(),
+          {
+            name: "limit",
+            in: "query",
+            required: false,
+            description: "Number of attempts per page, capped at 100; defaults to 100.",
+            schema: { type: "integer", minimum: 1, maximum: 100, default: 100 },
+          },
+        ],
         responses: {
           "200": {
             description: "The attempts.",
@@ -855,8 +866,12 @@ function apiPaths(root: string): Record<string, PathItemObject> {
                   properties: {
                     webhookId: { type: "integer" },
                     deliveries: { type: "array", items: { $ref: "#/components/schemas/WebhookDelivery" } },
+                    nextCursor: {
+                      type: ["string", "null"],
+                      description: "Opaque cursor to fetch the next page; null on the final page.",
+                    },
                   },
-                  required: ["webhookId", "deliveries"],
+                  required: ["webhookId", "deliveries", "nextCursor"],
                 },
               },
             },
@@ -864,6 +879,39 @@ function apiPaths(root: string): Record<string, PathItemObject> {
           "400": invalidRequest(),
           "401": unauthorizedProof(),
           "404": errorResponse('No webhook with that id belongs to the merchant (error.code = "not_found").'),
+        },
+      },
+    },
+    [p("/webhooks/{id}/deliveries/{deliveryId}/redeliver")]: {
+      post: {
+        tags: ["webhooks"],
+        summary: "Redeliver a webhook delivery",
+        description:
+          "Immediately retries a recorded delivery through the normal signed delivery path. The delivery keeps its original idempotency key and payload. " +
+          MERCHANT_PROOF("payflow-webhook-redeliver:v1:<merchant>:<id>:<deliveryId>:<timestamp>"),
+        operationId: `redeliverWebhookDelivery${operationSuffix(root)}`,
+        parameters: [
+          webhookIdParameter(),
+          {
+            name: "deliveryId",
+            in: "path",
+            required: true,
+            description: "The deliveryId returned in the delivery history.",
+            schema: { type: "integer", minimum: 1 },
+          },
+        ],
+        requestBody: merchantProofBody(
+          "payflow-webhook-redeliver:v1:<merchant>:<id>:<deliveryId>:<timestamp>",
+        ),
+        responses: {
+          "200": {
+            description: "The result of the immediate attempt.",
+            content: { "application/json": { schema: { $ref: "#/components/schemas/WebhookTestResult" } } },
+          },
+          "400": invalidRequest(),
+          "401": unauthorizedProof(),
+          "404": errorResponse('No active webhook delivery with that id belongs to the merchant (error.code = "not_found").'),
+          "409": errorResponse('A redelivery is already in progress (error.code = "conflict").'),
         },
       },
     },
@@ -2938,8 +2986,30 @@ function componentSchemas(): Record<string, SchemaObject> {
         },
         nextRetryAt: { type: ["integer", "null"], description: "Unix seconds." },
         attemptedAt: { type: "integer", description: "Unix seconds." },
+        requestBodyHash: {
+          type: ["string", "null"],
+          description: "SHA-256 hex digest of the exact JSON request body; null for historical attempts predating this field.",
+        },
+        responseBodySnippet: {
+          type: ["string", "null"],
+          description: "Response-body prefix capped at 512 bytes; null if no response arrived.",
+        },
+        latencyMs: { type: ["integer", "null"], description: "Round-trip time in milliseconds; null for older attempts." },
       },
-      required: ["id", "deliveryId", "eventId", "attempt", "status", "statusCode", "error", "nextRetryAt", "attemptedAt"],
+      required: [
+        "id",
+        "deliveryId",
+        "eventId",
+        "attempt",
+        "status",
+        "statusCode",
+        "error",
+        "nextRetryAt",
+        "attemptedAt",
+        "requestBodyHash",
+        "responseBodySnippet",
+        "latencyMs",
+      ],
     },
     AuthChallenge: {
       type: "object",

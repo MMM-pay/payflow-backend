@@ -429,7 +429,7 @@ export class PayflowClient {
     return this.request<WebhookRegistration>(new URL(`${API_PATH}/webhooks`, this.baseUrl), {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ merchant, url, secret, ...proof }),
+      body: JSON.stringify({ ...proof, merchant, url, secret }),
     });
   }
 
@@ -437,7 +437,7 @@ export class PayflowClient {
   listWebhooks(merchant: string, proof: WebhookProof): Promise<WebhookListResponse> {
     return this.get<WebhookListResponse>(
       `${API_PATH}/webhooks`,
-      { merchant, ...proof },
+      { ...proof, merchant },
     );
   }
 
@@ -469,18 +469,48 @@ export class PayflowClient {
   }
 
   /** List a webhook's last 100 delivery attempts, newest first. */
-  listWebhookDeliveries(id: number, proof: WebhookProof): Promise<WebhookDeliveriesResponse> {
+  listWebhookDeliveries(
+    id: number,
+    proof: WebhookProof,
+    page: WebhookDeliveryPage = {},
+  ): Promise<WebhookDeliveriesResponse> {
     return this.get<WebhookDeliveriesResponse>(
       `${API_PATH}/webhooks/${id}/deliveries`,
-      { ...proof },
+      { ...proof, ...page },
+    );
+  }
+
+  /** Immediately redeliver one of the webhook's recorded deliveries. */
+  redeliverWebhookDelivery(
+    id: number,
+    deliveryId: number,
+    proof: WebhookProof,
+  ): Promise<WebhookTestResult> {
+    return this.request<WebhookTestResult>(
+      new URL(`${API_PATH}/webhooks/${id}/deliveries/${deliveryId}/redeliver`, this.baseUrl),
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(proof),
+      },
     );
   }
 }
 
 /** Proof of control of a merchant address for webhook management endpoints. */
 export interface WebhookProof {
+  /** Merchant address for signed requests; may be omitted with a SEP-10 bearer token. */
+  merchant?: string;
   /** Unix seconds, within ten minutes of the API's clock. */
   timestamp: number;
   /** Base64 ed25519 signature of the endpoint's documented message. */
   signature: string;
+}
+
+/** Keyset pagination for webhook delivery history. */
+export interface WebhookDeliveryPage {
+  /** Opaque nextCursor returned by the previous page. */
+  cursor?: string;
+  /** Number of attempts to return (maximum 100). */
+  limit?: number;
 }
