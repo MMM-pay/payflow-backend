@@ -7,6 +7,10 @@ All notable changes to payflow-backend. The format follows
 ## [Unreleased]
 
 ### Added
+- **Batch mandate status lookup (#453).** `POST /api/mandates/batch` takes up to
+  50 ids in one request and returns a map of id to mandate object, with a
+  per-id error for ids that do not exist; more than 50 ids is
+  `400 too_many_ids`. Documented in the OpenAPI spec.
 - **Merchant volume per token (#486).** `GET /api/merchants/:address/volume`
   returns `{ date, token, volume }` points of the gross amount billed per
   `hour`, `day` or `week` bucket, optionally for one `token` and a `from`/`to`

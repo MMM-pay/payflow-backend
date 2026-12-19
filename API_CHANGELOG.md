@@ -60,6 +60,11 @@ release that ships them numbers them here.
 
 ### Added
 
+- `POST /api/mandates/batch` — look up up to 50 mandates in one request. The
+  body is `{ "ids": ["1", "2"] }`; the response is `{ "mandates": { "1": {...} },
+  "errors": { "999": { "code": "mandate_not_found", "message": "..." } } }`.
+  More than 50 ids is `400` with `error.code = "too_many_ids"`; a malformed
+  body or id is `400` with `error.code = "invalid_ids"`.
 - `charge_success_rate_30d` on every plan in `/api/plans` and
   `/api/plans/:id` — `settled / (settled + failed)` of the keeper's charge
   attempts on the plan's mandates over the last 30 days, between 0 and 1;
@@ -136,8 +141,11 @@ release that ships them numbers them here.
 - `POST /api/webhooks/:id/test` — deliver a signed `ping` event and report the
   attempt's status code and latency. Receivers see a new `event` value,
   `ping`.
-- `GET /api/webhooks/:id/deliveries` — the webhook's last 100 delivery
-  attempts.
+- `GET /api/webhooks/:id/deliveries` — paginated history of the webhook's
+  last 100 delivery attempts, including request-body hash, bounded response
+  snippet and latency.
+- `POST /api/webhooks/:id/deliveries/:deliveryId/redeliver` — immediately
+  retry a recorded delivery with its original payload and idempotency key.
 - `GET /api/auth` and `POST /api/auth` — SEP-10 sign-in. Every webhook route
   also accepts the issued JWT as `Authorization: Bearer <token>`; signed
   messages keep working unchanged.

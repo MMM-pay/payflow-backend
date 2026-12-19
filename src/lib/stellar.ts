@@ -259,8 +259,11 @@ export function makeRpc(
     urls = target.SOROBAN_RPC_URL;
   } else if ("rpcUrls" in target && Array.isArray((target as { rpcUrls: string[] }).rpcUrls)) {
     urls = (target as { rpcUrls: string[] }).rpcUrls;
-  } else if ("rpcUrl" in target && typeof target.rpcUrl === "string") {
-    urls = target.rpcUrl.split(",").map((s) => s.trim()).filter(Boolean);
+  } else if ("rpcUrl" in target) {
+    // A network carries either the parsed list from SOROBAN_RPC_URL or the
+    // single string of a per-network override.
+    const raw = target.rpcUrl as string | string[];
+    urls = Array.isArray(raw) ? raw : raw.split(",").map((s) => s.trim()).filter(Boolean);
   }
   return new FailoverRpc(urls, dial);
 }

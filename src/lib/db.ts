@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS plans (
   deleted_at          INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS plans_merchant ON plans(merchant);
+CREATE INDEX IF NOT EXISTS plans_name_lower ON plans(LOWER(name));
 
 CREATE TABLE IF NOT EXISTS mandates (
   id                  INTEGER PRIMARY KEY,
@@ -266,16 +267,19 @@ INSERT OR IGNORE INTO webhook_event_receipts (webhook_id, event_key)
 -- then succeeded shows both. Pruned to the newest 100 rows per webhook on
 -- every insert; the index serves both the prune and the newest-first read.
 CREATE TABLE IF NOT EXISTS webhook_attempts (
-  id            INTEGER PRIMARY KEY,
-  webhook_id    INTEGER NOT NULL,
-  delivery_id   INTEGER NOT NULL,
-  event_id      TEXT    NOT NULL,
-  attempt       INTEGER NOT NULL,
-  status        TEXT    NOT NULL,   -- the delivery's status after the attempt
-  http_status   INTEGER,
-  error         TEXT,
-  next_retry_at INTEGER,
-  attempted_at  INTEGER NOT NULL
+  id                    INTEGER PRIMARY KEY,
+  webhook_id            INTEGER NOT NULL,
+  delivery_id           INTEGER NOT NULL,
+  event_id              TEXT    NOT NULL,
+  attempt               INTEGER NOT NULL,
+  status                TEXT    NOT NULL,   -- the delivery's status after the attempt
+  http_status           INTEGER,
+  error                 TEXT,
+  next_retry_at         INTEGER,
+  attempted_at          INTEGER NOT NULL,
+  request_body_hash     TEXT,
+  response_body_snippet TEXT,
+  latency_ms            INTEGER
 );
 CREATE INDEX IF NOT EXISTS webhook_attempts_webhook ON webhook_attempts(webhook_id, id);
 
@@ -405,6 +409,11 @@ const ADDED_COLUMNS: ReadonlyArray<[table: string, column: string, decl: string]
   ["webhooks", "previous_secret_expires_at", "INTEGER"],
   ["webhooks", "circuit_open_until", "INTEGER"],
   ["webhooks", "circuit_half_open", "INTEGER NOT NULL DEFAULT 0"],
+  ["webhook_attempts", "request_body_hash", "TEXT"],
+  ["webhook_attempts", "response_body_snippet", "TEXT"],
+  ["webhook_attempts", "latency_ms", "INTEGER"],
+  // Every existing webhook keeps receiving every event after the upgrade.
+  ["webhooks", "events", 'TEXT NOT NULL DEFAULT \'["charged","charge.failing","charge.recovered"]\''],
 ];
 
 /**
@@ -416,6 +425,9 @@ const ADDED_COLUMNS: ReadonlyArray<[table: string, column: string, decl: string]
  * table b-tree.
  */
 const ADDED_INDEXES: ReadonlyArray<[table: string, name: string, columns: string]> = [
+  // Discovery name-prefix search (#225): index the normalized name so a
+  // case-insensitive prefix is a range read, not a scan of every plan.
+  ["plans", "plans_name_lower", "LOWER(name)"],
   ["mandates", "mandates_merchant_status_period_amount", "merchant, status, period, amount"],
   ["charges", "charges_merchant_amount", "merchant, amount"],
   ["charges", "charges_subscriber_amount_fee", "subscriber, amount, fee"],

@@ -74,6 +74,13 @@ describe("forward-only schema migrations", () => {
       );
       INSERT INTO webhooks VALUES (9, 'merchant', 'https://example.test', 'secret',
         1, 0, 0, NULL, NULL, 42);
+      CREATE TABLE webhook_attempts (
+        id INTEGER PRIMARY KEY, webhook_id INTEGER NOT NULL, delivery_id INTEGER NOT NULL,
+        event_id TEXT NOT NULL, attempt INTEGER NOT NULL, status TEXT NOT NULL,
+        http_status INTEGER, error TEXT, next_retry_at INTEGER, attempted_at INTEGER NOT NULL
+      );
+      INSERT INTO webhook_attempts VALUES
+        (12, 9, 8, 'charge:tx:1', 1, 'delivered', 200, NULL, NULL, 42);
     `);
 
     migrate(db);
@@ -118,6 +125,16 @@ describe("forward-only schema migrations", () => {
     assert.equal(webhook.url, "https://example.test");
     assert.equal(webhook.secret, "secret");
     assert.equal(webhook.previous_secret, null);
+    const oldAttempt = db.prepare("SELECT * FROM webhook_attempts WHERE id = 12").get() as {
+      request_body_hash: string | null;
+      response_body_snippet: string | null;
+      latency_ms: number | null;
+      event_id: string;
+    };
+    assert.equal(oldAttempt.event_id, "charge:tx:1");
+    assert.equal(oldAttempt.request_body_hash, null);
+    assert.equal(oldAttempt.response_body_snippet, null);
+    assert.equal(oldAttempt.latency_ms, null);
     assert.equal(webhook.previous_secret_expires_at, null);
 
     const plansColumnsBefore = db.prepare("SELECT name FROM pragma_table_info('plans') ORDER BY cid").all();

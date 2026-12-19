@@ -8,6 +8,7 @@ import {
 import { MAX_CHURN_BUCKETS, SECONDS_PER_MONTH, SECONDS_PER_YEAR } from "../routes/helpers.ts";
 import type {
   ChargeAttemptRow,
+  ChargeHistoryRow,
   ChargeRow,
   ChurnBucket,
   ChurnBucketSize,
@@ -46,6 +47,9 @@ export interface ListCursorFilter {
 export interface ListPlansFilter extends ListCursorFilter {
   merchant?: string | undefined;
   q?: string | undefined;
+  namePrefix?: string | undefined;
+  active?: boolean | undefined;
+  token?: string | undefined;
 }
 
 export interface ListMandatesFilter extends ListCursorFilter {
@@ -116,6 +120,24 @@ function planFilter(filter: Omit<ListPlansFilter, "cursor" | "limit">): {
       .replace(/_/g, "\\_");
     conditions.push("LOWER(name) LIKE LOWER(?) ESCAPE '\\'");
     args.push(`%${escaped}%`);
+  }
+  if (filter.namePrefix) {
+    const escaped = filter.namePrefix
+      .replace(/\\/g, "\\\\")
+      .replace(/%/g, "\\%")
+      .replace(/_/g, "\\_");
+    // Prefix (not substring) so the plans_name_lower index can serve the
+    // range; LIKE wildcards in the caller's prefix stay literal.
+    conditions.push("LOWER(name) LIKE LOWER(?) ESCAPE '\\'");
+    args.push(`${escaped}%`);
+  }
+  if (filter.active !== undefined) {
+    conditions.push("active = ?");
+    args.push(filter.active ? 1 : 0);
+  }
+  if (filter.token) {
+    conditions.push("token = ?");
+    args.push(filter.token);
   }
 
   return { where: conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "", args };
@@ -405,7 +427,31 @@ export async function listMandates(
     args.push(filter.status);
   }
   const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
-  return cursorPage<MandateRow>(db, "FROM mandates", clause, args, filter);
+  const page = await cursorPage<MandateRow>(db, "FROM mandates", clause, args, filter);
+  return { ...page, rows: page.rows.map(publicMandate) };
+}
+
+/**
+ * `status_ledger` only orders lifecycle events inside the indexer; it is not
+ * part of the API's mandate shape, so reads drop it before answering.
+ */
+function publicMandate(row: MandateRow): MandateRow {
+  const { status_ledger: _, ...rest } = row as MandateRow & { status_ledger?: number };
+  return rest;
+}
+
+/**
+ * Look up a set of mandates by on-chain id in one query. Unknown ids are
+ * absent from the result; the caller maps them to per-id errors.
+ */
+export async function getMandatesByIds(db: Storage, ids: number[]): Promise<MandateRow[]> {
+  const unique = [...new Set(ids)];
+  if (unique.length === 0) return [];
+  const rows = await db.all<MandateRow>(
+    `SELECT * FROM mandates WHERE id IN (${unique.map(() => "?").join(",")})`,
+    unique,
+  );
+  return rows.map(publicMandate);
 }
 
 /** Look up a single mandate by on-chain id. */
@@ -413,7 +459,8 @@ export async function getMandateById(
   db: Storage,
   id: number,
 ): Promise<MandateRow | undefined> {
-  return db.get<MandateRow>("SELECT * FROM mandates WHERE id = ?", [id]);
+  const row = await db.get<MandateRow>("SELECT * FROM mandates WHERE id = ?", [id]);
+  return row && publicMandate(row);
 }
 
 /** Resolve the merchant for a mandate when an event only includes its id. */
@@ -454,6 +501,53 @@ export async function listMandateCharges(
     `SELECT * FROM charges WHERE ${where.join(" AND ")} ORDER BY ledger DESC LIMIT ?`,
     args,
   );
+}
+
+/** Keyset position in a mandate's charge history: (ledger DESC, tx_hash ASC). */
+export interface ChargeHistoryCursor {
+  ledger: number;
+  txHash: string;
+}
+
+/**
+ * One cursor page of a mandate's charge history (#227), newest first, with
+ * the amount/fee breakdown (`gross_amount = amount + fee`, `net_amount =
+ * amount`) computed in bigint so no precision is lost. Fetches one extra row
+ * to tell whether a further page exists; the cursor is a keyset position,
+ * never an offset, so charges indexed between pages cannot skip or repeat.
+ */
+export async function listMandateChargePage(
+  db: Storage,
+  mandateId: number,
+  limit: number,
+  from?: number,
+  to?: number,
+  cursor?: ChargeHistoryCursor,
+): Promise<{ charges: ChargeHistoryRow[]; nextCursor: ChargeHistoryCursor | null }> {
+  const where = ["mandate_id = ?"];
+  const args: unknown[] = [mandateId];
+  if (from !== undefined) { where.push("created_at >= ?"); args.push(from * 1000); }
+  if (to !== undefined) { where.push("created_at < ?"); args.push((to + 1) * 1000); }
+  if (cursor !== undefined) {
+    where.push("(ledger < ? OR (ledger = ? AND tx_hash > ?))");
+    args.push(cursor.ledger, cursor.ledger, cursor.txHash);
+  }
+  args.push(limit + 1);
+  const rows = await db.all<ChargeRow>(
+    `SELECT * FROM charges WHERE ${where.join(" AND ")} ORDER BY ledger DESC, tx_hash ASC LIMIT ?`,
+    args,
+  );
+  const page = rows.slice(0, limit);
+  const charges = page.map((row) => ({
+    ...row,
+    gross_amount: String(BigInt(row.amount) + BigInt(row.fee)),
+    net_amount: row.amount,
+  }));
+  const last = page[page.length - 1];
+  return {
+    charges,
+    nextCursor: rows.length > limit && last ? { ledger: last.ledger, txHash: last.tx_hash } : null,
+  };
 }
 
 /**
@@ -1048,7 +1142,7 @@ export async function getSubscriberExport(
   return {
     subscriber,
     exportedAt: new Date().toISOString(),
-    mandates,
+    mandates: mandates.map(publicMandate),
     charges,
     chargeAttempts: attemptRows,
     totalPaid,
@@ -1069,7 +1163,7 @@ export async function getSubscriberSummary(
   );
   return {
     subscriber,
-    mandates,
+    mandates: mandates.map(publicMandate),
     totalPaid: paid.reduce((total, charge) => total + BigInt(charge.amount) + BigInt(charge.fee), 0n).toString(),
   };
 }

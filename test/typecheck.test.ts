@@ -32,6 +32,8 @@ describe("test files are type-checked", () => {
     try {
       await cp(join(root, "src"), join(dir, "src"), { recursive: true });
       await cp(join(root, "test"), join(dir, "test"), { recursive: true });
+      // Tests import the benchmarks (the SLO check), so those come along too.
+      await cp(join(root, "benchmarks"), join(dir, "benchmarks"), { recursive: true });
       await cp(join(root, "tsconfig.json"), join(dir, "tsconfig.json"));
       await cp(join(root, "tsconfig.test.json"), join(dir, "tsconfig.test.json"));
       // The package manifest decides that the files are ES modules, which is

@@ -26,6 +26,12 @@ import type { PlanPage, PlanRow, PlanStatsResponse } from "./types.ts";
 /** The orders `GET /plans?sort=` accepts besides the default, newest first. */
 const planSortSchema = z.enum(["subscribers"]);
 
+/** `GET /plans?active=` accepts `true` or `false`. */
+const activeSchema = z.enum(["true", "false"]).transform((value) => value === "true");
+
+/** A token contract id filter: `native` or a C... contract address. */
+const tokenSchema = z.string().min(1, "must not be empty").max(128);
+
 /**
  * `GET /plans` and `GET /plans/:id`.
  *
@@ -55,7 +61,7 @@ export function plansRouter(db: Storage, tokens: TokenMetadataService): Router {
     );
   };
 
-  r.get("/plans", queryOnly("merchant", "q", "cursor", "limit", "sort"), async (req, res) => {
+  r.get("/plans", queryOnly("merchant", "q", "name_prefix", "active", "token", "cursor", "limit", "sort"), async (req, res) => {
     const merchant = validate(
       req,
       res,
@@ -72,6 +78,18 @@ export function plansRouter(db: Storage, tokens: TokenMetadataService): Router {
       present(req.query.q),
     );
     if (!q.ok) return;
+    const namePrefix = validate(
+      req,
+      res,
+      "name_prefix",
+      z.string().min(1, "must not be empty").max(256, "must be at most 256 characters").optional(),
+      present(req.query.name_prefix),
+    );
+    if (!namePrefix.ok) return;
+    const active = validate(req, res, "active", activeSchema.optional(), present(req.query.active));
+    if (!active.ok) return;
+    const token = validate(req, res, "token", tokenSchema.optional(), present(req.query.token));
+    if (!token.ok) return;
     const cursor = validate(
       req,
       res,
@@ -98,6 +116,9 @@ export function plansRouter(db: Storage, tokens: TokenMetadataService): Router {
       const rows = await listPlansBySubscribers(db, {
         merchant: merchant.value,
         q: q.value,
+        namePrefix: namePrefix.value,
+        active: active.value,
+        token: token.value,
         limit: limitOf(limit.value),
       });
       const body: PlanPage = { plans: await enrich(rows), nextCursor: null };
@@ -108,6 +129,9 @@ export function plansRouter(db: Storage, tokens: TokenMetadataService): Router {
     const page = await listPlans(db, {
       merchant: merchant.value,
       q: q.value,
+        namePrefix: namePrefix.value,
+      active: active.value,
+      token: token.value,
       cursor: cursor.value,
       limit: limitOf(limit.value),
     });
