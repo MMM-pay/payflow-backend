@@ -405,6 +405,8 @@ const ADDED_COLUMNS: ReadonlyArray<[table: string, column: string, decl: string]
   ["webhooks", "previous_secret_expires_at", "INTEGER"],
   ["webhooks", "circuit_open_until", "INTEGER"],
   ["webhooks", "circuit_half_open", "INTEGER NOT NULL DEFAULT 0"],
+  // Every existing webhook keeps receiving every event after the upgrade.
+  ["webhooks", "events", 'TEXT NOT NULL DEFAULT \'["charged","charge.failing","charge.recovered"]\''],
 ];
 
 /**

@@ -16,6 +16,7 @@ import { test, describe, before, after } from "node:test";
 import type { Server } from "node:http";
 import { Keypair, Networks } from "@stellar/stellar-sdk";
 import { openDatabase } from "../src/lib/db.ts";
+import { asStorage } from "../src/lib/store/index.ts";
 import { createApp } from "../src/app.ts";
 import type { Config, NetworkConfig } from "../src/config.ts";
 import { Sep10Auth } from "../src/routes/auth.ts";
@@ -68,6 +69,8 @@ const auth = new Sep10Auth({
   issuer: ISSUER,
   tokenTtlS: 900,
   loadAccount: async () => ({ signers: [], mediumThreshold: 1 }),
+  refreshTtlS: 86_400,
+  db: asStorage(db),
 });
 
 before(async () => {

@@ -815,7 +815,7 @@ export class Keeper {
    */
   async dryRun(
     now: number = Math.floor(Date.now() / 1000),
-    limit = BATCH,
+    limit: number = this.maxCharges,
   ): Promise<KeeperDryRunReport> {
     await this.ready;
     const due = await this.queryDue(now, limit);

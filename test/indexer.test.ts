@@ -1034,12 +1034,9 @@ describe("indexer idempotency under random orderings", () => {
     );
   });
 
-  test("an update that arrives before the row it updates is dropped", async () => {
-    // The one ordering the projection does not survive, written down so
-    // the shuffle above is not quietly relying on it. The chain orders
-    // events by ledger, so a charge never reaches the projection before
-    // the subscription that created its mandate; the update simply finds
-    // no row to update, and the charge's own row is still recorded.
+  test("a charge that arrives before its subscription is applied once it lands", async () => {
+    // The charge finds no mandate to update, but its own row is recorded,
+    // and the later subscription catches the mandate up to it (#242).
     const d = db();
     try {
       const ix = indexer(d);
@@ -1051,9 +1048,9 @@ describe("indexer idempotency under random orderings", () => {
         string,
         unknown
       >;
-      assert.equal(mandate.charges_made, 0, "the charge did not advance the mandate");
+      assert.equal(mandate.charges_made, 1, "the mandate caught up with the charge");
       const charges = d.prepare("SELECT COUNT(*) AS n FROM charges").get() as { n: number };
-      assert.equal(charges.n, 1, "the charge itself is still recorded");
+      assert.equal(charges.n, 1, "the charge is recorded exactly once");
     } finally {
       d.close();
     }

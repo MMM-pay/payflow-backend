@@ -58,6 +58,41 @@ function groupByLedger(events: readonly rpc.Api.EventResponse[]): rpc.Api.EventR
   return ledgers;
 }
 
+/** One lifecycle row the timeline already holds, newest first. */
+interface LifecycleRow {
+  kind: string;
+  ledger: number;
+  details: string;
+}
+
+/**
+ * The status a lifecycle timeline row describes, or null when the row names
+ * none. Used to bring a mandate projected after its own lifecycle events back
+ * to the state the chain reached: events delivered out of order are still
+ * recorded on the timeline as they arrive.
+ */
+function lifecycleStatus(row: LifecycleRow): { status: string; endedBy: string | null } | null {
+  switch (row.kind) {
+    case "cancelled":
+      return { status: "Cancelled", endedBy: "subscriber" };
+    case "mandate_ended":
+      return { status: "Cancelled", endedBy: "merchant" };
+    case "mandate_completed":
+      return { status: "Completed", endedBy: null };
+    case "pause_changed": {
+      let paused: unknown;
+      try {
+        paused = (JSON.parse(row.details) as { paused?: unknown }).paused;
+      } catch {
+        return null;
+      }
+      return { status: paused === true ? "Paused" : "Active", endedBy: null };
+    }
+    default:
+      return null;
+  }
+}
+
 /** RPC caps a single getEvents window; stay well inside it. */
 const LEDGER_WINDOW_MAX = 8_000;
 /** Ledgers per batch when `INDEXER_BATCH_SIZE` is not set. */

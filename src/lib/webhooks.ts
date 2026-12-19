@@ -274,7 +274,7 @@ function idempotencyKeyFor(webhookId: number, eventId: string): string {
  * previous one, comma-separated. A receiver accepts the request when any
  * listed signature matches a secret it holds.
  */
-function signatureHeader(payload: string, webhook: WebhookRow, now: number): string {
+function signatureHeader(payload: string, webhook: Omit<WebhookRow, "events">, now: number): string {
   const secrets = [webhook.secret];
   if (webhook.previous_secret !== null && (webhook.previous_secret_expires_at ?? 0) > now) {
     secrets.push(webhook.previous_secret);
@@ -410,9 +410,9 @@ export class WebhookDispatcher {
     // never disagree about the filter.
     const selected = NOTIFICATION_EVENTS.filter((event) => events.includes(event));
     const row = await this.db.get<{ id: number }>(
-      `INSERT INTO webhooks (merchant, url, secret, active, failed, failures, circuit_open_until, circuit_half_open, created_at)
-       VALUES (?, ?, ?, 1, 0, 0, NULL, 0, ?) RETURNING id`,
-      [merchant, url, value, now],
+      `INSERT INTO webhooks (merchant, url, secret, events, active, failed, failures, circuit_open_until, circuit_half_open, created_at)
+       VALUES (?, ?, ?, ?, 1, 0, 0, NULL, 0, ?) RETURNING id`,
+      [merchant, url, value, JSON.stringify(selected), now],
     );
     if (!row) throw new Error("webhook registration insert returned no id");
     return {
@@ -429,7 +429,7 @@ export class WebhookDispatcher {
   async listWebhooks(merchant: string): Promise<Webhook[]> {
     const rows = await this.db.all<WebhookRow>(
       `SELECT id, merchant, url, secret, previous_secret, previous_secret_expires_at,
-              active, failed, failures, last_attempt, last_status, circuit_open_until, circuit_half_open
+              events, active, failed, failures, last_attempt, last_status, circuit_open_until, circuit_half_open
          FROM webhooks
         WHERE merchant = ? AND active = 1
            AND (
@@ -466,7 +466,7 @@ export class WebhookDispatcher {
       circuit_open_until: number | null;
       created_at: number;
     }>(
-        `SELECT id, url, secret, failed, failures, last_attempt, last_status, circuit_open_until, created_at
+        `SELECT id, url, secret, events, failed, failures, last_attempt, last_status, circuit_open_until, created_at
            FROM webhooks
           WHERE merchant = ? AND active = 1
           ORDER BY id DESC`,
@@ -482,6 +482,7 @@ export class WebhookDispatcher {
         merchant,
         url: row.url,
         secretLast4: row.secret.slice(-4),
+        events: parseWebhookEvents(row.events),
         failed: row.failed === 1,
         failures: row.failures,
         lastAttempt: row.last_attempt,
@@ -549,7 +550,7 @@ export class WebhookDispatcher {
   async ping(merchant: string, id: number): Promise<WebhookTestResult | null> {
     const webhook = await this.db.get<WebhookRow>(
         `SELECT id, merchant, url, secret, previous_secret, previous_secret_expires_at,
-                active, failed, failures, last_attempt, last_status, circuit_open_until, circuit_half_open
+                events, active, failed, failures, last_attempt, last_status, circuit_open_until, circuit_half_open
            FROM webhooks
           WHERE id = ? AND merchant = ? AND active = 1`,
       [id, merchant],
@@ -640,11 +641,12 @@ export class WebhookDispatcher {
       previous_secret_expires_at: number | null;
       circuit_open_until: number | null;
       circuit_half_open: number;
+      events: string;
     }>(
         `SELECT d.id, d.webhook_id, d.event_id, d.idempotency_key, d.attempt, d.status,
                 d.http_status, d.error, d.payload, d.retry_at, d.created_at,
                 w.merchant, w.url, w.secret, w.previous_secret, w.previous_secret_expires_at,
-                w.circuit_open_until, w.circuit_half_open
+                w.circuit_open_until, w.circuit_half_open, w.events
            FROM webhook_deliveries d
            JOIN webhooks w ON w.id = d.webhook_id
           WHERE d.status = 'pending' AND d.retry_at <= ?
@@ -698,6 +700,7 @@ export class WebhookDispatcher {
         secret: row.secret,
         previous_secret: row.previous_secret,
         previous_secret_expires_at: row.previous_secret_expires_at,
+        events: row.events,
         circuit_open_until: row.circuit_open_until,
         circuit_half_open: row.circuit_half_open,
         active: 1,
@@ -792,9 +795,17 @@ export class WebhookDispatcher {
   }
 
   /** One pending delivery and a first attempt per webhook, under one idempotency key. */
-  private async broadcast(webhooks: Webhook[], eventId: string, payload: string): Promise<void> {
+  private async broadcast(
+    webhooks: Webhook[],
+    eventId: string,
+    payload: string,
+    event: NotificationEvent,
+  ): Promise<void> {
     const now = Math.floor(Date.now() / 1000);
     for (const webhook of webhooks) {
+      // An unsubscribed event (#271) is never queued, nor allowed to use up a
+      // half-open circuit's single probe.
+      if (!webhook.events.includes(event)) continue;
       if (webhook.failed === 1 && webhook.circuit_open_until !== null) {
         if (webhook.circuit_half_open === 1 || webhook.circuit_open_until > now) continue;
         const claimed = await this.db.get<{ id: number }>(
@@ -857,7 +868,7 @@ export class WebhookDispatcher {
    *  reschedules it with backoff, and five failed attempts mark the
    *  webhook failed. The attempt is logged to the history either way.
    *  Never throws. */
-  private async attempt(delivery: DeliveryRow, webhook: WebhookRow): Promise<AttemptOutcome> {
+  private async attempt(delivery: DeliveryRow, webhook: Omit<WebhookRow, "events">): Promise<AttemptOutcome> {
     const now = Math.floor(Date.now() / 1000);
     let httpStatus: number | null = null;
     let error: string | null = null;

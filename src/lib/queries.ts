@@ -364,7 +364,17 @@ export async function listMandates(
     args.push(filter.status);
   }
   const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
-  return cursorPage<MandateRow>(db, "FROM mandates", clause, args, filter);
+  const page = await cursorPage<MandateRow>(db, "FROM mandates", clause, args, filter);
+  return { ...page, rows: page.rows.map(publicMandate) };
+}
+
+/**
+ * `status_ledger` only orders lifecycle events inside the indexer; it is not
+ * part of the API's mandate shape, so reads drop it before answering.
+ */
+function publicMandate(row: MandateRow): MandateRow {
+  const { status_ledger: _, ...rest } = row as MandateRow & { status_ledger?: number };
+  return rest;
 }
 
 /** Look up a single mandate by on-chain id. */
@@ -372,7 +382,8 @@ export async function getMandateById(
   db: Storage,
   id: number,
 ): Promise<MandateRow | undefined> {
-  return db.get<MandateRow>("SELECT * FROM mandates WHERE id = ?", [id]);
+  const row = await db.get<MandateRow>("SELECT * FROM mandates WHERE id = ?", [id]);
+  return row && publicMandate(row);
 }
 
 /** Resolve the merchant for a mandate when an event only includes its id. */
@@ -1007,7 +1018,7 @@ export async function getSubscriberExport(
   return {
     subscriber,
     exportedAt: new Date().toISOString(),
-    mandates,
+    mandates: mandates.map(publicMandate),
     charges,
     chargeAttempts: attemptRows,
     totalPaid,
@@ -1028,7 +1039,7 @@ export async function getSubscriberSummary(
   );
   return {
     subscriber,
-    mandates,
+    mandates: mandates.map(publicMandate),
     totalPaid: paid.reduce((total, charge) => total + BigInt(charge.amount) + BigInt(charge.fee), 0n).toString(),
   };
 }

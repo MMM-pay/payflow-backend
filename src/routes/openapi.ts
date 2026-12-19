@@ -31,6 +31,7 @@ export interface SchemaObject {
   enum?: unknown[];
   items?: SchemaObject;
   /** The fewest entries an array must have. */
+  maxLength?: number;
   minItems?: number;
   /** The most entries an array may have. */
   maxItems?: number;
