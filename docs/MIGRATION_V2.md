@@ -1,15 +1,13 @@
 # Migrating from API v1 to v2
 
-> **Status: v2 has not shipped.** The API is `/api/v1`, and `/api` is a
-> permanent alias for it. There is no `/api/v2` yet (it is tracked in
-> [#452](https://github.com/MMM-pay/payflow-backend/issues/452)), nothing is
-> deprecated, and no integration needs to change anything today.
+> **Status: `/api/v2` is served, with no breaking changes yet.** It returns
+> the same response shapes as `/api/v1`, `/api` stays an alias for v1, nothing
+> is deprecated, and no integration needs to change anything today.
 >
 > This guide is where every breaking change of v2 is listed, with the reason
-> and the new shape. It is written ahead of the release so that the list is
-> built up change by change, in the same pull request as each change, instead
-> of reconstructed afterwards. Until v2 ships, [the list below](#breaking-changes)
-> is empty.
+> and the new shape. The list is built up change by change, in the same pull
+> request as each change, instead of reconstructed afterwards. Until the first
+> one lands, [the list below](#breaking-changes) is empty.
 
 ## How versions work
 
@@ -53,7 +51,7 @@ unknown), appear in v1 without a new version.
 
 ## Breaking changes
 
-None yet. v2 has not shipped.
+None yet.
 
 | Id | Area | Summary | Replaces | In release |
 | --- | --- | --- | --- | --- |
@@ -128,4 +126,4 @@ that removes something from v1, must in the same pull request:
 - [API conventions](docs/API_CONVENTIONS.md): pagination, filtering, errors,
   amounts and versioning.
 - [#452](https://github.com/MMM-pay/payflow-backend/issues/452): the issue for
-  the `/api/v2` namespace itself.
+  the `/api/v2` namespace.

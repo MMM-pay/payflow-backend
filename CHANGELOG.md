@@ -16,7 +16,7 @@ All notable changes to payflow-backend. The format follows
   volume is no longer used.
 - **`docs/MIGRATION_V2.md` (#477).** How v1 and v2 coexist, the entry format
   for each breaking change, and the checklist for landing one. The list is
-  empty until `/api/v2` ships.
+  empty until the first one lands.
 - **Release images for `linux/amd64` and `linux/arm64`, gated by Trivy
   (#479).** The release workflow scans each platform and publishes only if no
   fixable `CRITICAL` vulnerability is found, with semver tags.

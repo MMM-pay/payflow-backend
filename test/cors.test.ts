@@ -107,10 +107,12 @@ describe("CORS allowlist", () => {
   });
 
   test("SEP-10 endpoints stay open to every wallet, as the spec requires", async () => {
-    const res = await fetch(`${running.base}/api/v1/auth?account=GABC`, {
-      headers: { origin: STRAY },
-    });
-    assert.equal(res.headers.get("access-control-allow-origin"), "*");
+    for (const version of ["v1", "v2"]) {
+      const res = await fetch(`${running.base}/api/${version}/auth?account=GABC`, {
+        headers: { origin: STRAY },
+      });
+      assert.equal(res.headers.get("access-control-allow-origin"), "*");
+    }
   });
 });
 

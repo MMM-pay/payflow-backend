@@ -4,9 +4,9 @@ This document describes the shared query conventions that apply across the
 Payflow REST API. Every endpoint that lists, filters or sorts resources follows
 these rules, so a caller can apply the same pattern everywhere.
 
-The API is served under `/api/v1` (canonical) and `/api` (unversioned alias).
-Both prefixes are identical; existing clients that use `/api` are unaffected
-by versioning.
+The API is served under `/api/v1` and `/api/v2`. The unversioned `/api` path
+is a permanent alias for v1. Both versions currently return the same response
+shapes, with their response contracts selected by separate serializers.
 
 ---
 
@@ -100,6 +100,8 @@ is the Monday's date; for a `month` it is `YYYY-MM`.
 
 All timestamps in time-range parameters are in **unix seconds**. Amounts and
 close times in responses are in unix milliseconds (the chain's close time).
+The plan funnel's page views are aggregated into minute buckets; its window
+includes buckets whose start falls in `[from, to)`.
 
 The window always covers every bucket between the first and last one that have
 data, so a chart has no gaps. The `limit` trims the window to the most recent
@@ -162,7 +164,7 @@ The pattern throughout the API:
 
 ## Versioning
 
-The canonical API root is `/api/v1`. The unversioned `/api` alias is a
+The API roots are `/api/v1` and `/api/v2`. The unversioned `/api` alias is a
 permanent alias for `v1` and will not be removed until `v1` is retired under
 the deprecation policy in `API_CHANGELOG.md`. Breaking changes are made in a
-new version (`/api/v2`), never in-place.
+new version, never in-place.

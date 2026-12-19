@@ -2,10 +2,12 @@ import { Router } from "express";
 import type { Storage } from "../lib/store/types.ts";
 import {
   getPlanById,
+  getPlanFunnel,
   getPlanStats,
   listPlans,
   listPlansBySubscribers,
   merchantNamesByAddress,
+  recordPlanView,
 } from "../lib/queries.ts";
 import type { TokenMetadataService } from "../lib/tokens.ts";
 import { encodeCursor, limitOf, tokenFields } from "./helpers.ts";
@@ -17,10 +19,11 @@ import {
   limitSchema,
   present,
   queryOnly,
+  unixSecondsSchema,
   validate,
 } from "./validate.ts";
 import { z } from "zod";
-import type { PlanPage, PlanRow, PlanStatsResponse } from "./types.ts";
+import type { PlanFunnelResponse, PlanPage, PlanRow, PlanStatsResponse } from "./types.ts";
 
 /** The orders `GET /plans?sort=` accepts besides the default, newest first. */
 const planSortSchema = z.enum(["subscribers"]);
@@ -185,6 +188,76 @@ export function plansRouter(db: Storage, tokens: TokenMetadataService): Router {
       averageLtv: String(stats.averageLtv),
       medianLtv: String(stats.medianLtv),
     };
+    res.json(body);
+  });
+
+  r.post("/plans/:id/views", queryOnly(), async (req, res) => {
+    const id = validate(req, res, "id", idSchema, req.params.id);
+    if (!id.ok) return;
+
+    const plan = await getPlanById(db, id.value);
+    if (!plan) {
+      sendApiError(res, req, 404, "plan_not_found");
+      return;
+    }
+    if (plan.active !== 1) {
+      sendApiError(res, req, 410, "plan_gone");
+      return;
+    }
+
+    const minute = Math.floor(Date.now() / 60_000) * 60;
+    await recordPlanView(db, id.value, minute);
+    res.setHeader("Cache-Control", "no-store");
+    res.status(204).end();
+  });
+
+  r.get("/plans/:id/funnel", queryOnly("from", "to"), async (req, res) => {
+    const id = validate(req, res, "id", idSchema, req.params.id);
+    if (!id.ok) return;
+    const fromParam = validate(
+      req,
+      res,
+      "from",
+      unixSecondsSchema.optional(),
+      present(req.query.from),
+    );
+    if (!fromParam.ok) return;
+    const toParam = validate(
+      req,
+      res,
+      "to",
+      unixSecondsSchema.optional(),
+      present(req.query.to),
+    );
+    if (!toParam.ok) return;
+
+    const plan = await getPlanById(db, id.value);
+    if (!plan) {
+      sendApiError(res, req, 404, "plan_not_found");
+      return;
+    }
+    if (plan.active !== 1) {
+      sendApiError(res, req, 410, "plan_gone");
+      return;
+    }
+
+    const to = toParam.value ?? Math.floor(Date.now() / 1000);
+    const from = fromParam.value ?? to - 30 * 86_400;
+    if (from > to) {
+      sendApiError(res, req, 400, "invalid_request", "The date range is not valid.", [
+        { path: "from", message: "must not be after `to`" },
+      ]);
+      return;
+    }
+
+    const body: PlanFunnelResponse = await getPlanFunnel(
+      db,
+      id.value,
+      plan.merchant,
+      from,
+      to,
+    );
+    res.setHeader("Cache-Control", "no-store");
     res.json(body);
   });
 

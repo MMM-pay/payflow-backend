@@ -143,6 +143,15 @@ describe("typed api client", () => {
     assert.equal(stats.averageChargesPerMandate, 1);
   });
 
+  test("records plan views and fetches the conversion funnel", async () => {
+    const from = Math.floor(Date.now() / 60_000) * 60;
+    await client.recordPlanView(1);
+    const funnel = await client.planFunnel(1, { from, to: from + 60 });
+    assert.equal(funnel.views, 1);
+    assert.equal(funnel.subscribes, 0);
+    assert.equal(funnel.conversion_rate, 0);
+  });
+
   test("gets and sets signed merchant notification preferences", async () => {
     const key = Keypair.random();
     const address = key.publicKey();
@@ -220,6 +229,12 @@ describe("typed api client", () => {
     assert.equal(merchant.totalCollected, "9900000");
     assert.equal(typeof merchant.mrr, "string");
     assert.equal(typeof merchant.arr, "string");
+
+    const analytics = await client.merchantAnalytics(MERCHANT);
+    assert.equal(analytics.merchant, MERCHANT);
+    assert.equal(analytics.ltv_p50, "9900000");
+    assert.equal(analytics.ltv_p90, "9900000");
+    assert.equal(analytics.churn_rate_30d, 0);
 
     const subscriber = await client.subscriberSummary(SUBSCRIBER);
     assert.equal(subscriber.totalPaid, "10000000");
