@@ -166,3 +166,37 @@ The canonical API root is `/api/v1`. The unversioned `/api` alias is a
 permanent alias for `v1` and will not be removed until `v1` is retired under
 the deprecation policy in `API_CHANGELOG.md`. Breaking changes are made in a
 new version (`/api/v2`), never in-place.
+
+---
+
+## Verifying webhook signatures
+
+Every webhook POST includes `X-Payflow-Signature: sha256=<hex>`, an
+HMAC-SHA256 of the exact request body using the endpoint's secret. Verify the
+raw bytes before parsing JSON, and use a constant-time comparison. During
+secret rotation, the comma-separated header contains signatures for both the
+new and previous secret; accept the request if either one matches.
+
+```js
+import { createHmac, timingSafeEqual } from "node:crypto";
+
+function verifyPayflowWebhook(rawBody, header, secrets) {
+  if (!Buffer.isBuffer(rawBody) || typeof header !== "string") return false;
+  const signatures = header.split(",").map((part) => {
+    const match = /^\s*sha256=([0-9a-f]{64})\s*$/i.exec(part);
+    return match ? Buffer.from(match[1], "hex") : null;
+  });
+  return secrets.some((secret) => {
+    const expected = createHmac("sha256", secret).update(rawBody).digest();
+    return signatures.some((signature) =>
+      signature !== null &&
+      signature.length === expected.length &&
+      timingSafeEqual(signature, expected)
+    );
+  });
+}
+```
+
+In Express, use `express.raw({ type: "application/json" })` on the webhook
+route so verification receives the original bytes. Keep endpoint secrets out
+of logs and source control.

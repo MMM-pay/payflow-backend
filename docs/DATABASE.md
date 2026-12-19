@@ -260,6 +260,8 @@ Merchant webhook registrations: `merchant`, `url`, signing `secret`,
 `active`, and delivery health (`failed`, `failures`, `last_attempt`,
 `last_status`, `circuit_open_until`). Repeated failures open a per-endpoint
 circuit until the cooldown expires; the next delivery is a half-open probe.
+Signing secrets are AES-256-GCM encrypted at rest using the external
+`WEBHOOK_ENCRYPTION_KEY`.
 During a secret rotation, `previous_secret` keeps signing
 beside the new one until `previous_secret_expires_at` (unix seconds; see
 `WEBHOOK_SECRET_OVERLAP_S`).

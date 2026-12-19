@@ -388,6 +388,7 @@ test("PostgreSQL stores and delivers webhook events", { skip: !DATABASE_URL }, a
   try {
     const dispatcher = new WebhookDispatcher({
       db: storage,
+      encryptionKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
       fetchImpl: async () => new Response("ok", { status: 200 }),
       lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
     });
@@ -606,6 +607,7 @@ async function makeAuthApp(storage: Storage): Promise<{ server: Server; base: st
   const auth = sep10For(config, network, fakeRpc, storage)!;
   const dispatcher = new WebhookDispatcher({
     db: storage,
+    encryptionKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
     fetchImpl: async () => new Response("ok", { status: 200 }),
     lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
   });

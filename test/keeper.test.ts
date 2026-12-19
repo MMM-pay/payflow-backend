@@ -737,6 +737,18 @@ describe("keeper due-mandate ordering", () => {
 });
 
 describe("keeper congestion fee retry", () => {
+  test("dry-run fee estimate uses the settlement fee selection", async () => {
+    const db = openDatabase(":memory:");
+    const keeper = new Keeper(
+      db,
+      fakeRpc(new Set()),
+      keeperConfig({ KEEPER_SECRET: keyA.secret() }),
+    );
+
+    assert.equal(await keeper.estimateInclusionFee(), 1_000n);
+    db.close();
+  });
+
   test("retries TRY_AGAIN_LATER once and caps the higher fee", async () => {
     const db = openDatabase(":memory:");
     insertDue(db, 1, 1_000);

@@ -87,6 +87,22 @@ describe("metrics configuration", () => {
   });
 });
 
+describe("webhook retry configuration", () => {
+  test("defaults to five retries and accepts zero", () => {
+    assert.equal(loadConfig({ ...BASE }).WEBHOOK_MAX_RETRIES, 5);
+    assert.equal(loadConfig({ ...BASE, WEBHOOK_MAX_RETRIES: "0" }).WEBHOOK_MAX_RETRIES, 0);
+  });
+
+  test("rejects values outside the supported range", () => {
+    for (const value of ["-1", "1.5", "101", "soon"]) {
+      assert.throws(
+        () => loadConfig({ ...BASE, WEBHOOK_MAX_RETRIES: value }),
+        /WEBHOOK_MAX_RETRIES/,
+      );
+    }
+  });
+});
+
 describe("keeper merchants", () => {
   const A = Keypair.random().publicKey();
   const B = Keypair.random().publicKey();
@@ -337,6 +353,11 @@ describe("keeper dry-run configuration", () => {
 
   test("KEEPER_DRY_RUN=true turns the rehearsal on", () => {
     assert.equal(loadConfig({ ...BASE, KEEPER_DRY_RUN: "true" }).KEEPER_DRY_RUN, true);
+  });
+
+  test("DRY_RUN defaults to off and accepts true for the one-shot keeper command", () => {
+    assert.equal(loadConfig({ ...BASE }).DRY_RUN, false);
+    assert.equal(loadConfig({ ...BASE, DRY_RUN: "true" }).DRY_RUN, true);
   });
 });
 

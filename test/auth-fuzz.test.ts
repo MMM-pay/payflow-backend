@@ -358,13 +358,17 @@ describe("fuzz: Authorization header on merchant routes", () => {
     mock.timers.enable({ apis: ["Date"], now: NOW * 1000 });
     const webhooks = new WebhookDispatcher({
       db,
+      encryptionKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
       fetchImpl: (async () => assert.fail("no webhook is delivered")) as unknown as typeof fetch,
       lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
     });
     [server, base] = await listen(createApp([{ config: testnet, db, webhooks, auth }], config));
     // The same routes on an instance where SEP-10 sign-in is not configured.
     [disabled, disabledBase] = await listen(
-      createApp([{ config: testnet, db: disabledDb, webhooks: new WebhookDispatcher({ db: disabledDb }) }], config),
+      createApp([{ config: testnet, db: disabledDb, webhooks: new WebhookDispatcher({
+        db: disabledDb,
+        encryptionKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      }) }], config),
     );
   });
 

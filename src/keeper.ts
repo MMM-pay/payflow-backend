@@ -1012,7 +1012,7 @@ export class Keeper {
     // so a backlog is spread over several passes instead of one long burst.
     const due = await this.findDue(now, this.maxCharges);
     const { chargeable, skipped } = await this.withoutShortfalls(due);
-    const fee = chargeable.length > 0 ? await this.inclusionFee() : undefined;
+    const fee = chargeable.length > 0 ? await this.estimateInclusionFee() : undefined;
     const channels = chargeable.length > 0 ? await this.distributableChannels() : [];
     // Read once per pass: the banner, pass history and metrics for one
     // pass all reflect the same mode even if a SIGHUP reload lands mid-pass.
@@ -1480,7 +1480,8 @@ export class Keeper {
     return true;
   }
 
-  private async inclusionFee(): Promise<bigint> {
+  /** Estimate the inclusion fee using the same percentile and cap as settlement. */
+  async estimateInclusionFee(): Promise<bigint> {
     const maxFee = BigInt(this.config.KEEPER_MAX_FEE ?? "100000");
     try {
       const stats = await this.server.getFeeStats();

@@ -1,6 +1,7 @@
 import { extname } from "node:path";
 import { BASE_FEE, StrKey } from "@stellar/stellar-sdk";
 import { z } from "zod";
+import { isValidWebhookEncryptionKey } from "./lib/webhook-secrets.ts";
 
 /** Split a comma-separated URL list, dropping blanks and duplicates. */
 function rpcUrls(raw: string): string[] {
@@ -266,6 +267,11 @@ const schema = z.object({
     .string()
     .default("false")
     .transform((v) => v === "true"),
+  /** One-shot `npm run keeper` report mode; never submits transactions. */
+  DRY_RUN: z
+    .string()
+    .default("false")
+    .transform((v) => v === "true"),
   KEEPER_ENABLED: z
     .string()
     .default("false")
@@ -457,6 +463,17 @@ const schema = z.object({
    * old secret at once (a leak). At most seven days.
    */
   WEBHOOK_SECRET_OVERLAP_S: z.coerce.number().int().min(0).max(604_800).default(86_400),
+  /** Stable base64-encoded 32-byte key used to encrypt webhook secrets at rest. */
+  WEBHOOK_ENCRYPTION_KEY: z
+    .string()
+    .optional()
+    .transform((value) => (value === "" ? undefined : value))
+    .refine(
+      (value) => value === undefined || isValidWebhookEncryptionKey(value),
+      "must be a base64-encoded 32-byte key",
+    ),
+  /** Automated retries after the initial webhook delivery attempt. */
+  WEBHOOK_MAX_RETRIES: z.coerce.number().int().min(0).max(100).default(5),
   /** Consecutive delivery failures before pausing a webhook endpoint. */
   WEBHOOK_CIRCUIT_FAILURE_THRESHOLD: z.coerce.number().int().min(1).max(100).default(5),
   /** Seconds an open webhook circuit remains paused before a half-open probe. */

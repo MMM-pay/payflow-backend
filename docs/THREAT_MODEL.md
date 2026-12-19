@@ -33,7 +33,7 @@ triggers it, and the availability of third-party RPC providers.
 | `KEEPER_SECRET` (and `KEEPER_SECRET_NEXT`, `KEEPER_CHANNEL_SECRETS`) | Environment | Signs `charge` transactions. Holds only XLM for fees and has no on-chain privilege, but a leak lets an attacker spend that XLM. |
 | `SEP10_SIGNING_KEY`, `SEP10_JWT_SECRET` | Environment | The first signs SEP-10 challenges; the second signs every merchant JWT. Either one leaking lets an attacker act as any merchant on the webhook routes. |
 | `ADMIN_TOKEN`, `ADMIN_TOKENS` | Environment | Bearer tokens for the operator routes. |
-| Webhook signing secrets | `webhooks.secret` and `previous_secret`, stored in plain text | Let a receiver verify `Payflow-Signature`. Anyone holding one can forge a delivery to that merchant. |
+| Webhook signing secrets | `webhooks.secret` and `previous_secret`, encrypted with `WEBHOOK_ENCRYPTION_KEY` | Let a receiver verify `X-Payflow-Signature`. Anyone holding one can forge a delivery to that merchant. |
 | Webhook registrations, delivery history, charge attempts, audit log | Database | Operational state. Unlike the projection, it **cannot** be rebuilt from chain. |
 | The projection (plans, mandates, charges, vault events, raw events) | Database | Public data, re-derivable from chain. Its integrity matters more than its secrecy: merchants and dashboards read revenue and status from it. |
 | RPC endpoint URLs | `SOROBAN_RPC_URL` | Providers often put an API key in the URL. |
@@ -204,7 +204,7 @@ mitigation column says what an operator can do meanwhile.
 | 7.8 | Signed-message proofs replay within their window and reach the logs | Low | Open |
 | 7.9 | SEP-10 single-use is per process | Low | Open |
 | 7.10 | JWTs cannot be revoked one by one | Low | By design |
-| 7.11 | Webhook secrets are stored in plain text | Low | Open |
+| 7.11 | Webhook secrets are stored in plain text | Low | Mitigated |
 | 7.12 | `/metrics` has no authentication | Low | Opt-in |
 | 7.13 | The projection trusts RPC | Low on testnet | By design |
 | 7.14 | Expensive public reads | Low | Rate-limited |
@@ -301,13 +301,15 @@ There is no token store: a JWT stays valid until `exp`. Rotating
 `SEP10_JWT_SECRET` invalidates every token at once and is the only kill
 switch. Keep `SEP10_JWT_TTL_S` short.
 
-### 7.11 Webhook secrets are stored in plain text
+### 7.11 Webhook secrets are encrypted at rest
 
-`webhooks.secret` and `previous_secret` are stored as given, because the
-dispatcher needs them to sign. The API returns only their last four
-characters, but the database file, its backups and any PostgreSQL replica hold
-them whole. **Mitigation:** protect the database and its backups as secrets,
-not as a public projection.
+`webhooks.secret` and `previous_secret` are encrypted with AES-256-GCM using
+the stable, base64-encoded 32-byte `WEBHOOK_ENCRYPTION_KEY`. Legacy plaintext
+values are encrypted transactionally at dispatcher startup. The key must be
+stored outside the database, shared across dispatcher replicas, and backed up
+securely: losing or changing it prevents delivery signing, while a database
+and key compromise exposes the secrets. The API returns a new secret only
+during registration or rotation; listings show only its last four characters.
 
 ### 7.12 `/metrics` has no authentication
 
@@ -381,7 +383,7 @@ beside the name.
   management, notification preferences, SEP-10 answers, the stream,
   `/health` and `/ready` are `no-store`.
 - **Signed deliveries.** Each webhook delivery carries an HMAC-SHA256
-  `Payflow-Signature` over the payload and an `Idempotency-Key`. A rotated
+  `X-Payflow-Signature` over the payload and an `Idempotency-Key`. A rotated
   secret keeps signing beside the new one for `WEBHOOK_SECRET_OVERLAP_S`. The
   signature covers no timestamp, so a captured delivery verifies again later:
   receivers must drop an `Idempotency-Key` they have already processed.

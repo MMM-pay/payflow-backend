@@ -67,6 +67,7 @@ describe("webhook management", () => {
   };
   const dispatcher = new WebhookDispatcher({
     db,
+    encryptionKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
     events: ix.events,
     fetchImpl: fetchImpl as typeof fetch,
     lookupImpl,
@@ -182,6 +183,7 @@ describe("webhook management", () => {
     test("an overlap of zero retires the old secret at once", async () => {
       const immediate = new WebhookDispatcher({
         db,
+        encryptionKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
         fetchImpl: fetchImpl as typeof fetch,
         lookupImpl,
         secretOverlapSeconds: 0,
@@ -205,7 +207,8 @@ describe("webhook management", () => {
       assert.equal((await rotate(999_999)).status, 404);
       assert.equal((await post(`/api/webhooks/abc/rotate`, {})).status, 400);
       const row = db.prepare("SELECT secret FROM webhooks WHERE id = ?").get(hook.id) as { secret: string };
-      assert.equal(row.secret, "guarded-secret", "a refused rotation changes nothing");
+      assert.match(row.secret, /^enc:v1:/, "the stored secret is encrypted");
+      assert.notEqual(row.secret, "guarded-secret", "a refused rotation changes nothing");
 
       assert.equal((await deleteHook(hook.id)).status, 204);
       assert.equal((await rotate(hook.id)).status, 404, "a deleted webhook");
@@ -282,7 +285,8 @@ describe("webhook management", () => {
       assert.deepEqual(Object.keys(call.headers).sort(), Object.keys(chargeCall.headers).sort(), "the same headers as a charge");
       assert.equal(call.headers["content-type"], "application/json");
       assert.equal(call.headers["idempotency-key"]!.length, 36);
-      assert.equal(call.headers["payflow-signature"], hmac("ping-secret", call.body));
+      assert.equal(call.headers["x-payflow-signature"], hmac("ping-secret", call.body));
+      assert.equal(call.headers["payflow-signature"], call.headers["x-payflow-signature"]);
       assert.deepEqual(JSON.parse(call.body), { event: "ping", webhook_id: hook.id, merchant });
     });
 
@@ -293,7 +297,7 @@ describe("webhook management", () => {
       const result = (await (await ping(hook.id)).json()) as WebhookTestResult;
       assert.equal(result.status, "pending");
       assert.equal(result.statusCode, 503);
-      assert.ok(result.nextRetryAt! >= before + 120 && result.nextRetryAt! <= nowSec() + 120, "first retry in two minutes");
+      assert.ok(result.nextRetryAt! >= before + 10 && result.nextRetryAt! <= nowSec() + 10, "first retry in ten seconds");
       assert.equal(await dispatcher.pendingCount(hook.id), 1);
 
       db.prepare("UPDATE webhook_deliveries SET retry_at = ? WHERE id = ?").run(before - 1, result.deliveryId);
@@ -370,7 +374,7 @@ describe("webhook management", () => {
       assert.equal(failed!.attempt, 1);
       assert.equal(failed!.status, "pending");
       assert.equal(failed!.statusCode, 500);
-      assert.ok(failed!.nextRetryAt! >= before + 120, "the retry it scheduled");
+      assert.ok(failed!.nextRetryAt! >= before + 10, "the retry it scheduled");
       assert.ok(succeeded!.id > failed!.id, "newest first");
     });
 

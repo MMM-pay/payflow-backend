@@ -165,6 +165,15 @@ Run one settlement pass and exit (needs `KEEPER_SECRET`):
 npm run keeper
 ```
 
+Preview every due mandate and its estimated inclusion fee without submitting:
+
+```bash
+npm run keeper -- --dry-run
+```
+
+Set `DRY_RUN=true` for the same JSON-logged report. Each due mandate and the
+final count are emitted as separate structured JSON log lines.
+
 
 
 Answer the questions an incident asks, without writing SQL (see
@@ -575,6 +584,7 @@ unversioned `/api/<network>/...` paths remain as aliases.
 
 | Method | Path | Returns |
 |---|---|---|
+| `GET` | `/v1/info` (also `/api/v1/info`, `/api/info`) | Backend version, default network, deployed contract addresses, and indexer lag |
 | `GET` | `/health` | Status (`starting`, `ok`, `catching_up`), indexer cursor, lag, `paused` state, data freshness (`freshnessSeconds`), spec-mismatch count, contract IDs, active RPC endpoint |
 | `GET` | `/ready` | Readiness probe: `200 ready` once caught up, `503` (`starting`/`catching_up`) while behind |
 | `GET` | `/metrics` | Prometheus metrics: the indexer's gauges, the business gauges (active mandates, active merchants, MRR per network) and the keeper's counters (only when `METRICS_ENABLED=true`) |
@@ -952,9 +962,10 @@ Every delivery is a `POST` to the registered URL carrying:
 
 - `Idempotency-Key`: a UUID reused across retries, so receivers can collapse
   duplicate attempts (delivery is at-least-once).
-- `Payflow-Signature: sha256=<hex>`: an HMAC-SHA256 over the request body
+- `X-Payflow-Signature: sha256=<hex>`: an HMAC-SHA256 over the request body
   using the webhook's secret, so the merchant can verify the request came
-  from this service.
+  from this service. The legacy `Payflow-Signature` header is also sent for
+  compatibility.
 - The charge event as a JSON body (`event`, `mandate_id`, `subscriber`,
   `merchant`, `amount`, `fee`, `ledger`).
 
@@ -983,7 +994,7 @@ function verifyWebhook(rawBody, header, secret) {
 }
 
 app.post("/webhook", express.raw({ type: "application/json" }), (req, res) => {
-  if (!verifyWebhook(req.body, req.get("Payflow-Signature"), webhookSecret)) {
+  if (!verifyWebhook(req.body, req.get("X-Payflow-Signature"), webhookSecret)) {
     return res.sendStatus(401);
   }
   const event = JSON.parse(req.body.toString("utf8"));
@@ -996,14 +1007,16 @@ Keep the secret out of logs and source control. Reject the request when
 verification fails; do not parse or process it first. The same delivery keeps
 its `Idempotency-Key` across retries, so handlers should deduplicate that key.
 
-Failing deliveries retry with exponential backoff (1 minute, doubling, up to
-six hours) for repeated failures. After `WEBHOOK_CIRCUIT_FAILURE_THRESHOLD`
-consecutive failures (five by default), the endpoint circuit opens for
-`WEBHOOK_CIRCUIT_COOLDOWN_S` seconds (15 minutes by default). It then allows
-one half-open probe; success resumes delivery and failure reopens the circuit.
-Undelivered
-deliveries are retried on a short cadence, so a silent indexer still makes
-delivery progress.
+Failing deliveries retry up to `WEBHOOK_MAX_RETRIES` times (five by default),
+with delays of 10 seconds, 30 seconds, 2 minutes, 10 minutes and 30 minutes.
+The 30-minute delay repeats if more than five retries are configured. After
+the final failed attempt the delivery is marked `failed`. Retries keep the same
+idempotency key and appear individually in the delivery history.
+After `WEBHOOK_CIRCUIT_FAILURE_THRESHOLD` consecutive failures (five by
+default), the endpoint circuit opens for `WEBHOOK_CIRCUIT_COOLDOWN_S` seconds
+(15 minutes by default), pausing new deliveries. Already scheduled retries
+keep their back-off schedule. Undelivered deliveries are retried on a short
+cadence, so a silent indexer still makes delivery progress.
 
 `GET /api/webhooks?merchant=<G...>&timestamp=<unix s>&signature=<base64>`
 lists the merchant's webhooks, newest first, signed over
@@ -1021,7 +1034,7 @@ unauthorized`.
 `payflow-webhook-rotate:v1:<merchant>:<id>:<timestamp>`) replaces a webhook's
 secret and returns the new one once. For `WEBHOOK_SECRET_OVERLAP_S` (one day
 by default; `0` retires the old secret at once, for a leak) every delivery
-carries both signatures, `Payflow-Signature: sha256=<new>, sha256=<old>`;
+carries both signatures, `X-Payflow-Signature: sha256=<new>, sha256=<old>`;
 receivers should accept a request when any listed signature matches a secret
 they hold. After the overlap only the new secret signs.
 
@@ -1237,6 +1250,7 @@ examined without API downtime.
 | `KEEPER_ENABLED` | `false` | Turn on automatic settlement |
 | `RUN_API`, `RUN_INDEXER`, `RUN_KEEPER` | `true` | Set one to `false` to leave that part out of this process, so the API, the indexer and the keeper can run as separate processes on the same database. Only the process running the indexer takes the database lock. Several API processes need Postgres; with SQLite run one |
 | `KEEPER_DRY_RUN` | `false` | Rehearse each pass: simulate every due charge and log the outcome without signing or submitting anything |
+| `DRY_RUN` | `false` | Make the one-shot `npm run keeper` command log all due mandates and estimated fees as JSON without submitting transactions |
 | `KEEPER_SECRET` | — | `S...` key that pays settlement fees. Required when the keeper is on |
 | `KEEPER_SECRET_NEXT` | — | Standby `S...` key for zero-downtime rotation; see [Rotating the keeper key](#rotating-the-keeper-key-without-downtime) |
 | `KEEPER_CHANNEL_SECRETS` | *(empty)* | Extra `S...` channel keys, comma-separated: each settles in parallel with its own sequence and fees; see [Settling in parallel with channel accounts](#settling-in-parallel-with-channel-accounts) |
@@ -1281,6 +1295,8 @@ examined without API downtime.
 | `SHUTDOWN_TIMEOUT_MS` | `15000` | How long shutdown waits for in-flight passes |
 | `ADMIN_TOKEN` | — | Bearer token for `/admin`. Unset keeps those routes disabled |
 | `WEBHOOK_SECRET_OVERLAP_S` | `86400` | Seconds a rotated webhook secret keeps signing beside the new one (0–604800) |
+| `WEBHOOK_ENCRYPTION_KEY` | — | Required base64-encoded 32-byte key for encrypting webhook secrets at rest; keep it outside the database and stable across restarts and replicas |
+| `WEBHOOK_MAX_RETRIES` | `5` | Number of webhook retries after the initial delivery attempt (0-100) |
 | `WEBHOOK_CIRCUIT_FAILURE_THRESHOLD` | `5` | Consecutive failures that pause deliveries to one webhook endpoint (1–100) |
 | `WEBHOOK_CIRCUIT_COOLDOWN_S` | `900` | Seconds an open webhook circuit is paused before a half-open retry (1–604800) |
 | `SEP10_SIGNING_KEY` | — | Secret seed of the SEP-10 server account. Unset keeps `/api/auth` disabled |
@@ -1291,8 +1307,9 @@ examined without API downtime.
 
 Startup refuses `KEEPER_ENABLED=true` without `KEEPER_SECRET`, and refuses a
 configured `SEP10_SIGNING_KEY` without `SEP10_JWT_SECRET` and
-`SEP10_HOME_DOMAIN`. The features remain optional when their enabling
-credentials are unset.
+`SEP10_HOME_DOMAIN`. The webhook dispatcher also requires
+`WEBHOOK_ENCRYPTION_KEY`; generate it once with `openssl rand -base64 32`,
+then keep it stable, shared across replicas, and stored outside the database.
 
 Setting `OTEL_EXPORTER_OTLP_ENDPOINT` exports OpenTelemetry spans for every
 RPC call (`rpc.<method>`), indexer and keeper pass, and HTTP request. Every
