@@ -7,6 +7,19 @@ All notable changes to payflow-backend. The format follows
 ## [Unreleased]
 
 ### Added
+- **Tests: `Retry-After` follows the rate-limit window (#475).** The header is
+  checked against a 5 s and a 90 s window and must agree with `RateLimit`.
+- **Docker Compose runs the full stack (#476).** `docker-compose.yml` starts
+  PostgreSQL, the API and the indexer as separate services with health checks,
+  and the keeper and Redis behind the `keeper` and `redis` profiles. The
+  default storage moves from SQLite to PostgreSQL; the old `payflow-data`
+  volume is no longer used.
+- **`docs/MIGRATION_V2.md` (#477).** How v1 and v2 coexist, the entry format
+  for each breaking change, and the checklist for landing one. The list is
+  empty until `/api/v2` ships.
+- **Release images for `linux/amd64` and `linux/arm64`, gated by Trivy
+  (#479).** The release workflow scans each platform and publishes only if no
+  fixable `CRITICAL` vulnerability is found, with semver tags.
 - **Graceful keeper shutdown finishes in-flight charges (#255).** `Keeper.stop()`
   now returns a promise that resolves once every running pass — scheduled or
   triggered from `/admin` — has finished, and the API process's shutdown waits
