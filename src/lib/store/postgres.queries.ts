@@ -249,8 +249,14 @@ CREATE TABLE IF NOT EXISTS webhook_attempts (
   http_status INTEGER,
   error TEXT,
   next_retry_at BIGINT,
-  attempted_at BIGINT NOT NULL
+  attempted_at BIGINT NOT NULL,
+  request_body_hash TEXT,
+  response_body_snippet TEXT,
+  latency_ms INTEGER
 );
+ALTER TABLE webhook_attempts ADD COLUMN IF NOT EXISTS request_body_hash TEXT;
+ALTER TABLE webhook_attempts ADD COLUMN IF NOT EXISTS response_body_snippet TEXT;
+ALTER TABLE webhook_attempts ADD COLUMN IF NOT EXISTS latency_ms INTEGER;
 CREATE INDEX IF NOT EXISTS webhook_attempts_webhook ON webhook_attempts(webhook_id, id);
 
 -- One row per keeper charge attempt (#144): when it ran, how it ended
