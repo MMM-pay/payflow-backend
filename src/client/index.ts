@@ -35,7 +35,9 @@ import type {
   ProtocolResponse,
   StatsResponse,
   SubscriberSummary,
+  SubscriberUpcomingCharge,
   UpcomingChargesResponse,
+  WebhookEventsResponse,
   VaultBalancePage,
   VaultEventPage,
   WebhookDeliveriesResponse,
@@ -88,7 +90,9 @@ export type {
   TokenMetadata,
   TokenRevenue,
   UpcomingCharge,
+  SubscriberUpcomingCharge,
   UpcomingChargesResponse,
+  WebhookEventsResponse,
   VaultBalance,
   VaultBalancePage,
   VaultEventPage,
@@ -340,6 +344,18 @@ export class PayflowClient {
       `${API_PATH}/subscribers/${encodeURIComponent(address)}/upcoming`,
       days !== undefined ? { days } : undefined,
     );
+  }
+
+  /** The subscriber's next three charges across all active mandates, soonest first. */
+  subscriberUpcomingCharges(address: string): Promise<SubscriberUpcomingCharge[]> {
+    return this.get<SubscriberUpcomingCharge[]>(
+      `${API_PATH}/subscribers/${encodeURIComponent(address)}/upcoming-charges`,
+    );
+  }
+
+  /** Every webhook event type with the JSON Schema (draft-07) of its delivery body. */
+  webhookEvents(): Promise<WebhookEventsResponse> {
+    return this.get<WebhookEventsResponse>(`${API_PATH}/webhooks/events`);
   }
 
   stats(): Promise<StatsResponse> {

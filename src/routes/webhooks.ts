@@ -7,7 +7,12 @@ import {
   NOTIFICATION_EVENTS,
 } from "../lib/notification-preferences.ts";
 import type { Storage } from "../lib/store/types.ts";
-import type { WebhookDeliveriesResponse, WebhookListResponse } from "./types.ts";
+import { WEBHOOK_EVENTS } from "../lib/webhook-events.ts";
+import type {
+  WebhookDeliveriesResponse,
+  WebhookEventsResponse,
+  WebhookListResponse,
+} from "./types.ts";
 import { sessionOf, type Sep10Auth } from "./auth.ts";
 import { sendApiError } from "./errors.ts";
 import { addressSchema, idSchema, queryOnly, validate } from "./validate.ts";
@@ -385,5 +390,32 @@ export function webhooksRouter(db: Storage, dispatcher: WebhookDispatcher, auth?
     res.json(body);
   });
 
+  return r;
+}
+
+/**
+ * `GET /api/webhooks/events`: every event type a webhook can receive, each
+ * with the JSON Schema (draft-07) of its delivery body. Public and static,
+ * so an SDK generator can read it without credentials; it is mounted whether
+ * or not this instance delivers webhooks.
+ */
+export function webhookEventsRouter(): Router {
+  const r = Router();
+  r.get("/webhooks/events", queryOnly(), (_req, res) => {
+    const body: WebhookEventsResponse = {
+      events: WEBHOOK_EVENTS.map((event) => ({
+        type: event.type,
+        description: event.description,
+        subscribable: event.subscribable,
+        schema: event.schema,
+      })),
+    };
+    res.json(body);
+  });
+  // Without this, another method on this path would fall through to
+  // `/webhooks/:id` and be reported as a malformed webhook id.
+  r.all("/webhooks/events", (req, res) => {
+    sendApiError(res, req, 404, "not_found");
+  });
   return r;
 }

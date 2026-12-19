@@ -106,6 +106,7 @@ const ROUTES: FixtureRoute[] = [
     status: "200",
   },
   { file: "stats", method: "get", path: "/api/v1/stats", status: "200" },
+  { file: "webhook_events", method: "get", path: "/api/v1/webhooks/events", status: "200" },
   // Edge-case shapes (#294)
   { file: "mandates_empty_page", method: "get", path: "/api/v1/mandates", status: "200" },
   { file: "plans_empty_page", method: "get", path: "/api/v1/plans", status: "200" },

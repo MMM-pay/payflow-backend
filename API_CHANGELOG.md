@@ -154,6 +154,15 @@ release that ships them numbers them here.
 - `/api/stats` reports charge volume and fees; `/api/due` gained `funded`;
   `/api/merchants/:address/summary` gained `arr` and per-token totals;
   `/health` reports the active RPC endpoint and the full list.
+- `GET /api/webhooks/events` — the webhook event types, each with a JSON
+  Schema draft-07 of its delivery body (#481).
+- `GET /api/subscribers/:address/upcoming-charges` — the next three charges
+  across a subscriber's active mandates (#483).
+- `/api/stats` gained `total_active_mandates`, `total_volume_usd_30d`,
+  `total_merchants` and `indexed_through_ledger`, and its answer is now cached
+  for one minute, so existing fields can trail the projection by that long
+  (#484).
+
 
 ### Changed
 

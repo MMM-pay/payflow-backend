@@ -7,5 +7,9 @@
   "volumeAllTime": "10000000",
   "totalFees": "100000",
   "activeMerchants": 1,
-  "lastIndexedLedger": 0
+  "lastIndexedLedger": 0,
+  "total_active_mandates": 1,
+  "total_volume_usd_30d": "1.0000000",
+  "total_merchants": 1,
+  "indexed_through_ledger": 0
 }
