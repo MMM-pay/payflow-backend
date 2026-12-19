@@ -22,6 +22,7 @@
     "api": "node --experimental-strip-types src/index.ts",
     "indexer": "node --experimental-strip-types src/cmd/indexer.ts",
     "keeper": "node --experimental-strip-types src/cmd/keeper.ts",
+    "perf": "node --experimental-strip-types benchmarks/slo.ts",
     "load-test": "node --experimental-strip-types test/load-test.ts",
     "bench:indexer": "node --experimental-strip-types bench/indexer-writes.ts",
     "mutation-test": "node --experimental-strip-types --test test/mutation.ts",
@@ -33,7 +34,7 @@
     "typecheck": "npm run typecheck:src && npm run typecheck:test",
     "typecheck:src": "tsc --noEmit -p tsconfig.json",
     "typecheck:test": "tsc --noEmit -p tsconfig.test.json",
-    "lint": "eslint src test",
+    "lint": "eslint src test benchmarks",
     "schema": "node --experimental-strip-types src/cmd/schema.ts",
     "rebuild:projections": "node --experimental-strip-types src/cmd/rebuild-projections.ts",
     "reindex": "node --experimental-strip-types src/cmd/reindex.ts"

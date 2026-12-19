@@ -32,6 +32,8 @@ import type {
   UnpaidMandateRow,
   VaultBalancePage,
   VaultEventPage,
+  VolumeGranularity,
+  VolumePoint,
 } from "../routes/types.ts";
 
 /** A primary-key cursor names the last row of the previous page. */
@@ -331,6 +333,45 @@ export async function planTokensByIds(db: Storage, planIds: number[]): Promise<M
     ids,
   );
   return new Map(rows.map((row) => [row.id, row.token]));
+}
+
+/** The window `charge_success_rate_30d` looks back over. */
+export const CHARGE_SUCCESS_WINDOW_S = 30 * 24 * 60 * 60;
+
+/**
+ * The share of keeper charge attempts that settled over the last 30 days, per
+ * plan: settled / (settled + failed). The attempts are the `charge_attempts`
+ * rows the keeper writes for each mandate of the plan; a `skipped` attempt
+ * (the vault could not cover the charge) is neither and is left out. A plan
+ * with no settled or failed attempt in the window maps to `null` rather than
+ * a rate. Every requested plan id is present in the result.
+ */
+export async function planChargeSuccessRates(
+  db: Storage,
+  planIds: number[],
+  now: number = Math.floor(Date.now() / 1000),
+): Promise<Map<number, number | null>> {
+  const ids = [...new Set(planIds)];
+  const rates = new Map<number, number | null>(ids.map((id) => [id, null]));
+  if (ids.length === 0) return rates;
+  const placeholders = ids.map(() => "?").join(",");
+  const rows = await db.all<{ plan_id: number; settled: number | bigint | string; failed: number | bigint | string }>(
+    `SELECT m.plan_id AS plan_id,
+            SUM(CASE WHEN a.result = 'settled' THEN 1 ELSE 0 END) AS settled,
+            SUM(CASE WHEN a.result = 'failed' THEN 1 ELSE 0 END) AS failed
+       FROM charge_attempts a
+       JOIN mandates m ON m.id = a.mandate_id
+      WHERE m.plan_id IN (${placeholders}) AND a.attempted_at >= ?
+      GROUP BY m.plan_id`,
+    [...ids, now - CHARGE_SUCCESS_WINDOW_S],
+  );
+  for (const row of rows) {
+    // Counts, never amounts; safe to read back as numbers.
+    const settled = Number(row.settled);
+    const failed = Number(row.failed);
+    if (settled + failed > 0) rates.set(Number(row.plan_id), settled / (settled + failed));
+  }
+  return rates;
 }
 
 /**
@@ -1354,6 +1395,85 @@ export async function getMerchantRevenue(
       charges: totals.charges,
     },
   };
+}
+
+/** The SQL that maps `at` (unix seconds) to the start of its volume bucket, as unix seconds. */
+function volumeBucketSql(db: Storage, granularity: VolumeGranularity): string {
+  if (granularity === "hour") {
+    return db.dialect === "sqlite"
+      ? "CAST(FLOOR(at / 3600.0) AS INTEGER) * 3600"
+      : "FLOOR(at / 3600.0)::BIGINT * 3600";
+  }
+  return bucketSql(db, granularity);
+}
+
+/**
+ * How much of each token a merchant billed over time: the gross amount (the
+ * charge amount plus the protocol fee, what the subscribers paid) of every
+ * settled charge, summed per bucket and token.
+ *
+ * A charge's token is its plan's token, reached through its mandate. The
+ * buckets are calendar periods in UTC taken from the close time of the ledger
+ * the charge was emitted in, like the revenue report. Only buckets that hold a
+ * charge appear, oldest first and, within a bucket, by token. `from` and `to`
+ * bound the range in unix seconds, half-open; `token` keeps one token. When
+ * more than `limit` points match, the most recent `limit` are kept. Sums are
+ * read as bigint, so no amount round-trips through a JavaScript number.
+ */
+export async function getMerchantVolume(
+  db: Storage,
+  merchant: string,
+  granularity: VolumeGranularity,
+  filter: { token?: string | undefined; from?: number | undefined; to?: number | undefined },
+  limit: number,
+): Promise<VolumePoint[]> {
+  const where = ["c.merchant = ?"];
+  const args: unknown[] = [merchant];
+  if (filter.token !== undefined) {
+    where.push("p.token = ?");
+    args.push(filter.token);
+  }
+  if (filter.from !== undefined) {
+    // `created_at` is unix milliseconds; the range is in seconds.
+    where.push("c.created_at >= ?");
+    args.push(filter.from * 1000);
+  }
+  if (filter.to !== undefined) {
+    where.push("c.created_at < ?");
+    args.push(filter.to * 1000);
+  }
+
+  const rows = await db.all<{ bucket: number; token: string; volume: bigint | string }>(
+    // The bucket expression is a vetted static fragment chosen by the
+    // granularity and the predicates are fixed; the address, the token and the
+    // range are bound parameters, so no request data reaches the SQL text.
+    `SELECT ${volumeBucketSql(db, granularity)} AS bucket,
+            token,
+            SUM(CAST(amount AS INTEGER) + CAST(fee AS INTEGER)) AS volume
+       FROM (
+         SELECT CAST(c.created_at / 1000 AS INTEGER) AS at, p.token AS token, c.amount, c.fee
+           FROM charges c
+           JOIN mandates m ON m.id = c.mandate_id
+           JOIN plans p ON p.id = m.plan_id
+          WHERE ${where.join(" AND ")}
+       )
+      GROUP BY bucket, token
+      ORDER BY bucket DESC, token DESC
+      LIMIT ?`,
+    [...args, limit],
+  );
+
+  return rows.reverse().map((row) => {
+    const start = new Date(Number(row.bucket) * 1000);
+    return {
+      date:
+        granularity === "hour"
+          ? `${start.toISOString().slice(0, 13)}:00:00Z`
+          : bucketLabel(granularity, start),
+      token: row.token,
+      volume: String(BigInt(row.volume)),
+    };
+  });
 }
 
 /** A merchant's distinct subscriber, grouped across that subscriber's mandates with the merchant. */
