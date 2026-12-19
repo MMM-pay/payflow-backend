@@ -57,12 +57,13 @@ export interface ParameterObject {
   required?: boolean;
   description?: string;
   schema: SchemaObject;
+  example?: unknown;
 }
 
 /** One response of an operation. */
 export interface ResponseObject {
   description: string;
-  content?: Record<string, { schema: SchemaObject }>;
+  content?: Record<string, { schema: SchemaObject; example?: unknown }>;
   headers?: Record<string, { description?: string; schema: SchemaObject }>;
 }
 
@@ -77,7 +78,7 @@ export interface OperationObject {
   security?: { [scheme: string]: string[] }[];
   requestBody?: {
     required?: boolean;
-    content: Record<string, { schema: SchemaObject }>;
+    content: Record<string, { schema: SchemaObject; example?: unknown }>;
   };
   responses: Record<string, ResponseObject>;
 }
@@ -390,6 +391,21 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         parameters: [
           merchantParameter(),
           {
+            name: "q",
+            in: "query",
+            required: false,
+            description: "Case-insensitive substring match on the plan name.",
+            schema: { type: "string", maxLength: 256 },
+          },
+          {
+            name: "name_prefix",
+            in: "query",
+            required: false,
+            description:
+              "Case-insensitive plan-name prefix for discovery search, served by the normalized-name index. Unlike `q`, it matches only from the start of the name.",
+            schema: { type: "string", maxLength: 256 },
+          },
+          {
             name: "active",
             in: "query",
             required: false,
@@ -628,11 +644,12 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         tags: ["mandates"],
         summary: "A mandate's settlement history",
         description:
-          "The charges settled for this mandate, newest first. `from` and `to` filter by the charge's ledger close time and are both inclusive; `to` covers the whole second. Each accepts unix seconds or an ISO 8601 date/date-time. A date-only `2026-10-01` covers the whole UTC day, while `2026-10-01T12:00:00Z` is that exact instant. A `from` later than `to` is `400 invalid_request`.",
+          "The charges settled for this mandate, newest first, cursor-paginated: pass `nextCursor` back as `cursor` for the next page (null on the final page). Each charge carries its amount/fee breakdown: `gross_amount` is what the subscriber paid (`amount + fee`) and `net_amount` what the merchant kept (`amount`). `from` and `to` filter by the charge's ledger close time and are both inclusive; `to` covers the whole second. Each accepts unix seconds or an ISO 8601 date/date-time. A date-only `2026-10-01` covers the whole UTC day, while `2026-10-01T12:00:00Z` is that exact instant. A `from` later than `to` is `400 invalid_request`.",
         operationId: `listMandateCharges${operationSuffix(root)}`,
         parameters: [
           idParameter(),
           limitParameter(),
+          cursorParameter(),
           dateBoundParameter("from", "Start of the range, inclusive. Unbounded when absent."),
           dateBoundParameter("to", "End of the range, inclusive. Unbounded when absent."),
         ],
@@ -644,9 +661,13 @@ function apiPaths(root: string): Record<string, PathItemObject> {
                 schema: {
                   type: "object",
                   properties: {
-                    charges: { type: "array", items: { $ref: "#/components/schemas/Charge" } },
+                    charges: { type: "array", items: { $ref: "#/components/schemas/ChargeHistoryItem" } },
+                    nextCursor: {
+                      type: ["string", "null"],
+                      description: "Opaque cursor to fetch the next page; null when this is the final page.",
+                    },
                   },
-                  required: ["charges"],
+                  required: ["charges", "nextCursor"],
                 },
               },
             },
@@ -2509,6 +2530,19 @@ function componentSchemas(): Record<string, SchemaObject> {
         "created_at",
       ],
     },
+    ChargeHistoryItem: {
+      allOf: [
+        { $ref: "#/components/schemas/Charge" },
+        {
+          type: "object",
+          properties: {
+            gross_amount: { ...amount(), description: "What the subscriber paid: amount + fee." },
+            net_amount: { ...amount(), description: "What the merchant kept: the charge amount." },
+          },
+          required: ["gross_amount", "net_amount"],
+        },
+      ],
+    },
     DueMandate: {
       type: "object",
       properties: {
@@ -3235,6 +3269,98 @@ function componentSchemas(): Record<string, SchemaObject> {
   };
 }
 
+
+/**
+ * A concrete example value for a schema (#230), so every operation in the
+ * rendered docs shows a usable request/response instead of a bare type.
+ * Values are derived from the schema itself (enum, pattern, format, name),
+ * so an example cannot drift from the shape it illustrates; component
+ * `$ref`s resolve against the document's own schemas.
+ */
+function exampleFor(
+  schema: SchemaObject,
+  schemas: Record<string, SchemaObject>,
+  name = "",
+  depth = 0,
+): unknown {
+  if (schema.example !== undefined) return schema.example;
+  if (schema.examples?.length) return schema.examples[0];
+  if (schema.$ref) {
+    const target = schemas[schema.$ref.replace("#/components/schemas/", "")];
+    return target && depth < 6 ? exampleFor(target, schemas, name, depth + 1) : {};
+  }
+  if (schema.allOf?.length) {
+    const merged: Record<string, unknown> = {};
+    for (const part of schema.allOf) {
+      const value = exampleFor(part, schemas, name, depth + 1);
+      if (value && typeof value === "object" && !Array.isArray(value)) Object.assign(merged, value);
+    }
+    return merged;
+  }
+  if (schema.oneOf?.length) return exampleFor(schema.oneOf[0]!, schemas, name, depth + 1);
+  if (schema.enum?.length) return schema.enum[0];
+  const type = Array.isArray(schema.type)
+    ? schema.type.find((t) => t !== "null") ?? "null"
+    : schema.type;
+  if (type === "object" || schema.properties) {
+    const out: Record<string, unknown> = {};
+    for (const [key, child] of Object.entries(schema.properties ?? {})) {
+      out[key] = exampleFor(child, schemas, key, depth + 1);
+    }
+    return out;
+  }
+  if (type === "array") return [exampleFor(schema.items ?? {}, schemas, name, depth + 1)];
+  if (type === "boolean") return true;
+  if (type === "integer" || type === "number") {
+    if (/ledger/i.test(name)) return 123456;
+    if (/(^|_)(at|time|timestamp|next_charge|last_charge|created|updated|expires|retry)/i.test(name)) return 1750000000;
+    if (/bps/i.test(name)) return 100;
+    if (/decimals/i.test(name)) return 7;
+    return 1;
+  }
+  if (type === "null") return null;
+  // Strings: name- and format-aware so examples read like real values.
+  if (schema.pattern?.includes("0-9")) return "10000000";
+  if (/address|merchant|subscriber|counterparty|account|user/i.test(name) || schema.description?.includes("Stellar address")) {
+    return "GB343X4K4TIYARSAAQZ55RIZY2YLFNOQCM3LNQSRBV56TMVGIF55WCOH";
+  }
+  if (/tx_?hash|hash/i.test(name)) return "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+  if (/url/i.test(name) || schema.format === "uri") return "https://example.com/webhooks/payflow";
+  if (/cursor/i.test(name)) return "eyJpZCI6MX0";
+  if (/token/i.test(name)) return "native";
+  if (/symbol/i.test(name)) return "XLM";
+  if (/secret|signature|token/i.test(name)) return "example-secret";
+  if (/bucket/i.test(name)) return "2026-10-01";
+  if (/date|day/i.test(name)) return "2026-10-01";
+  if (/status|state/i.test(name)) return "Active";
+  if (/name/i.test(name)) return "Pro Monthly";
+  if (/code/i.test(name)) return "invalid_request";
+  if (/message/i.test(name)) return "The request was not valid.";
+  if (/requestId/i.test(name)) return "req_01JEXAMPLE";
+  return "example";
+}
+
+/** Attach a request/response example to every operation (#230). */
+function withExamples(document: OpenApiDocument): OpenApiDocument {
+  const schemas = document.components?.schemas ?? {};
+  for (const item of Object.values(document.paths)) {
+    for (const operation of Object.values(item)) {
+      for (const parameter of operation.parameters ?? []) {
+        parameter.example ??= exampleFor(parameter.schema, schemas, parameter.name);
+      }
+      for (const content of Object.values(operation.requestBody?.content ?? {})) {
+        content.example ??= exampleFor(content.schema, schemas);
+      }
+      for (const response of Object.values(operation.responses)) {
+        for (const content of Object.values(response.content ?? {})) {
+          content.example ??= exampleFor(content.schema, schemas);
+        }
+      }
+    }
+  }
+  return document;
+}
+
 /**
  * Build the OpenAPI document for this instance.
  *
@@ -3259,7 +3385,7 @@ export function buildOpenApiDocument(options: OpenApiOptions): OpenApiDocument {
     Object.assign(paths, apiPaths(`${API_ALIAS}/${network}`));
   }
 
-  return {
+  return withExamples({
     openapi: "3.1.0",
     info: {
       title: "Payflow API",
@@ -3311,5 +3437,5 @@ export function buildOpenApiDocument(options: OpenApiOptions): OpenApiDocument {
         },
       },
     },
-  };
+  });
 }

@@ -56,7 +56,7 @@ export function plansRouter(db: Storage, tokens: TokenMetadataService): Router {
     );
   };
 
-  r.get("/plans", queryOnly("merchant", "q", "active", "token", "cursor", "limit", "sort"), async (req, res) => {
+  r.get("/plans", queryOnly("merchant", "q", "name_prefix", "active", "token", "cursor", "limit", "sort"), async (req, res) => {
     const merchant = validate(
       req,
       res,
@@ -73,6 +73,14 @@ export function plansRouter(db: Storage, tokens: TokenMetadataService): Router {
       present(req.query.q),
     );
     if (!q.ok) return;
+    const namePrefix = validate(
+      req,
+      res,
+      "name_prefix",
+      z.string().min(1, "must not be empty").max(256, "must be at most 256 characters").optional(),
+      present(req.query.name_prefix),
+    );
+    if (!namePrefix.ok) return;
     const active = validate(req, res, "active", activeSchema.optional(), present(req.query.active));
     if (!active.ok) return;
     const token = validate(req, res, "token", tokenSchema.optional(), present(req.query.token));
@@ -103,6 +111,7 @@ export function plansRouter(db: Storage, tokens: TokenMetadataService): Router {
       const rows = await listPlansBySubscribers(db, {
         merchant: merchant.value,
         q: q.value,
+        namePrefix: namePrefix.value,
         active: active.value,
         token: token.value,
         limit: limitOf(limit.value),
@@ -115,6 +124,7 @@ export function plansRouter(db: Storage, tokens: TokenMetadataService): Router {
     const page = await listPlans(db, {
       merchant: merchant.value,
       q: q.value,
+        namePrefix: namePrefix.value,
       active: active.value,
       token: token.value,
       cursor: cursor.value,

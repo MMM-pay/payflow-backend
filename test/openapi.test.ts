@@ -194,6 +194,32 @@ describe("the OpenAPI document", () => {
     }
   });
 
+  test("every operation carries request/response examples (#230)", async () => {
+    const spec = await getSpec();
+    let operations = 0;
+    for (const [path, item] of Object.entries(spec.paths)) {
+      for (const [method, operation] of Object.entries(item)) {
+        operations++;
+        for (const parameter of operation.parameters ?? []) {
+          assert.notEqual(parameter.example, undefined, `${method} ${path} parameter ${parameter.name} has an example`);
+        }
+        for (const content of Object.values(operation.requestBody?.content ?? {})) {
+          assert.notEqual(content.example, undefined, `${method} ${path} request body has an example`);
+        }
+        for (const [status, response] of Object.entries(operation.responses)) {
+          for (const content of Object.values(response.content ?? {})) {
+            assert.notEqual(content.example, undefined, `${method} ${path} ${status} response has an example`);
+          }
+        }
+      }
+    }
+    assert.ok(operations > 50, `checked ${operations} operations`);
+    const charges = spec.paths["/api/mandates/{id}/charges"]?.get;
+    const example = charges?.responses["200"]?.content?.["application/json"]?.example as { charges: { gross_amount: string }[]; nextCursor: unknown };
+    assert.equal(example.charges[0]?.gross_amount, "10000000");
+    assert.ok("nextCursor" in example);
+  });
+
   test("covers /health and the routes beside the API", async () => {
     const spec = await getSpec();
     for (const path of ["/health", "/ready", "/metrics", "/api/openapi.json"]) {

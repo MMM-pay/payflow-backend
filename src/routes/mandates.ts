@@ -8,16 +8,17 @@ import {
   lastKnownBalances,
   listChargeAttempts,
   listDueMandates,
-  listMandateCharges,
+  listMandateChargePage,
   listMandateTimeline,
   listMandates,
   planTokensByIds,
 } from "../lib/queries.ts";
 import type { TokenMetadataService } from "../lib/tokens.ts";
-import { encodeCursor, limitOf, tokenFields } from "./helpers.ts";
+import { encodeChargeCursor, encodeCursor, limitOf, tokenFields } from "./helpers.ts";
 import { sendApiError } from "./errors.ts";
 import {
   addressSchema,
+  chargeCursorSchema,
   cursorSchema,
   dateBoundSchema,
   idSchema,
@@ -236,11 +237,13 @@ export function mandatesRouter(db: Storage, tokens: TokenMetadataService): Route
     }));
     res.json({ events });
   });
-  r.get("/mandates/:id/charges", queryOnly("limit", "from", "to"), async (req, res) => {
+  r.get("/mandates/:id/charges", queryOnly("limit", "from", "to", "cursor"), async (req, res) => {
     const id = validate(req, res, "id", idSchema, req.params.id);
     if (!id.ok) return;
     const limit = validate(req, res, "limit", limitSchema.optional(), present(req.query.limit));
     if (!limit.ok) return;
+    const cursor = validate(req, res, "cursor", chargeCursorSchema.optional(), present(req.query.cursor));
+    if (!cursor.ok) return;
     const from = validate(
       req,
       res,
@@ -262,14 +265,18 @@ export function mandatesRouter(db: Storage, tokens: TokenMetadataService): Route
       sendApiError(res, req, 404, "mandate_not_found");
       return;
     }
-    const charges = await listMandateCharges(
+    const page = await listMandateChargePage(
       db,
       id.value,
       limitOf(limit.value),
       from.value,
       to.value,
+      cursor.value,
     );
-    const body: ChargePage = { charges };
+    const body: ChargePage = {
+      charges: page.charges,
+      nextCursor: page.nextCursor === null ? null : encodeChargeCursor(page.nextCursor),
+    };
     res.json(body);
   });
 

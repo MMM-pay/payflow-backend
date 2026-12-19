@@ -256,7 +256,9 @@ export interface BatchMandatesResponse {
 }
 
 export interface ChargePage {
-  charges: ChargeRow[];
+  charges: ChargeHistoryRow[];
+  /** Opaque cursor to fetch the page after this one; null on the final page. */
+  nextCursor: string | null;
 }
 
 export interface VaultBalance {

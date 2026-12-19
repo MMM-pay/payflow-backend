@@ -57,6 +57,7 @@ export type {
   ApiKeyListResponse,
   ChargeAttemptPage,
   ChargeAttemptRow,
+  ChargeHistoryRow,
   ChargePage,
   ChargeRow,
   ChurnBucket,
@@ -112,6 +113,10 @@ const API_PATH = "/api/v1";
 
 export interface PlansQuery {
   merchant?: string;
+  /** Case-insensitive substring match on the plan name. */
+  q?: string;
+  /** Case-insensitive name-prefix match for discovery search (#225). */
+  name_prefix?: string;
   /** Only plans with this active status: `true` for open plans, `false` for deactivated ones. */
   active?: boolean;
   /** Only plans for this token: `native` or a contract address. */
@@ -139,6 +144,8 @@ export interface PageQuery {
 }
 
 export interface ChargesQuery extends PageQuery {
+  /** Opaque cursor from a previous page; fetch the page after it. */
+  cursor?: string;
   /** Start of the range, inclusive: unix seconds or an ISO 8601 date. */
   from?: number | string;
   /** End of the range, inclusive: unix seconds or an ISO 8601 date. */

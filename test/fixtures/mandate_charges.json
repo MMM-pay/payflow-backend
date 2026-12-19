@@ -13,7 +13,10 @@
       "ledger": 1,
       "created_at": 1750000000000,
       "updated_at": 0,
-      "deleted_at": 0
+      "deleted_at": 0,
+      "gross_amount": "10000000",
+      "net_amount": "9900000"
     }
-  ]
+  ],
+  "nextCursor": null
 }
