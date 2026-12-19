@@ -1,11 +1,11 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import type { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import compression from "compression";
 import cors from "cors";
-import { rateLimit } from "express-rate-limit";
+import { ipKeyGenerator, rateLimit } from "express-rate-limit";
 import express, { type Express, type NextFunction, type Request, type Response } from "express";
 import helmet from "helmet";
 import { pinoHttp } from "pino-http";
@@ -171,6 +171,23 @@ const DOCS_CSP_DIRECTIVES = {
   ...CSP_DIRECTIVES,
   "worker-src": ["'self'", "blob:"],
 };
+
+/**
+ * The rate-limit partition for a request: the caller's API key when it sends
+ * one, otherwise its client IP. The key is hashed so the raw credential is not
+ * kept in the limiter's key space, and it names its own bucket so one key
+ * cannot spend another key's (or the IP's) quota.
+ */
+export function rateLimitPartition(req: Request): string {
+  const auth = req.headers.authorization;
+  if (typeof auth === "string") {
+    const match = /^Bearer\s+(pfk_\S+)$/i.exec(auth);
+    if (match?.[1]) {
+      return `key:${createHash("sha256").update(match[1]).digest("hex")}`;
+    }
+  }
+  return `ip:${ipKeyGenerator(req.ip ?? "")}`;
+}
 
 /** Ledgers the projection trails the network by; null until the first pass. */
 function lagOf(indexer: IndexerStatus | undefined): number | null {
@@ -478,7 +495,7 @@ export function createApp(
         // errors included, so any wallet can sign in from a browser.
         origin: SEP10_PATH.test(req.url ?? "") ? "*" : corsAllowed,
         // Browsers hide non-safelisted response headers from scripts unless exposed.
-        exposedHeaders: ["X-Request-Id"],
+        exposedHeaders: ["X-Request-Id", "RateLimit", "RateLimit-Policy", "Retry-After"],
       });
     }),
   );
@@ -541,6 +558,7 @@ export function createApp(
       limit: config.API_RATE_LIMIT_MAX ?? 120,
       standardHeaders: "draft-8",
       legacyHeaders: false,
+      keyGenerator: rateLimitPartition,
       handler: (req, res) => sendApiError(res, req, 429, "rate_limited"),
     }),
   );

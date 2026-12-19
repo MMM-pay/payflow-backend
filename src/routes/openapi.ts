@@ -421,7 +421,7 @@ function apiPaths(root: string): Record<string, PathItemObject> {
             },
           },
           "400": invalidRequest(),
-          "429": errorResponse('The per-IP rate limit was reached (error.code = "rate_limited").'),
+          "429": errorResponse('The rate limit was reached (error.code = "rate_limited"). The limit is per API key when the request carries a `Bearer pfk_...` key, otherwise per client IP; `RateLimit`, `RateLimit-Policy` and `Retry-After` headers describe the window.'),
         },
       },
     },
@@ -588,6 +588,7 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         parameters: [
           idParameter(),
           limitParameter(),
+          cursorParameter(),
           dateBoundParameter("from", "Start of the range, inclusive. Unbounded when absent."),
           dateBoundParameter("to", "End of the range, inclusive. Unbounded when absent."),
         ],
@@ -600,8 +601,12 @@ function apiPaths(root: string): Record<string, PathItemObject> {
                   type: "object",
                   properties: {
                     charges: { type: "array", items: { $ref: "#/components/schemas/Charge" } },
+                    nextCursor: {
+                      type: ["string", "null"],
+                      description: "Opaque cursor to fetch the next page; null when this is the final page.",
+                    },
                   },
-                  required: ["charges"],
+                  required: ["charges", "nextCursor"],
                 },
               },
             },
@@ -618,7 +623,7 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         description:
           "Every attempt the keeper made to charge this mandate in the last 90 days, newest first: when, how it ended, the error code, the transaction hash and the backoff that followed. `skipped` means the vault could not cover the charge, so nothing was submitted.",
         operationId: `listChargeAttempts${operationSuffix(root)}`,
-        parameters: [idParameter(), limitParameter()],
+        parameters: [idParameter(), limitParameter(), cursorParameter()],
         responses: {
           "200": {
             description: "The attempts.",
@@ -628,8 +633,12 @@ function apiPaths(root: string): Record<string, PathItemObject> {
                   type: "object",
                   properties: {
                     attempts: { type: "array", items: { $ref: "#/components/schemas/ChargeAttempt" } },
+                    nextCursor: {
+                      type: ["string", "null"],
+                      description: "Opaque cursor to fetch the next page; null when this is the final page.",
+                    },
                   },
-                  required: ["attempts"],
+                  required: ["attempts", "nextCursor"],
                 },
               },
             },
@@ -664,7 +673,7 @@ function apiPaths(root: string): Record<string, PathItemObject> {
             },
           },
           "400": invalidRequest(),
-          "429": errorResponse('The per-IP rate limit was reached (error.code = "rate_limited").'),
+          "429": errorResponse('The rate limit was reached (error.code = "rate_limited"). The limit is per API key when the request carries a `Bearer pfk_...` key, otherwise per client IP; `RateLimit`, `RateLimit-Policy` and `Retry-After` headers describe the window.'),
         },
       },
       get: {
@@ -906,7 +915,7 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         description:
           "Active mandates whose next charge has come due. `funded` says whether the last known vault balance covers the charge, so a caller can tell a mandate that is merely due from one the keeper would skip.",
         operationId: `listDueMandates${operationSuffix(root)}`,
-        parameters: [limitParameter()],
+        parameters: [limitParameter(), cursorParameter()],
         responses: {
           "200": {
             description: "The due mandates.",
@@ -917,8 +926,12 @@ function apiPaths(root: string): Record<string, PathItemObject> {
                   properties: {
                     now: { type: "integer", description: "The instant the list was built, in unix seconds." },
                     due: { type: "array", items: { $ref: "#/components/schemas/DueMandate" } },
+                    nextCursor: {
+                      type: ["string", "null"],
+                      description: "Opaque cursor to fetch the next page; null when this is the final page.",
+                    },
                   },
-                  required: ["now", "due"],
+                  required: ["now", "due", "nextCursor"],
                 },
               },
             },
@@ -1053,7 +1066,7 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         summary: "A merchant's subscribers",
         description: "The merchant's distinct subscribers, grouped by lifetime value.",
         operationId: `listMerchantSubscribers${operationSuffix(root)}`,
-        parameters: [addressParameter(), limitParameter()],
+        parameters: [addressParameter(), limitParameter(), cursorParameter()],
         responses: {
           "200": {
             description: "The subscribers.",
@@ -2502,8 +2515,12 @@ function componentSchemas(): Record<string, SchemaObject> {
           type: "array",
           items: { $ref: "#/components/schemas/MerchantSubscriber" },
         },
+        nextCursor: {
+          type: ["string", "null"],
+          description: "Opaque cursor to fetch the next page; null when this is the final page.",
+        },
       },
-      required: ["merchant", "subscribers"],
+      required: ["merchant", "subscribers", "nextCursor"],
     },
     ChurnBucket: {
       type: "object",

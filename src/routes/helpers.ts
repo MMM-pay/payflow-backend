@@ -48,6 +48,27 @@ export function encodeCursor(id: number): string {
 }
 
 /**
+ * Encode a multi-column keyset cursor as base64url JSON. Opaque to clients;
+ * the values are the sort key of the last row on the page.
+ */
+export function encodeSortCursor(key: Record<string, string | number>): string {
+  return Buffer.from(JSON.stringify(key), "utf8").toString("base64url");
+}
+
+/** Decode a multi-column cursor; null when it is not one we issued. */
+export function decodeSortCursor(raw: string): Record<string, unknown> | null {
+  try {
+    const decoded: unknown = JSON.parse(Buffer.from(raw, "base64url").toString("utf8"));
+    if (decoded !== null && typeof decoded === "object" && !Array.isArray(decoded)) {
+      return decoded as Record<string, unknown>;
+    }
+  } catch {
+    // Not a cursor we issued.
+  }
+  return null;
+}
+
+/**
  * Decode a cursor back to the primary key it names. Invalid cursors are the
  * caller's responsibility to reject with `400 invalid_request`.
  */

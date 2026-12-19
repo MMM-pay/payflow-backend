@@ -230,6 +230,8 @@ export interface ChargeAttemptRow {
 export interface ChargeAttemptPage {
   /** Newest first. */
   attempts: ChargeAttemptRow[];
+  /** Opaque cursor to fetch the page after this one; null on the final page. */
+  nextCursor: string | null;
 }
 
 export interface MandatePage {
@@ -240,6 +242,8 @@ export interface MandatePage {
 
 export interface ChargePage {
   charges: ChargeRow[];
+  /** Opaque cursor to fetch the page after this one; null on the final page. */
+  nextCursor: string | null;
 }
 
 export interface VaultBalance {
@@ -391,6 +395,8 @@ export interface KeeperHistoryResponse {
 export interface DuePage {
   now: number;
   due: DueMandateRow[];
+  /** Opaque cursor to fetch the page after this one; null on the final page. */
+  nextCursor: string | null;
 }
 
 export interface TokenRevenue {
@@ -465,6 +471,8 @@ export interface MerchantSubscribersResponse {
   merchant: string;
   /** Subscribers with at least one mandate, ordered by lifetime value descending. */
   subscribers: MerchantSubscriber[];
+  /** Opaque cursor to fetch the page after this one; null on the final page. */
+  nextCursor: string | null;
 }
 
 /** The time buckets a churn report can be grouped by. */

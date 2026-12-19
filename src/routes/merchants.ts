@@ -5,12 +5,12 @@ import {
   getMerchantSummary,
   listMerchantChargesAfter,
   listMerchantForecastMandates,
-  listMerchantSubscribers,
   listMerchantUnpaidMandates,
   getMerchantChurn,
   getMerchantCohorts,
   getMerchantRevenue,
 } from "../lib/queries.ts";
+import { listMerchantSubscribersPage } from "../lib/pagination.ts";
 import { churnBucketSize } from "../lib/churn.ts";
 import { sendApiError } from "./errors.ts";
 import type {
@@ -24,11 +24,14 @@ import type {
   MerchantUnpaidResponse,
 } from "./types.ts";
 import {
+  decodeSortCursor,
   DEFAULT_REVENUE_BUCKETS,
+  encodeSortCursor,
   limitOf,
   MAX_CHURN_BUCKETS,
   MAX_REVENUE_BUCKETS,
 } from "./helpers.ts";
+import { z } from "zod";
 import {
   addressSchema,
   bucketSchema,
@@ -101,6 +104,21 @@ export function tokenUnits(raw: bigint): string {
 }
 
 const CSV_HEADER = "date,mandate,subscriber,gross,fee,net,tx_hash";
+
+/** Cursor for the subscriber list: the last row's (total collected, address). */
+const subscriberCursorSchema = z.string().transform((value, ctx) => {
+  const d = decodeSortCursor(value);
+  if (
+    !d ||
+    typeof d.totalCollected !== "string" ||
+    !/^\d+$/.test(d.totalCollected) ||
+    typeof d.subscriber !== "string"
+  ) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "must be a cursor returned by the API" });
+    return z.NEVER;
+  }
+  return { totalCollected: d.totalCollected, subscriber: d.subscriber };
+});
 /** Longest forecast horizon, to keep the arithmetic bounded. */
 const MAX_FORECAST_DAYS = 365;
 /** Buckets reported by the churn endpoint, and cohorts by the cohort endpoint, when the caller does not say. */
@@ -195,16 +213,29 @@ export function merchantsRouter(
   });
 
   /** The merchant's distinct subscribers, grouped by lifetime value. */
-  r.get("/merchants/:address/subscribers", queryOnly("limit"), async (req, res) => {
+  r.get("/merchants/:address/subscribers", queryOnly("limit", "cursor"), async (req, res) => {
     const address = validate(req, res, "address", addressSchema, req.params.address);
     if (!address.ok) return;
     const limit = validate(req, res, "limit", limitSchema.optional(), present(req.query.limit));
     if (!limit.ok) return;
+    const cursor = validate(
+      req,
+      res,
+      "cursor",
+      subscriberCursorSchema.optional(),
+      present(req.query.cursor),
+    );
+    if (!cursor.ok) return;
 
-    const subscribers = await listMerchantSubscribers(db, address.value, limitOf(limit.value));
+    const page = await listMerchantSubscribersPage(
+      db,
+      address.value,
+      limitOf(limit.value),
+      cursor.value,
+    );
     const body: MerchantSubscribersResponse = {
       merchant: address.value,
-      subscribers: subscribers.map(
+      subscribers: page.rows.map(
         (sub) => {
           // A charge's amount is the merchant's share, so the collected sum
           // is already the lifetime value net of fee.
@@ -212,6 +243,7 @@ export function merchantsRouter(
           return { ...sub, totalCollected: ltv, ltv };
         },
       ),
+      nextCursor: page.nextCursor === null ? null : encodeSortCursor(page.nextCursor),
     };
     res.json(body);
   });

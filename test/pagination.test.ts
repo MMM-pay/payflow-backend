@@ -180,4 +180,32 @@ describe("cursor pagination correctness (#296)", () => {
     assert.equal(planIds.length, 1, "one plan was seeded");
     assert.equal(new Set(planIds).size, 1, "no duplicates");
   });
+
+  test("charges, attempts, due and subscribers expose nextCursor", async () => {
+    for (const path of [
+      "/api/mandates/1/charges",
+      "/api/mandates/1/attempts",
+      "/api/due",
+      `/api/merchants/${MERCHANT}/subscribers`,
+    ]) {
+      const res = await fetch(`${base}${path}`);
+      assert.equal(res.status, 200, `${path} answers 200`);
+      const body = (await res.json()) as { nextCursor?: unknown };
+      assert.ok("nextCursor" in body, `${path} carries nextCursor`);
+    }
+  });
+
+  test("rejects a malformed cursor on the newly paginated endpoints", async () => {
+    for (const path of [
+      "/api/mandates/1/charges?cursor=not-a-cursor",
+      "/api/mandates/1/attempts?cursor=not-a-cursor",
+      "/api/due?cursor=not-a-cursor",
+      `/api/merchants/${MERCHANT}/subscribers?cursor=not-a-cursor`,
+    ]) {
+      const res = await fetch(`${base}${path}`);
+      assert.equal(res.status, 400, `${path} refuses the bad cursor`);
+      const body = (await res.json()) as { error: { code: string } };
+      assert.equal(body.error.code, "invalid_request");
+    }
+  });
 });

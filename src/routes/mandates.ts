@@ -4,15 +4,23 @@ import {
   getMandateById,
   isFunded,
   lastKnownBalances,
-  listChargeAttempts,
-  listDueMandates,
-  listMandateCharges,
   listMandateTimeline,
   listMandates,
   planTokensByIds,
 } from "../lib/queries.ts";
+import {
+  listChargeAttemptsPage,
+  listDueMandatesPage,
+  listMandateChargesPage,
+} from "../lib/pagination.ts";
 import type { TokenMetadataService } from "../lib/tokens.ts";
-import { encodeCursor, limitOf, tokenFields } from "./helpers.ts";
+import {
+  decodeSortCursor,
+  encodeCursor,
+  encodeSortCursor,
+  limitOf,
+  tokenFields,
+} from "./helpers.ts";
 import { sendApiError } from "./errors.ts";
 import {
   addressSchema,
@@ -25,6 +33,7 @@ import {
   queryOnly,
   validate,
 } from "./validate.ts";
+import { z } from "zod";
 import type {
   ChargeAttemptPage,
   ChargePage,
@@ -35,6 +44,28 @@ import type {
 
 /** Upper bound on ids in one batch request. */
 const MAX_IDS = 100;
+
+const INVALID_CURSOR = "must be a cursor returned by the API";
+
+/** Cursor for a mandate's charges: the last row's (ledger, tx_hash). */
+const chargeCursorSchema = z.string().transform((value, ctx) => {
+  const d = decodeSortCursor(value);
+  if (!d || !Number.isSafeInteger(d.ledger) || typeof d.tx_hash !== "string") {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: INVALID_CURSOR });
+    return z.NEVER;
+  }
+  return { ledger: d.ledger as number, tx_hash: d.tx_hash };
+});
+
+/** Cursor for the due list: the last row's (next_charge, id). */
+const dueCursorSchema = z.string().transform((value, ctx) => {
+  const d = decodeSortCursor(value);
+  if (!d || !Number.isSafeInteger(d.next_charge) || !Number.isSafeInteger(d.id)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: INVALID_CURSOR });
+    return z.NEVER;
+  }
+  return { next_charge: d.next_charge as number, id: d.id as number };
+});
 
 /**
  * Parse `?ids=1,2,3`. Returns null when any token is not a positive integer
@@ -162,11 +193,19 @@ export function mandatesRouter(db: Storage, tokens: TokenMetadataService): Route
     }));
     res.json({ events });
   });
-  r.get("/mandates/:id/charges", queryOnly("limit", "from", "to"), async (req, res) => {
+  r.get("/mandates/:id/charges", queryOnly("limit", "from", "to", "cursor"), async (req, res) => {
     const id = validate(req, res, "id", idSchema, req.params.id);
     if (!id.ok) return;
     const limit = validate(req, res, "limit", limitSchema.optional(), present(req.query.limit));
     if (!limit.ok) return;
+    const cursor = validate(
+      req,
+      res,
+      "cursor",
+      chargeCursorSchema.optional(),
+      present(req.query.cursor),
+    );
+    if (!cursor.ok) return;
     const from = validate(
       req,
       res,
@@ -188,14 +227,18 @@ export function mandatesRouter(db: Storage, tokens: TokenMetadataService): Route
       sendApiError(res, req, 404, "mandate_not_found");
       return;
     }
-    const charges = await listMandateCharges(
+    const page = await listMandateChargesPage(
       db,
       id.value,
       limitOf(limit.value),
       from.value,
       to.value,
+      cursor.value,
     );
-    const body: ChargePage = { charges };
+    const body: ChargePage = {
+      charges: page.rows,
+      nextCursor: page.nextCursor === null ? null : encodeSortCursor(page.nextCursor),
+    };
     res.json(body);
   });
 
@@ -204,19 +247,29 @@ export function mandatesRouter(db: Storage, tokens: TokenMetadataService): Route
    * ended, the error code and transaction hash, and the backoff that
    * followed. Answers "why wasn't I charged?" for 90 days back.
    */
-  r.get("/mandates/:id/attempts", queryOnly("limit"), async (req, res) => {
+  r.get("/mandates/:id/attempts", queryOnly("limit", "cursor"), async (req, res) => {
     const id = validate(req, res, "id", idSchema, req.params.id);
     if (!id.ok) return;
     const limit = validate(req, res, "limit", limitSchema.optional(), present(req.query.limit));
     if (!limit.ok) return;
+    const cursor = validate(
+      req,
+      res,
+      "cursor",
+      cursorSchema.optional(),
+      present(req.query.cursor),
+    );
+    if (!cursor.ok) return;
 
     if (!(await getMandateById(db, id.value))) {
       sendApiError(res, req, 404, "mandate_not_found");
       return;
     }
 
+    const page = await listChargeAttemptsPage(db, id.value, limitOf(limit.value), cursor.value);
     const body: ChargeAttemptPage = {
-      attempts: await listChargeAttempts(db, id.value, limitOf(limit.value)),
+      attempts: page.rows,
+      nextCursor: page.nextCursorId === null ? null : encodeCursor(page.nextCursorId),
     };
     res.json(body);
   });
@@ -230,12 +283,21 @@ export function mandatesRouter(db: Storage, tokens: TokenMetadataService): Route
    * settles — but it is enough to tell a mandate that is merely due from one
    * that is waiting for a top-up.
    */
-  r.get("/due", queryOnly("limit"), async (req, res) => {
+  r.get("/due", queryOnly("limit", "cursor"), async (req, res) => {
     const limit = validate(req, res, "limit", limitSchema.optional(), present(req.query.limit));
     if (!limit.ok) return;
+    const cursor = validate(
+      req,
+      res,
+      "cursor",
+      dueCursorSchema.optional(),
+      present(req.query.cursor),
+    );
+    if (!cursor.ok) return;
 
     const now = Math.floor(Date.now() / 1000);
-    const rows = await listDueMandates(db, now, limitOf(limit.value));
+    const page = await listDueMandatesPage(db, now, limitOf(limit.value), cursor.value);
+    const rows = page.rows;
     // The vault balance is per (subscriber, token), and a mandate inherits its
     // plan's token; the merchant unpaid report shares this funded test.
     const balances = await lastKnownBalances(db, rows);
@@ -248,7 +310,11 @@ export function mandatesRouter(db: Storage, tokens: TokenMetadataService): Route
       amount: row.amount,
       funded: isFunded(balances[i], row.amount),
     }));
-    const body: DuePage = { now, due };
+    const body: DuePage = {
+      now,
+      due,
+      nextCursor: page.nextCursor === null ? null : encodeSortCursor(page.nextCursor),
+    };
     res.json(body);
   });
 
