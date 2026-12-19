@@ -12,11 +12,12 @@ import { testAddress } from "./addresses.ts";
 /**
  * The versioned API and its unversioned alias.
  *
- * `/api/v1/...` is the canonical surface and `/api/...` keeps answering the
- * same routes for clients written before versioning. Both are mounted from
- * one router, so this test pins the promise that they cannot drift apart:
- * every route the test knows about is fetched from both roots and the status,
- * content type and JSON body must be identical.
+ * `/api/v1/...` remains stable, `/api/v2/...` is served by the shared handlers
+ * through its own serializer, and `/api/...` keeps answering v1 for clients
+ * written before versioning. This test pins the promise that these surfaces
+ * cannot drift apart until v2 has a separately specified response change:
+ * every route the test knows about is fetched from all three roots and the
+ * status, content type and JSON body must be identical.
  */
 
 const MERCHANT = testAddress(40);
@@ -151,13 +152,19 @@ function comparable(route: string, answer: Answer): Answer {
 
 describe("the versioned API", () => {
   for (const route of ROUTES) {
-    test(`${route} answers the same under /api and /api/v1`, async () => {
+    test(`${route} answers the same under /api, /api/v1 and /api/v2`, async () => {
       const legacy = await get(`/api${route}`);
       const versioned = await get(`/api/v1${route}`);
+      const version2 = await get(`/api/v2${route}`);
       assert.deepEqual(
         comparable(route, versioned),
         comparable(route, legacy),
         `${route} differs between the versioned API and its alias`,
+      );
+      assert.deepEqual(
+        comparable(route, version2),
+        comparable(route, versioned),
+        `${route} differs between API versions before a v2 response change is defined`,
       );
       if (route === "/due") {
         for (const answer of [legacy, versioned]) {
@@ -175,19 +182,31 @@ describe("the versioned API", () => {
     for (const network of ["testnet", "mainnet"]) {
       const legacy = await get(`/api/${network}/plans`);
       const versioned = await get(`/api/v1/${network}/plans`);
+      const version2 = await get(`/api/v2/${network}/plans`);
       assert.deepEqual(versioned, legacy, `${network} differs between the two roots`);
+      assert.deepEqual(version2, versioned, `${network} differs between API versions`);
       assert.equal(versioned.status, 200);
     }
   });
 
-  test("the OpenAPI document is served identically under both roots", async () => {
+  test("the OpenAPI document is served under v1, v2 and the legacy alias", async () => {
     const legacy = await get("/api/openapi.json");
     const versioned = await get("/api/v1/openapi.json");
+    const version2 = await get("/api/v2/openapi.json");
     assert.deepEqual(versioned, legacy);
+    assert.deepEqual(version2, versioned);
     const spec = versioned.body as { paths: Record<string, unknown> };
-    // The canonical versioned paths are documented, and so are the aliases.
+    // Both versioned paths and the alias are documented.
     assert.ok("/api/v1/plans" in spec.paths);
+    assert.ok("/api/v2/plans" in spec.paths);
     assert.ok("/api/plans" in spec.paths);
+    for (const path of ["/api/v2/openapi.yaml", "/v2/openapi.yaml"]) {
+      const response = await fetch(`${base}${path}`);
+      assert.equal(response.status, 200);
+      assert.match(response.headers.get("content-type") ?? "", /application\/yaml/);
+      const yamlDocument = JSON.parse(await response.text()) as { paths: Record<string, unknown> };
+      assert.deepEqual(yamlDocument.paths, spec.paths);
+    }
     assert.ok("/api/v1/mainnet/plans" in spec.paths);
     assert.ok("/api/mainnet/plans" in spec.paths);
   });
@@ -205,7 +224,7 @@ describe("the versioned API", () => {
     try {
       const addr = local.address();
       const url = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
-      for (const path of ["/api/keeper", "/api/v1/keeper"]) {
+      for (const path of ["/api/keeper", "/api/v1/keeper", "/api/v2/keeper"]) {
         const res = await fetch(url + path);
         assert.equal(res.status, 200, `${path} answers`);
         assert.deepEqual(await res.json(), { passes: [{ pass: 1 }], lastSuccessfulRunAt: null });
