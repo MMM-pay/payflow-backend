@@ -44,6 +44,8 @@ export interface ListCursorFilter {
 export interface ListPlansFilter extends ListCursorFilter {
   merchant?: string | undefined;
   q?: string | undefined;
+  active?: boolean | undefined;
+  token?: string | undefined;
 }
 
 export interface ListMandatesFilter extends ListCursorFilter {
@@ -114,6 +116,14 @@ function planFilter(filter: Omit<ListPlansFilter, "cursor" | "limit">): {
       .replace(/_/g, "\\_");
     conditions.push("LOWER(name) LIKE LOWER(?) ESCAPE '\\'");
     args.push(`%${escaped}%`);
+  }
+  if (filter.active !== undefined) {
+    conditions.push("active = ?");
+    args.push(filter.active ? 1 : 0);
+  }
+  if (filter.token) {
+    conditions.push("token = ?");
+    args.push(filter.token);
   }
 
   return { where: conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "", args };

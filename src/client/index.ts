@@ -109,6 +109,10 @@ const API_PATH = "/api/v1";
 
 export interface PlansQuery {
   merchant?: string;
+  /** Only plans with this active status: `true` for open plans, `false` for deactivated ones. */
+  active?: boolean;
+  /** Only plans for this token: `native` or a contract address. */
+  token?: string;
   /** Opaque cursor from a previous page; fetch the page after it. */
   cursor?: string;
   limit?: number;

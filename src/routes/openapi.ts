@@ -389,6 +389,21 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         operationId: `listPlans${operationSuffix(root)}`,
         parameters: [
           merchantParameter(),
+          {
+            name: "active",
+            in: "query",
+            required: false,
+            description:
+              "Only plans with this active status: `true` for open plans, `false` for deactivated ones.",
+            schema: { type: "string", enum: ["true", "false"] },
+          },
+          {
+            name: "token",
+            in: "query",
+            required: false,
+            description: "Only plans for this token: `native` or a contract address.",
+            schema: { type: "string" },
+          },
           cursorParameter(),
           limitParameter(),
           {
@@ -1602,6 +1617,77 @@ function servicePaths(): Record<string, PathItemObject> {
                     },
                   },
                   required: ["version", "commit", "nodeVersion", "startedAt", "network", "contracts"],
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+    "/healthz": {
+      get: {
+        tags: ["service"],
+        summary: "Liveness",
+        description: "Always answers 200 while the process is running. Checks nothing else.",
+        operationId: "getHealthz",
+        responses: {
+          "200": {
+            description: "The process is up.",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: { status: { type: "string", enum: ["ok"] } },
+                  required: ["status"],
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+    "/readyz": {
+      get: {
+        tags: ["service"],
+        summary: "Readiness: database and RPC reachable",
+        description:
+          "Answers 200 when the database and the Stellar RPC both answer, and 503 otherwise. Each dependency is reported in `checks`.",
+        operationId: "getReadyz",
+        responses: {
+          "200": {
+            description: "The database and RPC are reachable.",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    status: { type: "string", enum: ["ready"] },
+                    checks: {
+                      type: "object",
+                      properties: { db: { type: "boolean" }, rpc: { type: "boolean" } },
+                      required: ["db", "rpc"],
+                    },
+                  },
+                  required: ["status", "checks"],
+                },
+              },
+            },
+          },
+          "503": {
+            description: "The database or RPC is not reachable.",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    status: { type: "string", enum: ["not_ready"] },
+                    checks: {
+                      type: "object",
+                      properties: { db: { type: "boolean" }, rpc: { type: "boolean" } },
+                      required: ["db", "rpc"],
+                    },
+                  },
+                  required: ["status", "checks"],
                 },
               },
             },
