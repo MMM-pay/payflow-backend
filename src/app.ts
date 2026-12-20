@@ -18,6 +18,7 @@ import type { IndexerStatus } from "./indexer.ts";
 import { buildAdminRoutes, type AdminHooks, type AdminToken } from "./routes/admin.ts";
 import { buildApiRouter, MerchantSummaryCache } from "./routes/index.ts";
 import { buildOpenApiDocument, DOCS_HTML, DOCS_INIT_SCRIPT } from "./routes/openapi.ts";
+import { serializeApiResponses } from "./routes/serializers.ts";
 import { asReader, TokenMetadataService } from "./lib/tokens.ts";
 import { sendApiError } from "./routes/errors.ts";
 import type { HealthResponse, SyncResponse } from "./routes/types.ts";
@@ -133,11 +134,14 @@ export function errorHandler(
  * in API_CHANGELOG.md.
  */
 const API_V1 = "/api/v1";
+const API_V2 = "/api/v2";
 /** The unversioned root, an alias of `API_V1`. */
 const API_ALIAS = "/api";
+const serializeV1Responses = serializeApiResponses("v1");
+const serializeV2Responses = serializeApiResponses("v2");
 
-/** `/api/auth`, `/api/v1/auth` and `/api/<network>/auth`, with or without a query string. */
-const SEP10_PATH = /^\/api\/(?:v1\/)?(?:[a-z][a-z0-9-]*\/)?auth(?:\?|$)/;
+/** API auth paths, with or without a network prefix or query string. */
+const SEP10_PATH = /^\/api\/(?:v[12]\/)?(?:[a-z][a-z0-9-]*\/)?auth(?:\?|$)/;
 
 /** Ledgers the indexer may trail the network by before it is considered behind. */
 const MAX_LAG = 120;
@@ -482,6 +486,18 @@ export function createApp(
       });
     }),
   );
+  app.use((req, res, next) => {
+    if (req.path !== API_ALIAS && !req.path.startsWith(`${API_ALIAS}/`)) {
+      next();
+      return;
+    }
+    const serializer =
+      req.path === API_V2 || req.path.startsWith(`${API_V2}/`)
+        ? serializeV2Responses
+        : serializeV1Responses;
+    serializer(req, res, next);
+  });
+
   // Reject HTTP requests whose framing is ambiguous or non-canonical. A request
   // that carries both Content-Length and Transfer-Encoding, duplicate or
   // malformed framing headers, an unknown transfer coding, or a connection
@@ -547,14 +563,26 @@ export function createApp(
 
   // The API's own description: an OpenAPI 3.1 document covering every route
   // this instance serves. It is built once and cached, so a scrape costs
-  // nothing beyond the JSON response.
+  // nothing beyond the response serialization.
   const openApiDocument = buildOpenApiDocument({
     networks: runtimes.map((rt) => rt.config.name),
   });
-  app.get([`${API_V1}/openapi.json`, `${API_ALIAS}/openapi.json`], queryOnly(), (_req, res) => {
-    res.setHeader("Cache-Control", "public, max-age=60");
-    res.json(openApiDocument);
-  });
+  app.get(
+    [`${API_V1}/openapi.json`, `${API_V2}/openapi.json`, `${API_ALIAS}/openapi.json`],
+    queryOnly(),
+    (_req, res) => {
+      res.setHeader("Cache-Control", "public, max-age=60");
+      res.json(openApiDocument);
+    },
+  );
+  app.get(
+    [`${API_V2}/openapi.yaml`, "/v2/openapi.yaml"],
+    queryOnly(),
+    (_req, res) => {
+      res.setHeader("Cache-Control", "public, max-age=60");
+      res.type("application/yaml").send(JSON.stringify(openApiDocument, null, 2));
+    },
+  );
 
   // A readable rendering of the document above. The page, the bootstrap and
   // ReDoc's bundle are all served here: no request leaves this host, so the
@@ -711,7 +739,7 @@ export function createApp(
   }
 
   if (config.KEEPER_ENABLED && admin?.keeperHistory) {
-    app.get([`${API_V1}/keeper`, `${API_ALIAS}/keeper`], (_req, res) => {
+    app.get([`${API_V1}/keeper`, `${API_V2}/keeper`, `${API_ALIAS}/keeper`], (_req, res) => {
       const history = admin.keeperHistory?.() ?? { passes: [], lastSuccessfulRunAt: null };
       res.json(history);
     });
@@ -727,9 +755,8 @@ export function createApp(
       networkPassphrase: rt.config.networkPassphrase,
     });
 
-  // One router, mounted twice: `/api/v1/...` is the canonical surface and
-  // `/api/...` is the same router under the unversioned alias. The versioned
-  // mount comes first so `/api` never has to answer a versioned path itself.
+  // The same handlers serve both versions; the mounted serializer selects
+  // each version's response contract. The unversioned alias remains v1.
   const apiRouter = buildApiRouter(
     runtimes.map((rt) => ({
       name: rt.config.name,
@@ -743,6 +770,7 @@ export function createApp(
     })),
   );
   app.use(API_V1, apiRouter);
+  app.use(API_V2, apiRouter);
   app.use(API_ALIAS, apiRouter);
 
   // Anything no route answered: an unknown path, or a method the API does not
