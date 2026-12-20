@@ -81,6 +81,16 @@ function groupByLedger(events: readonly rpc.Api.EventResponse[]): rpc.Api.EventR
     }
     current.push(event);
   }
+  // Apply each ledger's events in the same stable order a local rebuild reads
+  // them back in (`ledger, event_id`). Two events in one ledger can touch the
+  // same row, so the order decides the final projection.
+  for (const ledgerEvents of ledgers) {
+    ledgerEvents.sort((left, right) => {
+      const a = eventIdOf(left);
+      const b = eventIdOf(right);
+      return a < b ? -1 : a > b ? 1 : 0;
+    });
+  }
   return ledgers;
 }
 
