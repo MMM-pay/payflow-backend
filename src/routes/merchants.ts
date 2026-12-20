@@ -2,6 +2,7 @@ import { Router } from "express";
 import type { Storage } from "../lib/store/types.ts";
 import {
   getMerchantProfile,
+  getMerchantAnalytics,
   getMerchantSummary,
   listMerchantChargesAfter,
   listMerchantForecastMandates,
@@ -17,6 +18,7 @@ import type {
   ForecastResponse,
   MerchantChurnResponse,
   MerchantCohortsResponse,
+  MerchantAnalyticsResponse,
   MerchantProfile,
   MerchantRevenueResponse,
   MerchantSubscribersResponse,
@@ -153,6 +155,15 @@ export function merchantsRouter(
 
     const body = await getMerchantSummary(db, address.value, defaultToken);
     await cache.set(cacheKey, body);
+    res.json(body);
+  });
+
+  r.get("/merchants/:address/analytics", queryOnly(), async (req, res) => {
+    const address = validate(req, res, "address", addressSchema, req.params.address);
+    if (!address.ok) return;
+
+    const body: MerchantAnalyticsResponse = await getMerchantAnalytics(db, address.value);
+    res.setHeader("Cache-Control", "no-store");
     res.json(body);
   });
 

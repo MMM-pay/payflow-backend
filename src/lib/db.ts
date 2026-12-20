@@ -20,6 +20,9 @@ import type { Storage } from "./store/types.ts";
  * INSERT OR IGNORE, so replaying a ledger range cannot record the same
  * event — or the same departure — twice.
  *
+ * `plan_views` is an API-side counter: one row per plan per minute, incremented
+ * atomically by the public page-view endpoint.
+ *
  * Schema changes are forward-only. Startup migrations add columns and indexes;
  * the webhook-response redaction migration is the one intentional data purge.
  */
@@ -60,6 +63,14 @@ CREATE TABLE IF NOT EXISTS plans (
   deleted_at          INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS plans_merchant ON plans(merchant);
+CREATE INDEX IF NOT EXISTS plans_name_lower ON plans(LOWER(name));
+
+CREATE TABLE IF NOT EXISTS plan_views (
+  plan_id  INTEGER NOT NULL,
+  minute   INTEGER NOT NULL,
+  views    INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (plan_id, minute)
+);
 
 CREATE TABLE IF NOT EXISTS mandates (
   id                  INTEGER PRIMARY KEY,
@@ -424,6 +435,9 @@ const ADDED_COLUMNS: ReadonlyArray<[table: string, column: string, decl: string]
  * table b-tree.
  */
 const ADDED_INDEXES: ReadonlyArray<[table: string, name: string, columns: string]> = [
+  // Discovery name-prefix search (#225): index the normalized name so a
+  // case-insensitive prefix is a range read, not a scan of every plan.
+  ["plans", "plans_name_lower", "LOWER(name)"],
   ["mandates", "mandates_merchant_status_period_amount", "merchant, status, period, amount"],
   ["charges", "charges_merchant_amount", "merchant, amount"],
   ["charges", "charges_subscriber_amount_fee", "subscriber, amount, fee"],

@@ -359,6 +359,21 @@ All notable changes to payflow-backend. The format follows
   model, the controls in place, and fifteen known risks with the code they
   live in and what contains them. It is linked from the README and
   SECURITY.md.
+- **`export --merchant <address>` writes a merchant's whole state as JSON
+  (#488).** `npm run cli -- export --merchant G...` streams one JSON document
+  to stdout: the merchant's profile, plans, mandates, charges and the churn log
+  under `analytics`. Each table is read in keyset pages and written a row at a
+  time, so a large merchant is never held in memory. The first keys are
+  `schema` (`payflow-merchant-export`) and `schemaVersion` (`1`), so a future
+  `import` can recognise the format; rows are the projection's own rows with
+  every column. Webhooks (which hold secrets), derived tables and raw chain
+  events are not exported.
+- **Tests: `GET /api/mandates?subscriber=` (#485).** The subscriber filter was
+  already served and documented; it now has tests for scoping by subscriber
+  alone and together with `merchant`, pagination under the filter, an unknown
+  subscriber and a malformed address, and a query-plan test that it is served
+  by the `mandates_subscriber` index. The OpenAPI description says how to scope
+  a subscriber's mandates to one merchant.
 
 ### Changed
 
@@ -448,6 +463,20 @@ All notable changes to payflow-backend. The format follows
   message, status, stack) instead of the raw error — `body-parser` hangs the
   caller's request body off its `SyntaxError`, and that must not reach a log
   line.
+- **The indexer routes events through a typed discriminated union (#489).**
+  `src/lib/events.ts` gives every event the contract spec covers (and the
+  admin `upgraded` event) its own interface with named, typed topics and
+  data, joined into `KnownEvent`. `Indexer.apply` classifies each event, and
+  its `switch` is checked for exhaustiveness by the compiler, so a new event
+  type cannot be added without a handler. A name outside the union goes to one
+  catch-all handler that logs it and skips it. Projection behaviour is
+  unchanged.
+- **List endpoints share one `withPagination` wrapper (#490).** `GET
+  /api/plans` and `GET /api/mandates` validated `cursor` and `limit` and built
+  `nextCursor` separately; both now use `withPagination` and `nextCursorOf`
+  from `routes/helpers.ts`. Pagination behaviour is unchanged. When a request
+  has several invalid parameters, an invalid `cursor` or `limit` is now
+  reported before the others.
 
 ### Fixed
 - **A `charge_many` fallback no longer collides on its own channel (#249).**
@@ -459,6 +488,8 @@ All notable changes to payflow-backend. The format follows
   several tokens. Revenue and MRR are now also grouped per token in a `tokens`
   array, and the flat fields report the default token (`TOKEN_ID`) when one is
   configured — without one they keep their previous all-token meaning.
+- **`src/routes/auth.ts` imported `node:crypto` twice.** The two duplicate
+  imports broke compilation; they are now one import.
 
 ### Security
 

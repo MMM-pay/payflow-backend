@@ -2,25 +2,26 @@ import { Router } from "express";
 import type { Storage } from "../lib/store/types.ts";
 import {
   getPlanById,
+  getPlanFunnel,
   getPlanStats,
   listPlans,
   listPlansBySubscribers,
   merchantNamesByAddress,
+  recordPlanView,
 } from "../lib/queries.ts";
 import type { TokenMetadataService } from "../lib/tokens.ts";
-import { encodeCursor, limitOf, tokenFields } from "./helpers.ts";
+import { nextCursorOf, tokenFields, withPagination } from "./helpers.ts";
 import { sendApiError } from "./errors.ts";
 import {
   addressSchema,
-  cursorSchema,
   idSchema,
-  limitSchema,
   present,
   queryOnly,
+  unixSecondsSchema,
   validate,
 } from "./validate.ts";
 import { z } from "zod";
-import type { PlanPage, PlanRow, PlanStatsResponse } from "./types.ts";
+import type { PlanFunnelResponse, PlanPage, PlanRow, PlanStatsResponse } from "./types.ts";
 
 /** The orders `GET /plans?sort=` accepts besides the default, newest first. */
 const planSortSchema = z.enum(["subscribers"]);
@@ -56,7 +57,7 @@ export function plansRouter(db: Storage, tokens: TokenMetadataService): Router {
     );
   };
 
-  r.get("/plans", queryOnly("merchant", "q", "active", "token", "cursor", "limit", "sort"), async (req, res) => {
+  r.get("/plans", queryOnly("merchant", "q", "name_prefix", "active", "token", "cursor", "limit", "sort"), withPagination(async (req, res, paging) => {
     const merchant = validate(
       req,
       res,
@@ -73,20 +74,18 @@ export function plansRouter(db: Storage, tokens: TokenMetadataService): Router {
       present(req.query.q),
     );
     if (!q.ok) return;
+    const namePrefix = validate(
+      req,
+      res,
+      "name_prefix",
+      z.string().min(1, "must not be empty").max(256, "must be at most 256 characters").optional(),
+      present(req.query.name_prefix),
+    );
+    if (!namePrefix.ok) return;
     const active = validate(req, res, "active", activeSchema.optional(), present(req.query.active));
     if (!active.ok) return;
     const token = validate(req, res, "token", tokenSchema.optional(), present(req.query.token));
     if (!token.ok) return;
-    const cursor = validate(
-      req,
-      res,
-      "cursor",
-      cursorSchema.optional(),
-      present(req.query.cursor),
-    );
-    if (!cursor.ok) return;
-    const limit = validate(req, res, "limit", limitSchema.optional(), present(req.query.limit));
-    if (!limit.ok) return;
     const sort = validate(req, res, "sort", planSortSchema.optional(), present(req.query.sort));
     if (!sort.ok) return;
 
@@ -94,7 +93,7 @@ export function plansRouter(db: Storage, tokens: TokenMetadataService): Router {
     // a position in the newest-first order, which this ranking does not have,
     // so combining the two is refused rather than silently ignored.
     if (sort.value === "subscribers") {
-      if (cursor.value !== undefined) {
+      if (paging.cursor !== undefined) {
         sendApiError(res, req, 400, "invalid_request", undefined, [
           { path: "cursor", message: "is not supported with sort=subscribers" },
         ]);
@@ -103,9 +102,10 @@ export function plansRouter(db: Storage, tokens: TokenMetadataService): Router {
       const rows = await listPlansBySubscribers(db, {
         merchant: merchant.value,
         q: q.value,
+        namePrefix: namePrefix.value,
         active: active.value,
         token: token.value,
-        limit: limitOf(limit.value),
+        limit: paging.limit,
       });
       const body: PlanPage = { plans: await enrich(rows), nextCursor: null };
       res.json(body);
@@ -115,17 +115,18 @@ export function plansRouter(db: Storage, tokens: TokenMetadataService): Router {
     const page = await listPlans(db, {
       merchant: merchant.value,
       q: q.value,
+      namePrefix: namePrefix.value,
       active: active.value,
       token: token.value,
-      cursor: cursor.value,
-      limit: limitOf(limit.value),
+      cursor: paging.cursor,
+      limit: paging.limit,
     });
     const body: PlanPage = {
       plans: await enrich(page.rows),
-      nextCursor: page.nextCursorId === null ? null : encodeCursor(page.nextCursorId),
+      nextCursor: nextCursorOf(page.nextCursorId),
     };
     res.json(body);
-  });
+  }));
 
   r.get("/plans/:id", queryOnly(), async (req, res) => {
     const id = validate(req, res, "id", idSchema, req.params.id);
@@ -175,6 +176,76 @@ export function plansRouter(db: Storage, tokens: TokenMetadataService): Router {
       averageLtv: String(stats.averageLtv),
       medianLtv: String(stats.medianLtv),
     };
+    res.json(body);
+  });
+
+  r.post("/plans/:id/views", queryOnly(), async (req, res) => {
+    const id = validate(req, res, "id", idSchema, req.params.id);
+    if (!id.ok) return;
+
+    const plan = await getPlanById(db, id.value);
+    if (!plan) {
+      sendApiError(res, req, 404, "plan_not_found");
+      return;
+    }
+    if (plan.active !== 1) {
+      sendApiError(res, req, 410, "plan_gone");
+      return;
+    }
+
+    const minute = Math.floor(Date.now() / 60_000) * 60;
+    await recordPlanView(db, id.value, minute);
+    res.setHeader("Cache-Control", "no-store");
+    res.status(204).end();
+  });
+
+  r.get("/plans/:id/funnel", queryOnly("from", "to"), async (req, res) => {
+    const id = validate(req, res, "id", idSchema, req.params.id);
+    if (!id.ok) return;
+    const fromParam = validate(
+      req,
+      res,
+      "from",
+      unixSecondsSchema.optional(),
+      present(req.query.from),
+    );
+    if (!fromParam.ok) return;
+    const toParam = validate(
+      req,
+      res,
+      "to",
+      unixSecondsSchema.optional(),
+      present(req.query.to),
+    );
+    if (!toParam.ok) return;
+
+    const plan = await getPlanById(db, id.value);
+    if (!plan) {
+      sendApiError(res, req, 404, "plan_not_found");
+      return;
+    }
+    if (plan.active !== 1) {
+      sendApiError(res, req, 410, "plan_gone");
+      return;
+    }
+
+    const to = toParam.value ?? Math.floor(Date.now() / 1000);
+    const from = fromParam.value ?? to - 30 * 86_400;
+    if (from > to) {
+      sendApiError(res, req, 400, "invalid_request", "The date range is not valid.", [
+        { path: "from", message: "must not be after `to`" },
+      ]);
+      return;
+    }
+
+    const body: PlanFunnelResponse = await getPlanFunnel(
+      db,
+      id.value,
+      plan.merchant,
+      from,
+      to,
+    );
+    res.setHeader("Cache-Control", "no-store");
     res.json(body);
   });
 

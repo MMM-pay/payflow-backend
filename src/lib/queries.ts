@@ -8,6 +8,7 @@ import {
 import { MAX_CHURN_BUCKETS, SECONDS_PER_MONTH, SECONDS_PER_YEAR } from "../routes/helpers.ts";
 import type {
   ChargeAttemptRow,
+  ChargeHistoryRow,
   ChargeRow,
   ChurnBucket,
   ChurnBucketSize,
@@ -15,12 +16,14 @@ import type {
   DueMandateRecord,
   ProtocolResponse,
   MandateRow,
+  MerchantAnalyticsResponse,
   MerchantChurnResponse,
   MerchantCohortsResponse,
   MerchantProfile,
   MerchantRevenueResponse,
   MerchantSummary,
   PlanRow,
+  PlanFunnelResponse,
   ProtocolFeeBucket,
   ProtocolFeesResponse,
   RevenueBucket,
@@ -44,6 +47,7 @@ export interface ListCursorFilter {
 export interface ListPlansFilter extends ListCursorFilter {
   merchant?: string | undefined;
   q?: string | undefined;
+  namePrefix?: string | undefined;
   active?: boolean | undefined;
   token?: string | undefined;
 }
@@ -116,6 +120,16 @@ function planFilter(filter: Omit<ListPlansFilter, "cursor" | "limit">): {
       .replace(/_/g, "\\_");
     conditions.push("LOWER(name) LIKE LOWER(?) ESCAPE '\\'");
     args.push(`%${escaped}%`);
+  }
+  if (filter.namePrefix) {
+    const escaped = filter.namePrefix
+      .replace(/\\/g, "\\\\")
+      .replace(/%/g, "\\%")
+      .replace(/_/g, "\\_");
+    // Prefix (not substring) so the plans_name_lower index can serve the
+    // range; LIKE wildcards in the caller's prefix stay literal.
+    conditions.push("LOWER(name) LIKE LOWER(?) ESCAPE '\\'");
+    args.push(`${escaped}%`);
   }
   if (filter.active !== undefined) {
     conditions.push("active = ?");
@@ -326,6 +340,54 @@ export async function getPlanStats(
   };
 }
 
+/** Increment the view counter for one plan's Unix-minute bucket. */
+export async function recordPlanView(
+  db: Storage,
+  planId: number,
+  minute: number,
+): Promise<void> {
+  await db.run(
+    `INSERT INTO plan_views (plan_id, minute, views)
+     VALUES (?, ?, 1)
+     ON CONFLICT (plan_id, minute) DO UPDATE
+       SET views = plan_views.views + 1`,
+    [planId, minute],
+  );
+}
+
+/** Read the plan's views and indexed mandate starts in a half-open time window. */
+export async function getPlanFunnel(
+  db: Storage,
+  planId: number,
+  merchant: string,
+  from: number,
+  to: number,
+): Promise<PlanFunnelResponse> {
+  const [viewRow, subscribeRow] = await Promise.all([
+    db.get<{ views: number | bigint | string }>(
+      `SELECT COALESCE(SUM(views), 0) AS views
+         FROM plan_views
+        WHERE plan_id = ? AND minute >= ? AND minute < ?`,
+      [planId, from, to],
+    ),
+    db.get<{ subscribes: number | bigint | string }>(
+      `SELECT COUNT(*) AS subscribes
+         FROM mandate_events e
+         JOIN mandates m ON m.id = e.mandate_id
+        WHERE e.merchant = ? AND e.kind = 'started' AND e.slot = 'start'
+          AND e.at >= ? AND e.at < ? AND m.plan_id = ?`,
+      [merchant, from, to, planId],
+    ),
+  ]);
+  const views = Number(viewRow?.views ?? 0);
+  const subscribes = Number(subscribeRow?.subscribes ?? 0);
+  return {
+    views,
+    subscribes,
+    conversion_rate: views === 0 ? 0 : subscribes / views,
+  };
+}
+
 /**
  * Batch the token contract id for a set of plan ids. A mandate carries no
  * token of its own — it inherits its plan's — so enriching a page of
@@ -448,6 +510,53 @@ export async function listMandateCharges(
     `SELECT * FROM charges WHERE ${where.join(" AND ")} ORDER BY ledger DESC LIMIT ?`,
     args,
   );
+}
+
+/** Keyset position in a mandate's charge history: (ledger DESC, tx_hash ASC). */
+export interface ChargeHistoryCursor {
+  ledger: number;
+  txHash: string;
+}
+
+/**
+ * One cursor page of a mandate's charge history (#227), newest first, with
+ * the amount/fee breakdown (`gross_amount = amount + fee`, `net_amount =
+ * amount`) computed in bigint so no precision is lost. Fetches one extra row
+ * to tell whether a further page exists; the cursor is a keyset position,
+ * never an offset, so charges indexed between pages cannot skip or repeat.
+ */
+export async function listMandateChargePage(
+  db: Storage,
+  mandateId: number,
+  limit: number,
+  from?: number,
+  to?: number,
+  cursor?: ChargeHistoryCursor,
+): Promise<{ charges: ChargeHistoryRow[]; nextCursor: ChargeHistoryCursor | null }> {
+  const where = ["mandate_id = ?"];
+  const args: unknown[] = [mandateId];
+  if (from !== undefined) { where.push("created_at >= ?"); args.push(from * 1000); }
+  if (to !== undefined) { where.push("created_at < ?"); args.push((to + 1) * 1000); }
+  if (cursor !== undefined) {
+    where.push("(ledger < ? OR (ledger = ? AND tx_hash > ?))");
+    args.push(cursor.ledger, cursor.ledger, cursor.txHash);
+  }
+  args.push(limit + 1);
+  const rows = await db.all<ChargeRow>(
+    `SELECT * FROM charges WHERE ${where.join(" AND ")} ORDER BY ledger DESC, tx_hash ASC LIMIT ?`,
+    args,
+  );
+  const page = rows.slice(0, limit);
+  const charges = page.map((row) => ({
+    ...row,
+    gross_amount: String(BigInt(row.amount) + BigInt(row.fee)),
+    net_amount: row.amount,
+  }));
+  const last = page[page.length - 1];
+  return {
+    charges,
+    nextCursor: rows.length > limit && last ? { ledger: last.ledger, txHash: last.tx_hash } : null,
+  };
 }
 
 /**
@@ -968,6 +1077,98 @@ export async function getMerchantSummary(
       mrr: defaultToken ? (scoped?.mrr ?? "0") : mrr.toString(),
       arr: arr.toString(),
     tokens,
+  };
+}
+
+/**
+ * Compute merchant tenure, subscriber LTV percentiles and recent churn from
+ * the current projection. Percentiles use the middle-two median and
+ * nearest-rank p90; monetary values stay bigint until the response boundary.
+ */
+export async function getMerchantAnalytics(
+  db: Storage,
+  merchant: string,
+  nowSeconds = Math.floor(Date.now() / 1000),
+): Promise<MerchantAnalyticsResponse> {
+  const [tenure, ltv, churn] = await Promise.all([
+    db.get<{
+      median_sum: number | bigint;
+      median_count: number | bigint;
+      p90_seconds: number | bigint;
+    }>(
+      `WITH durations AS (
+         SELECT CASE WHEN COALESCE(d.at, ?) >= s.at
+                     THEN COALESCE(d.at, ?) - s.at
+                     ELSE 0 END AS seconds
+           FROM mandate_events s
+           LEFT JOIN mandate_events d
+             ON d.mandate_id = s.mandate_id AND d.slot = 'departure'
+          WHERE s.merchant = ? AND s.slot = 'start'
+       ),
+       ranked AS (
+         SELECT seconds, ROW_NUMBER() OVER (ORDER BY seconds) AS rn, COUNT(*) OVER () AS n
+           FROM durations
+       )
+       SELECT COALESCE(SUM(CASE WHEN rn IN ((n + 1) / 2, n / 2 + 1) THEN seconds END), 0)
+                AS median_sum,
+              COUNT(CASE WHEN rn IN ((n + 1) / 2, n / 2 + 1) THEN 1 END) AS median_count,
+              COALESCE(MAX(CASE WHEN rn = (9 * n + 9) / 10 THEN seconds END), 0)
+                AS p90_seconds
+         FROM ranked`,
+      [nowSeconds, nowSeconds, merchant],
+    ),
+    db.get<{
+      median_sum: number | bigint;
+      median_count: number | bigint;
+      p90: number | bigint;
+    }>(
+      `WITH subscriber_ltv AS (
+         SELECT m.subscriber, COALESCE(SUM(CAST(c.amount AS INTEGER)), 0) AS value
+           FROM mandates m
+           LEFT JOIN charges c ON c.mandate_id = m.id
+          WHERE m.merchant = ?
+          GROUP BY m.subscriber
+       ),
+       ranked AS (
+         SELECT value, ROW_NUMBER() OVER (ORDER BY value) AS rn, COUNT(*) OVER () AS n
+           FROM subscriber_ltv
+       )
+       SELECT COALESCE(SUM(CASE WHEN rn IN ((n + 1) / 2, n / 2 + 1) THEN value END), 0)
+                AS median_sum,
+              COUNT(CASE WHEN rn IN ((n + 1) / 2, n / 2 + 1) THEN 1 END) AS median_count,
+              COALESCE(MAX(CASE WHEN rn = (9 * n + 9) / 10 THEN value END), 0) AS p90
+         FROM ranked`,
+      [merchant],
+    ),
+    db.get<{ cancelled_30d: number; active_mandates: number }>(
+      `SELECT
+         (SELECT COUNT(*) FROM mandate_events
+           WHERE merchant = ? AND kind = 'cancelled' AND at >= ? AND at <= ?) AS cancelled_30d,
+         (SELECT COUNT(*) FROM mandates
+           WHERE merchant = ? AND status = 'Active') AS active_mandates`,
+      [merchant, nowSeconds - 30 * 86_400, nowSeconds, merchant],
+    ),
+  ]);
+
+  const tenureMedianCount = BigInt(tenure?.median_count ?? 0);
+  const ltvMedianCount = BigInt(ltv?.median_count ?? 0);
+  const activeMandates = Number(churn?.active_mandates ?? 0);
+  return {
+    merchant,
+    avg_mandate_tenure_days: {
+      median:
+        Number(tenureMedianCount === 0n ? 0n : BigInt(tenure?.median_sum ?? 0) / tenureMedianCount) /
+        86_400,
+      p90: Number(tenure?.p90_seconds ?? 0) / 86_400,
+    },
+    ltv_p50: (
+      ltvMedianCount === 0n ? 0n : BigInt(ltv?.median_sum ?? 0) / ltvMedianCount
+    ).toString(),
+    ltv_p90: BigInt(ltv?.p90 ?? 0).toString(),
+    churn_rate_30d:
+      activeMandates === 0
+        ? 0
+        : Number(churn?.cancelled_30d ?? 0) / activeMandates,
   };
 }
 

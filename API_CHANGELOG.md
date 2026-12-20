@@ -53,6 +53,18 @@ route is never removed in the release that deprecates it.
 Nothing is deprecated today: there are no `Deprecation` or `Sunset` headers in
 any response, and no `deprecated: true` in the OpenAPI document.
 
+## Migrating from v1 to v2
+
+The v2 namespace is available alongside v1. To opt in, replace the
+`/api/v1` prefix with `/api/v2`; for example, `/api/v1/plans` becomes
+`/api/v2/plans`. The routes currently return the same response shapes, so
+existing integrations can migrate before any v2-only breaking changes are
+introduced. The unversioned `/api` paths remain aliases of v1.
+
+Use `/api/v2/openapi.yaml` (also available at `/v2/openapi.yaml`) to generate
+or validate a v2 client. Review this guide and the v2 OpenAPI document when
+upgrading to later releases for any v2-specific response changes.
+
 ## Since 0.2.0 (unreleased)
 
 Compiled from the `[Unreleased]` section of [CHANGELOG.md](CHANGELOG.md); the
@@ -84,6 +96,21 @@ release that ships them numbers them here.
   keeps answering the same routes as an alias, from the same router and the
   same projection, so existing clients are unaffected. A breaking change
   goes into `/api/v2` rather than altering `/api/v1`.
+- `/api/v2/...` — the v2 namespace is served alongside v1 from the same
+  handlers, with response contracts selected by version-specific serializers.
+  It currently returns the same shapes as v1; future breaking changes can be
+  made in v2 without changing v1 or the `/api` alias.
+- `GET /api/v1/merchants/:address/analytics` (also under `/api/v2`) — median
+  and p90 mandate tenure, subscriber lifetime value p50 and p90, and the
+  30-day cancellation ratio. Values are computed from the current projection
+  on each request (#455).
+- `POST /api/v1/plans/:id/views` (also under `/api/v2`) — record a page view
+  in an atomic per-plan minute bucket.
+- `GET /api/v1/plans/:id/funnel?from=&to=` (also under `/api/v2`) — report
+  page views, indexed subscriptions and their conversion ratio over a
+  half-open Unix-seconds window, defaulting to the previous 30 days (#454).
+- `GET /api/v2/openapi.yaml` (also at `/v2/openapi.yaml`) — the OpenAPI
+  document for the versioned API in YAML format.
 - `GET /api/v1/openapi.json` — the same OpenAPI document as
   `GET /api/openapi.json`, and the document now lists both the versioned
   paths and their unversioned aliases.
