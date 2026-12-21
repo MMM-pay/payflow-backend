@@ -113,6 +113,12 @@ export const METRIC_DEFINITIONS: MetricDefinition[] = [
     type: "gauge",
   },
   {
+    key: "indexer_rpc_failovers",
+    name: "payflow_indexer_rpc_failovers_total",
+    help: "Times the active Soroban RPC endpoint switched since the process started.",
+    type: "counter",
+  },
+  {
     key: "active_mandates",
     name: "payflow_active_mandates",
     help: "Mandates whose status is active in the projection.",

@@ -37,7 +37,7 @@ triggers it, and the availability of third-party RPC providers.
 | Webhook signing secrets | `webhooks.secret` and `previous_secret`, stored in plain text | Let a receiver verify `Payflow-Signature`. Anyone holding one can forge a delivery to that merchant. |
 | Webhook registrations, delivery history, charge attempts, audit log | Database | Operational state. Unlike the projection, it **cannot** be rebuilt from chain. |
 | The projection (plans, mandates, charges, vault events, raw events) | Database | Public data, re-derivable from chain. Its integrity matters more than its secrecy: merchants and dashboards read revenue and status from it. |
-| RPC endpoint URLs | `SOROBAN_RPC_URL` | Providers often put an API key in the URL. |
+| RPC endpoint URLs | `SOROBAN_RPC_URLS` (legacy: `SOROBAN_RPC_URL`) | Providers often put an API key in the URL. |
 | Service availability | — | The API, the indexer and the keeper share one process and one database. |
 
 ---

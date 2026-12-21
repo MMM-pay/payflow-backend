@@ -1232,7 +1232,8 @@ examined without API downtime.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `SOROBAN_RPC_URL` | `https://soroban-testnet.stellar.org` | RPC endpoint, or a comma-separated list to fail over between |
+| `SOROBAN_RPC_URLS` | `https://soroban-testnet.stellar.org` | RPC endpoint list, comma-separated; the client fails over between endpoints |
+| `SOROBAN_RPC_URL` | — | Legacy alias used only when `SOROBAN_RPC_URLS` is unset |
 | `NETWORK_PASSPHRASE` | `Test SDF Network ; September 2015` | Network id |
 | `PLAN_REGISTRY_ID` | — | Deployed registry contract |
 | `VAULT_ID` | — | Deployed vault contract |
@@ -1318,13 +1319,15 @@ shutdown. Without the variable, tracing does nothing and costs nothing.
 The keeper is **off** by default. Turning it on requires funding
 `KEEPER_SECRET` with XLM for transaction fees.
 
-`SOROBAN_RPC_URL` may list several endpoints. Calls go to the active endpoint
-(reported under `rpc.active` on `/health`). If a call fails, the next endpoint
-is tried and takes over, so an outage at one provider does not stop indexing
-or settlement; the caller's loop logs the failure and retries next pass. A
-lagging endpoint — one that answers but from an older ledger — loses to the
-freshest endpoint the health probe finds. Reads get a 15-second timeout, so a
-hung provider fails over instead of stalling a pass forever.
+`SOROBAN_RPC_URLS` accepts one endpoint or a comma-separated fallback list.
+`SOROBAN_RPC_URL` remains supported as a legacy alias when the plural variable
+is unset. Calls go to the active endpoint (reported under `rpc.active` on
+`/health`). If a call fails, the next endpoint is tried and takes over, so an
+outage at one provider does not stop indexing or settlement; each switch is
+logged and counted by `payflow_indexer_rpc_failovers_total`. A lagging endpoint
+— one that answers but from an older ledger — loses to the freshest endpoint
+the health probe finds. Reads get a 15-second timeout, so a hung provider
+fails over instead of stalling a pass forever.
 
 ### Serving testnet and mainnet from one instance
 

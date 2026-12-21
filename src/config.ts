@@ -124,6 +124,16 @@ const schema = z.object({
         .array(z.string().refine(isHttpUrl, "must be an http(s) URL"))
         .min(1, "must list at least one URL"),
     ),
+  SOROBAN_RPC_URLS: z
+    .string()
+    .optional()
+    .transform((value) => (value === undefined ? undefined : rpcUrls(value)))
+    .pipe(
+      z
+        .array(z.string().refine(isHttpUrl, "must be an http(s) URL"))
+        .min(1, "must list at least one URL")
+        .optional(),
+    ),
   NETWORK_PASSPHRASE: z.string().default("Test SDF Network ; September 2015"),
 
   PLAN_REGISTRY_ID: contractId,
@@ -606,7 +616,11 @@ export function keeperBackoffProblem(
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
-  const parsed = schema.safeParse(env);
+  const parsed = schema.safeParse(
+    env.SOROBAN_RPC_URLS === undefined
+      ? env
+      : { ...env, SOROBAN_RPC_URL: env.SOROBAN_RPC_URLS },
+  );
   if (!parsed.success) {
     const issues = parsed.error.issues
       .map((i) => `  ${i.path.join(".")}: ${i.message}`)

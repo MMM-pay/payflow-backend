@@ -63,6 +63,14 @@ stalled indexer or an RPC node that stopped advancing.
 
 ---
 
+### `payflow_indexer_rpc_failovers_total` · counter
+
+Times an active Soroban RPC endpoint switches after a failed call or a health
+probe finds a fresher endpoint. A rising rate can indicate provider instability
+or a lagging RPC node.
+
+---
+
 ### `payflow_active_mandates` · gauge
 
 The number of mandates whose `status` is `Active` in the projection. Labelled
