@@ -546,6 +546,17 @@ export interface MerchantChurnResponse {
   merchant: string;
   /** The bucket size the report is grouped by. */
   bucket: ChurnBucketSize;
+  /** Churn over the trailing window, measured against mandates active at its start. */
+  rate: {
+    /** Length of the trailing window in days. */
+    days: number;
+    /** Subscriber cancellations within the window. */
+    cancelled: number;
+    /** Mandates active at the start of the window. */
+    active: number;
+    /** `cancelled` ÷ `active`, or zero when no mandates were active. */
+    value: number;
+  };
   /** The buckets, oldest first. */
   buckets: ChurnBucket[];
   /** The same counts summed over every bucket in the report. */

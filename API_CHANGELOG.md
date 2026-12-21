@@ -72,6 +72,10 @@ release that ships them numbers them here.
 
 ### Added
 
+- `rate` on `GET /api/merchants/:address/churn` — subscriber cancellations
+  divided by mandates active at the start of the selected trailing window.
+  `?days=` selects 1–3,650 days (default 30); a zero active base reports a
+  rate of zero.
 - `POST /api/mandates/batch` — look up up to 50 mandates in one request. The
   body is `{ "ids": ["1", "2"] }`; the response is `{ "mandates": { "1": {...} },
   "errors": { "999": { "code": "mandate_not_found", "message": "..." } } }`.

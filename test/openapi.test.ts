@@ -188,6 +188,27 @@ describe("the OpenAPI document", () => {
     );
   });
 
+  test("documents the selectable merchant churn-rate window", async () => {
+    const spec = await getSpec();
+    const churn = spec.paths["/api/v1/merchants/{address}/churn"]?.get;
+    const days = churn?.parameters?.find((parameter) => parameter.name === "days");
+    assert.equal(days?.schema?.minimum, 1);
+    assert.equal(days?.schema?.maximum, 3_650);
+    assert.deepEqual(spec.components?.schemas?.MerchantChurn?.required, [
+      "merchant",
+      "bucket",
+      "rate",
+      "buckets",
+      "totals",
+    ]);
+    assert.deepEqual(spec.components?.schemas?.MerchantChurn?.properties?.rate?.required, [
+      "days",
+      "cancelled",
+      "active",
+      "value",
+    ]);
+  });
+
   test("documents the plan funnel operations and response schema", async () => {
     const spec = await getSpec();
     for (const prefix of ["/api/v1", "/api/v2"]) {

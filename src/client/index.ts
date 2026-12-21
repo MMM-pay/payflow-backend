@@ -405,7 +405,7 @@ export class PayflowClient {
   /** The merchant's churn report: starts and departures per time bucket. */
   merchantChurn(
     address: string,
-    query: { bucket?: ChurnBucketSize; limit?: number } = {},
+    query: { bucket?: ChurnBucketSize; limit?: number; days?: number } = {},
   ): Promise<MerchantChurnResponse> {
     return this.get<MerchantChurnResponse>(
       `${API_PATH}/merchants/${encodeURIComponent(address)}/churn`,

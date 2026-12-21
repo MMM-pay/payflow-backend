@@ -1299,12 +1299,16 @@ export async function getMerchantChurn(
   merchant: string,
   bucket: ChurnBucketSize,
   limit: number,
+  windowDays = 30,
+  nowSeconds = Math.floor(Date.now() / 1000),
 ): Promise<MerchantChurnResponse> {
-  const rows = await db.all<{
-    kind: ChurnKind;
-    bucket: number;
-    n: number;
-  }>(
+  const windowStart = nowSeconds - windowDays * 86_400;
+  const [rows, rateCounts] = await Promise.all([
+    db.all<{
+      kind: ChurnKind;
+      bucket: number;
+      n: number;
+    }>(
       // The bucket expression is a vetted static fragment chosen by the
       // bucket size, never request data; the address is a bound parameter,
       // so no request data reaches the SQL text.
@@ -1313,7 +1317,22 @@ export async function getMerchantChurn(
         WHERE merchant = ?
         GROUP BY kind, bucket`,
       [merchant],
-    );
+    ),
+    db.get<{ cancelled: number | bigint; active: number | bigint }>(
+      `SELECT
+         (SELECT COUNT(*) FROM mandate_events
+           WHERE merchant = ? AND kind = 'cancelled' AND at >= ? AND at <= ?) AS cancelled,
+         (SELECT COUNT(*)
+            FROM mandate_events s
+            LEFT JOIN mandate_events d
+              ON d.mandate_id = s.mandate_id AND d.slot = 'departure'
+            WHERE s.merchant = ? AND s.kind = 'started'
+             AND s.at <= ? AND (d.at IS NULL OR d.at >= ?)) AS active`,
+      [merchant, windowStart, nowSeconds, merchant, windowStart, windowStart],
+    ),
+  ]);
+  const cancelled = Number(rateCounts?.cancelled ?? 0);
+  const active = Number(rateCounts?.active ?? 0);
 
   const counts = new Map<number, Record<ChurnKind, number>>();
   let min = Number.POSITIVE_INFINITY;
@@ -1366,7 +1385,18 @@ export async function getMerchantChurn(
     { started: 0, cancelled: 0, ended: 0, completed: 0, net: 0 },
   );
 
-  return { merchant, bucket, buckets, totals };
+  return {
+    merchant,
+    bucket,
+    rate: {
+      days: windowDays,
+      cancelled,
+      active,
+      value: active === 0 ? 0 : cancelled / active,
+    },
+    buckets,
+    totals,
+  };
 }
 
 /**

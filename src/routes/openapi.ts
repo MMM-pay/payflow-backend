@@ -1270,9 +1270,20 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         tags: ["merchants"],
         summary: "A merchant's churn",
         description:
-          "How the mandate base moved over time: mandates started, cancelled by the subscriber, ended by the merchant and completed, plus the net, per calendar bucket.",
+          "How the mandate base moved over time: mandates started, cancelled by the subscriber, ended by the merchant and completed, plus the net, per calendar bucket. Also reports the subscriber cancellations in the trailing `days` window divided by mandates active at the start of that window (zero when none were active).",
         operationId: `getMerchantChurn${operationSuffix(root)}`,
-        parameters: [addressParameter(), bucketParameter(), limitParameter()],
+        parameters: [
+          addressParameter(),
+          bucketParameter(),
+          limitParameter(),
+          {
+            name: "days",
+            in: "query",
+            required: false,
+            description: "Trailing churn-rate window in days (default 30; maximum 3,650).",
+            schema: { type: "integer", minimum: 1, maximum: 3_650 },
+          },
+        ],
         responses: {
           "200": {
             description: "The churn report.",
@@ -2900,10 +2911,22 @@ function componentSchemas(): Record<string, SchemaObject> {
       properties: {
         merchant: { type: "string", description: ADDRESS_DESCRIPTION },
         bucket: { type: "string", enum: ["day", "week", "month"] },
+        rate: {
+          type: "object",
+          description:
+            "Subscriber cancellations in the trailing window divided by mandates active at its start; zero when no mandates were active.",
+          properties: {
+            days: { type: "integer", minimum: 1, maximum: 3_650 },
+            cancelled: { type: "integer", description: "Subscriber cancellations in the trailing window." },
+            active: { type: "integer", description: "Mandates active at the start of the trailing window." },
+            value: { type: "number", minimum: 0, description: "Cancelled ÷ active." },
+          },
+          required: ["days", "cancelled", "active", "value"],
+        },
         buckets: { type: "array", items: { $ref: "#/components/schemas/ChurnBucket" } },
         totals: { $ref: "#/components/schemas/ChurnTotals" },
       },
-      required: ["merchant", "bucket", "buckets", "totals"],
+      required: ["merchant", "bucket", "rate", "buckets", "totals"],
     },
     Cohort: {
       type: "object",

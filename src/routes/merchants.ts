@@ -123,8 +123,14 @@ const subscriberCursorSchema = z.string().transform((value, ctx) => {
 });
 /** Longest forecast horizon, to keep the arithmetic bounded. */
 const MAX_FORECAST_DAYS = 365;
+/** Longest trailing window accepted for the merchant churn rate. */
+const MAX_CHURN_WINDOW_DAYS = 3_650;
 /** Buckets reported by the churn endpoint, and cohorts by the cohort endpoint, when the caller does not say. */
 const DEFAULT_CHURN_BUCKETS = 12;
+const churnWindowDaysSchema = daysSchema.refine(
+  (days) => days <= MAX_CHURN_WINDOW_DAYS,
+  `must be at most ${MAX_CHURN_WINDOW_DAYS}`,
+);
 
 function daysOf(raw: unknown, fallback = 30): number {
   const n = Number(raw);
@@ -284,27 +290,38 @@ export function merchantsRouter(
   });
 
   /**
-   * `GET /merchants/:address/churn?bucket=month`: how many mandates started
-   * and departed in each time bucket.
+   * `GET /merchants/:address/churn?bucket=month&days=30`: how many mandates
+   * started and departed in each time bucket, plus cancellations over the
+   * trailing window divided by mandates active at its start.
    *
    * `bucket` picks the period (`day`, `week` or `month`; `month` by default)
-   * and `limit` how many of the most recent buckets to report. The counts are
-   * bucketed by the ledger close time of each event, so they are the chain's
-   * own history rather than the indexer's view of it.
+   * and `limit` how many of the most recent buckets to report. `days` selects
+   * the trailing rate window (30 by default; at most 3,650). The counts are
+   * bucketed by ledger close time, so they are the chain's own history rather
+   * than the indexer's view of it.
    */
-  r.get("/merchants/:address/churn", queryOnly("bucket", "limit"), async (req, res) => {
+  r.get("/merchants/:address/churn", queryOnly("bucket", "limit", "days"), async (req, res) => {
     const address = validate(req, res, "address", addressSchema, req.params.address);
     if (!address.ok) return;
     const bucket = validate(req, res, "bucket", bucketSchema.optional(), present(req.query.bucket));
     if (!bucket.ok) return;
     const limit = validate(req, res, "limit", limitSchema.optional(), present(req.query.limit));
     if (!limit.ok) return;
+    const days = validate(
+      req,
+      res,
+      "days",
+      churnWindowDaysSchema.optional(),
+      present(req.query.days),
+    );
+    if (!days.ok) return;
 
     const body: MerchantChurnResponse = await getMerchantChurn(
       db,
       address.value,
       churnBucketSize(bucket.value),
       Math.min(limitOf(limit.value, DEFAULT_CHURN_BUCKETS), MAX_CHURN_BUCKETS),
+      days.value ?? 30,
     );
     res.json(body);
   });
