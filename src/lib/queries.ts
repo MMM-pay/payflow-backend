@@ -1080,6 +1080,74 @@ export async function getMerchantSummary(
   };
 }
 
+export interface MerchantMonthlyReport {
+  month: string;
+  mrr: string;
+  newSubscribers: number;
+  churn: {
+    cancelled: number;
+    ended: number;
+    completed: number;
+    total: number;
+  };
+  topPlan: { id: number; name: string; activeSubscribers: number } | null;
+}
+
+/** Build the current UTC calendar month's merchant summary from the projection. */
+export async function getMerchantMonthlyReport(
+  db: Storage,
+  merchant: string,
+  month: string,
+  from: number,
+  to: number,
+  defaultToken?: string,
+): Promise<MerchantMonthlyReport> {
+  const [summary, starts, departures, topPlan] = await Promise.all([
+    getMerchantSummary(db, merchant, defaultToken),
+    db.get<{ count: number | bigint }>(
+      `SELECT COUNT(DISTINCT m.subscriber) AS count
+         FROM mandate_events e
+         JOIN mandates m ON m.id = e.mandate_id
+        WHERE e.merchant = ? AND e.slot = 'start' AND e.at >= ? AND e.at < ?`,
+      [merchant, from, to],
+    ),
+    db.all<{ kind: "cancelled" | "ended" | "completed"; count: number | bigint }>(
+      `SELECT kind, COUNT(*) AS count
+         FROM mandate_events
+        WHERE merchant = ? AND slot = 'departure' AND at >= ? AND at < ?
+        GROUP BY kind`,
+      [merchant, from, to],
+    ),
+    db.get<{ id: number; name: string; active_subscribers: number | bigint }>(
+      `SELECT p.id, p.name, COALESCE(c.active_subscribers, 0) AS active_subscribers
+         FROM plans p
+         LEFT JOIN plan_subscriber_counts c ON c.plan_id = p.id
+        WHERE p.merchant = ? AND p.active = 1
+        ORDER BY COALESCE(c.active_subscribers, 0) DESC, p.id ASC
+        LIMIT 1`,
+      [merchant],
+    ),
+  ]);
+  const churn = { cancelled: 0, ended: 0, completed: 0 };
+  for (const departure of departures) churn[departure.kind] = Number(departure.count);
+  return {
+    month,
+    mrr: summary.mrr,
+    newSubscribers: Number(starts?.count ?? 0),
+    churn: {
+      ...churn,
+      total: churn.cancelled + churn.ended + churn.completed,
+    },
+    topPlan: topPlan
+      ? {
+          id: topPlan.id,
+          name: topPlan.name,
+          activeSubscribers: Number(topPlan.active_subscribers),
+        }
+      : null,
+  };
+}
+
 /**
  * Compute merchant tenure, subscriber LTV percentiles and recent churn from
  * the current projection. Percentiles use the middle-two median and

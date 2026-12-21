@@ -90,7 +90,7 @@ describe("per-endpoint webhook circuit breaker (#274)", () => {
         merchant,
         url: "https://merchant.example/legacy",
         secretLast4: SECRET.slice(-4),
-        events: ["charged", "charge.failing", "charge.recovered"],
+        events: ["charged", "charge.failing", "charge.recovered", "monthly_report"],
         failed: true,
         failures: 5,
         lastAttempt: null,

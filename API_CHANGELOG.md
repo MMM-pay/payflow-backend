@@ -86,8 +86,12 @@ release that ships them numbers them here.
 - `GET` and `PUT /api/merchants/:address/notification-preferences` — read or
   replace the merchant's persisted webhook event preferences. Defaults keep
   all supported notifications enabled; updates accept `charged`,
-  `charge.failing` and `charge.recovered`, and require a merchant signature or
-  a SEP-10 bearer token.
+  `charge.failing`, `charge.recovered` and `monthly_report`, and require a
+  merchant signature or a SEP-10 bearer token.
+- `POST /api/merchants/:address/reports/monthly` — queue the current UTC
+  calendar month's MRR, new subscribers, churn and top plan for subscribed
+  webhooks. Requires a merchant signature or SEP-10 bearer token; one report
+  per merchant is queued each calendar month.
 - `open` on every plan in `/api/plans` — true while the plan accepts new
   subscribers, false once it is closed (#358).
 - `410 plan_gone` for `GET /api/plans/:id` and `/stats` on a deactivated

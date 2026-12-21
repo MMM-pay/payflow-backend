@@ -137,6 +137,12 @@ curl -s http://localhost:8080/health | jq '.indexer | {cursor, latestLedger, lag
 journalctl -u payflow-backend -g "does not match the contract spec" --no-pager
 ```
 
+The indexer logs `indexer ledger lag alert` to stdout when its cursor is at
+least `INDEXER_LAG_ALERT_LEDGERS` behind the RPC (100 ledgers by default). It
+logs once while lag remains above the threshold and can alert again after
+catching up below it. Use the health check above to compare `cursor` and
+`latestLedger`; set `INDEXER_LAG_ALERT_LEDGERS` to tune the threshold.
+
 ### Recovery Procedure
 If the indexer process is frozen or hung on a slow RPC call, restart the service:
 ```bash

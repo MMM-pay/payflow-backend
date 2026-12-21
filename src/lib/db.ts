@@ -220,6 +220,37 @@ CREATE TABLE IF NOT EXISTS merchant_notification_preferences (
   updated_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS merchant_monthly_report_receipts (
+  merchant   TEXT NOT NULL,
+  month      TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (merchant, month)
+);
+
+CREATE TABLE IF NOT EXISTS merchant_jobs (
+  id         TEXT    PRIMARY KEY,
+  merchant   TEXT    NOT NULL,
+  plan_id    INTEGER NOT NULL,
+  status     TEXT    NOT NULL,
+  lease_owner TEXT,
+  lease_until INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS merchant_jobs_status ON merchant_jobs(status, created_at);
+
+CREATE TABLE IF NOT EXISTS merchant_job_transactions (
+  job_id         TEXT    NOT NULL,
+  mandate_id     INTEGER NOT NULL,
+  transaction_xdr TEXT   NOT NULL,
+  position       INTEGER NOT NULL,
+  status         TEXT    NOT NULL,
+  tx_hash        TEXT,
+  error          TEXT,
+  updated_at     INTEGER NOT NULL,
+  PRIMARY KEY (job_id, mandate_id)
+);
+
 CREATE TABLE IF NOT EXISTS webhooks (
   id          INTEGER PRIMARY KEY,
   merchant    TEXT    NOT NULL,
@@ -231,7 +262,7 @@ CREATE TABLE IF NOT EXISTS webhooks (
   previous_secret_expires_at INTEGER,
   -- Event types this webhook receives, as a JSON array (#271); an event
   -- outside the list is not enqueued for it at all.
-  events      TEXT    NOT NULL DEFAULT '["charged","charge.failing","charge.recovered"]',
+  events      TEXT    NOT NULL DEFAULT '["charged","charge.failing","charge.recovered","monthly_report"]',
   active      INTEGER NOT NULL DEFAULT 1,
   failed      INTEGER NOT NULL DEFAULT 0,
   failures    INTEGER NOT NULL DEFAULT 0,
@@ -423,7 +454,7 @@ const ADDED_COLUMNS: ReadonlyArray<[table: string, column: string, decl: string]
   ["webhook_attempts", "response_body_snippet", "TEXT"],
   ["webhook_attempts", "latency_ms", "INTEGER"],
   // Every existing webhook keeps receiving every event after the upgrade.
-  ["webhooks", "events", 'TEXT NOT NULL DEFAULT \'["charged","charge.failing","charge.recovered"]\''],
+  ["webhooks", "events", 'TEXT NOT NULL DEFAULT \'["charged","charge.failing","charge.recovered","monthly_report"]\''],
 ];
 
 /**

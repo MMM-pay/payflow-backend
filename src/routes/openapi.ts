@@ -763,9 +763,9 @@ function apiPaths(root: string): Record<string, PathItemObject> {
     [p("/webhooks")]: {
       post: {
         tags: ["webhooks"],
-        summary: "Register a webhook for charge events",
+        summary: "Register a webhook for merchant notifications",
         description:
-          "Registers a URL to receive signed POSTs when one of the merchant's mandates charges. The caller proves control of the merchant's Stellar address with an ed25519 signature over `payflow-webhook:v1:<merchant>:<url>:<timestamp>`; the returned secret is used to verify the `Payflow-Signature` header on deliveries. `events` selects the event types this webhook receives; omitted, it receives every supported event. A `charge.failing` or `charge.recovered` event is only enqueued for a webhook that lists it, so a filtered webhook never sees it, not even in its delivery history. Compute HMAC-SHA256 over the exact raw request body bytes and compare it with each `sha256=<hex>` value in the comma-separated header using a constant-time comparison. During secret rotation, accept a matching signature under either active secret.",
+          "Registers a URL to receive signed POSTs for the merchant's configured notifications, including charge events and monthly reports. The caller proves control of the merchant's Stellar address with an ed25519 signature over `payflow-webhook:v1:<merchant>:<url>:<timestamp>`; the returned secret is used to verify the `Payflow-Signature` header on deliveries. `events` selects the event types this webhook receives; omitted, it receives every supported event. An event is only enqueued for a webhook that lists it, so a filtered webhook never sees it, not even in its delivery history. Compute HMAC-SHA256 over the exact raw request body bytes and compare it with each `sha256=<hex>` value in the comma-separated header using a constant-time comparison. During secret rotation, accept a matching signature under either active secret.",
         operationId: `registerWebhook${operationSuffix(root)}`,
         requestBody: {
           required: true,
@@ -1136,6 +1136,167 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         },
       },
     },
+    [p("/merchants/{address}/reports/monthly")]: {
+      post: {
+        tags: ["merchants"],
+        summary: "Queue this month's merchant summary",
+        description:
+          "Queues the current UTC calendar month's MRR, new subscribers, churn and top plan for webhook delivery. A merchant can queue at most one report per calendar month; the webhook must subscribe to `monthly_report` and the merchant must enable that event in notification preferences. Prove control with a SEP-10 bearer token for the account, or sign `payflow-monthly-report:v1:<merchant>:<timestamp>` with the merchant's ed25519 key.",
+        operationId: `createMerchantMonthlyReport${operationSuffix(root)}`,
+        parameters: [merchantAccountParameter()],
+        requestBody: {
+          required: false,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                properties: {
+                  timestamp: { type: "integer", description: "Unix seconds; required without a SEP-10 bearer token." },
+                  signature: { type: "string", description: "Base64 ed25519 signature of the documented report request message; required without a SEP-10 bearer token." },
+                },
+              },
+            },
+          },
+        },
+        responses: {
+          "202": {
+            description: "The report was queued for webhook delivery.",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/MerchantMonthlyReportResponse" },
+              },
+            },
+          },
+          "200": {
+            description: "The report was already queued, notifications are disabled, or no webhook is subscribed.",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/MerchantMonthlyReportResponse" },
+              },
+            },
+          },
+          "400": invalidRequest(),
+          "401": errorResponse('The signature is invalid or expired, or the bearer token is invalid (error.code = "unauthorized").'),
+          "403": errorResponse('The bearer token belongs to another account (error.code = "forbidden").'),
+        },
+      },
+    },
+    [p("/plans/{id}/mandates/cancel-all")]: {
+      post: {
+        tags: ["mandates"],
+        summary: "Queue cancellation of every active plan mandate",
+        description:
+          "The plan must be deprecated and belong to the authenticated merchant. Supply one merchant-signed Stellar transaction calling `end_mandate` for each active mandate; transactions must use consecutive account sequence numbers and are submitted in sequence order. Each is verified against the configured subscription contract, network, merchant and mandate before a background job submits it. Authenticate with a SEP-10 bearer token or an API key with the `mandates:write` scope.",
+        operationId: `cancelAllPlanMandates${operationSuffix(root)}`,
+        parameters: [idParameter()],
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                properties: {
+                  transactions: {
+                    type: "array",
+                    minItems: 1,
+                    items: {
+                      type: "object",
+                      properties: {
+                        mandateId: { type: "integer", minimum: 1 },
+                        transaction: {
+                          type: "string",
+                          maxLength: 16_384,
+                          description: "Merchant-signed base64 Stellar transaction XDR.",
+                        },
+                      },
+                      required: ["mandateId", "transaction"],
+                      additionalProperties: false,
+                    },
+                  },
+                },
+                required: ["transactions"],
+                additionalProperties: false,
+              },
+            },
+          },
+        },
+        responses: {
+          "202": {
+            description: "The complete batch was queued.",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    jobId: { type: "string", format: "uuid" },
+                    status: { type: "string", enum: ["queued"] },
+                    planId: { type: "integer" },
+                    total: { type: "integer" },
+                  },
+                  required: ["jobId", "status", "planId", "total"],
+                },
+              },
+            },
+          },
+          "400": invalidRequest(),
+          "401": unauthorizedProof(),
+          "403": errorResponse("The authenticated merchant does not own the plan or the API key lacks mandates:write scope."),
+          "404": errorResponse("The plan does not exist."),
+          "409": errorResponse("The plan must be deprecated before its active mandates can be cancelled."),
+        },
+      },
+    },
+    [p("/jobs/{id}")]: {
+      get: {
+        tags: ["mandates"],
+        summary: "Get a batch cancellation job",
+        description:
+          "Returns progress and per-mandate transaction outcomes. Only the authenticated merchant that created the job can read it; use SEP-10 or an API key with `mandates:write`.",
+        operationId: `getBatchCancellationJob${operationSuffix(root)}`,
+        parameters: [{
+          name: "id",
+          in: "path",
+          required: true,
+          description: "The UUID returned when the batch was queued.",
+          schema: { type: "string", format: "uuid" },
+        }],
+        responses: {
+          "200": {
+            description: "The cancellation job and its transaction outcomes.",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    jobId: { type: "string", format: "uuid" },
+                    planId: { type: "integer" },
+                    status: { type: "string", enum: ["queued", "running", "completed", "partial_failure", "failed"] },
+                    createdAt: { type: "integer" },
+                    updatedAt: { type: "integer" },
+                    transactions: {
+                      type: "array",
+                      items: {
+                        type: "object",
+                        properties: {
+                          mandateId: { type: "integer" },
+                          status: { type: "string", enum: ["pending", "submitted", "completed", "failed"] },
+                          txHash: { type: ["string", "null"] },
+                          error: { type: ["string", "null"] },
+                        },
+                        required: ["mandateId", "status", "txHash", "error"],
+                      },
+                    },
+                  },
+                  required: ["jobId", "planId", "status", "createdAt", "updatedAt", "transactions"],
+                },
+              },
+            },
+          },
+          "401": unauthorizedProof(),
+          "404": errorResponse("The job does not exist or belongs to another merchant."),
+        },
+      },
+    },
     [p("/merchants/{address}/notification-preferences")]: {
       get: {
         tags: ["merchants"],
@@ -1175,7 +1336,7 @@ function apiPaths(root: string): Record<string, PathItemObject> {
                 properties: {
                   events: {
                     type: "array",
-                    items: { type: "string", enum: ["charged", "charge.failing", "charge.recovered"] },
+                    items: { type: "string", enum: ["charged", "charge.failing", "charge.recovered", "monthly_report"] },
                     description: "Unique event names to enable; an empty array disables all notifications.",
                   },
                   timestamp: { type: "integer", description: "Unix seconds; required without a SEP-10 bearer token." },
@@ -2400,7 +2561,7 @@ function componentSchemas(): Record<string, SchemaObject> {
     AmountString: amountSchema(),
     NotificationEvent: {
       type: "string",
-      enum: ["charged", "charge.failing", "charge.recovered"],
+      enum: ["charged", "charge.failing", "charge.recovered", "monthly_report"],
       description: "An event type that can trigger a merchant webhook delivery.",
     },
     MerchantNotificationPreferences: {
@@ -2421,6 +2582,38 @@ function componentSchemas(): Record<string, SchemaObject> {
       },
       required: ["merchant", "events", "updatedAt"],
     },
+    MerchantMonthlyReportResponse: {
+      type: "object",
+      properties: {
+        status: {
+          type: "string",
+          enum: ["queued", "already_queued", "disabled", "no_webhook"],
+        },
+        month: { type: "string", pattern: "^\\d{4}-\\d{2}$" },
+        mrr: { $ref: "#/components/schemas/AmountString" },
+        newSubscribers: { type: "integer" },
+        churn: {
+          type: "object",
+          properties: {
+            cancelled: { type: "integer" },
+            ended: { type: "integer" },
+            completed: { type: "integer" },
+            total: { type: "integer" },
+          },
+          required: ["cancelled", "ended", "completed", "total"],
+        },
+        topPlan: {
+          type: ["object", "null"],
+          properties: {
+            id: { type: "integer" },
+            name: { type: "string" },
+            activeSubscribers: { type: "integer" },
+          },
+          required: ["id", "name", "activeSubscribers"],
+        },
+      },
+      required: ["status", "month", "mrr", "newSubscribers", "churn", "topPlan"],
+    },
     ApiKey: {
       type: "object",
       description: "A per-merchant API key (the raw secret is never returned after creation).",
@@ -2429,7 +2622,7 @@ function componentSchemas(): Record<string, SchemaObject> {
         merchant: { type: "string", description: "The merchant's Stellar account address." },
         keyPrefix: { type: "string", description: "First 12 characters of the key — enough to identify it, not enough to authenticate." },
         name: { type: "string", description: "Human-readable label." },
-        scopes: { type: "array", items: { type: "string" }, description: "Operations this key permits." },
+        scopes: { type: "array",         items: { type: "string", enum: ["read", "mandates:write"] }, description: "Operations this key permits." },
         createdAt: { type: "integer", description: "Unix seconds." },
         lastUsedAt: { type: ["integer", "null"], description: "Unix seconds of the last authenticated request; null if never used." },
       },

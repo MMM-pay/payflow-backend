@@ -120,7 +120,7 @@ graph LR
 | Plan views | `POST /api/v1/plans/:id/views` | None | Increments one plan's minute bucket; rate-limited per IP. |
 | Event stream | `GET /api/v1/stream` | None | Server-sent events; at most 100 open streams per stream router (7.7). |
 | SEP-10 sign-in | `GET`/`POST /api/v1/auth` | None to ask; the signed challenge to exchange | Mounted only with `SEP10_SIGNING_KEY`, `SEP10_JWT_SECRET` and `SEP10_HOME_DOMAIN` set. CORS `*` on these paths, as SEP-10 requires. |
-| Merchant management | `POST /api/v1/webhooks`, `GET /api/v1/webhooks`, `DELETE /api/v1/webhooks/:id`, `POST /api/v1/webhooks/:id/{rotate,test}`, `GET /api/v1/webhooks/:id/deliveries`, `GET`/`PUT /api/v1/merchants/:address/notification-preferences` | Merchant signature or SEP-10 JWT | Writes are scoped to the proven merchant account. |
+| Merchant management | `POST /api/v1/webhooks`, `GET /api/v1/webhooks`, `DELETE /api/v1/webhooks/:id`, `POST /api/v1/webhooks/:id/{rotate,test}`, `GET /api/v1/webhooks/:id/deliveries`, `GET`/`PUT /api/v1/merchants/:address/notification-preferences`, `POST /api/v1/merchants/:address/reports/monthly` | Merchant signature or SEP-10 JWT | Writes are scoped to the proven merchant account. Monthly reports are idempotent per merchant and UTC month. |
 | Operator | `POST /admin/{reindex,keeper/run,indexer/pause,indexer/resume,data/prune}`, `GET /admin/{keeper/backoff,audit-logs,past-due}` | Admin bearer token | Absent (404) without `ADMIN_TOKEN`/`ADMIN_TOKENS`. Not rate-limited (7.1). |
 | Probes and metadata | `GET /health`, `/ready`, `/version` | None | `/health` includes the RPC endpoint URLs (7.5). |
 | Metrics | `GET /metrics` | None | Only with `METRICS_ENABLED=true` (7.12). |

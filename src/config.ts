@@ -272,6 +272,8 @@ const schema = z.object({
     .transform((v) => v === "true"),
 
   INDEXER_INTERVAL_MS: z.coerce.number().int().positive().default(10_000),
+  /** Emit a stdout warning when the projected cursor is at least this far behind the RPC. */
+  INDEXER_LAG_ALERT_LEDGERS: z.coerce.number().int().positive().default(100),
   /**
    * Ledgers one indexing batch reads and applies before the cursor moves
    * (#241). This is the tuning knob for a catch-up: a larger batch means

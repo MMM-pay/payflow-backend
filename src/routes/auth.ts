@@ -5,7 +5,7 @@ import { z } from "zod";
 import type { Config, NetworkConfig } from "../config.ts";
 import type { RpcLike } from "../lib/stellar.ts";
 import type { Storage } from "../lib/store/types.ts";
-import type { AuthChallengeResponse, AuthTokenResponse } from "./types.ts";
+import type { AuthChallengeResponse, AuthTokenResponse, MerchantApiKeyScope } from "./types.ts";
 import { sendApiError } from "./errors.ts";
 import { queryOnly, validate, type Validated } from "./validate.ts";
 
@@ -399,6 +399,7 @@ export async function resolveSession(
   res: Response,
   auth: Sep10Auth | undefined,
   db?: Storage,
+  requiredScope?: MerchantApiKeyScope,
 ): Promise<Validated<string | null>> {
   const header = req.headers.authorization;
   if (header === undefined) return { ok: true, value: null };
@@ -417,6 +418,10 @@ export async function resolveSession(
     );
     if (!record || record.revoked !== 0) {
       sendApiError(res, req, 401, "unauthorized", "The API key is invalid or has been revoked.");
+      return { ok: false };
+    }
+    if (requiredScope && !record.scopes.split(",").includes(requiredScope)) {
+      sendApiError(res, req, 403, "forbidden", `The API key requires the ${requiredScope} scope.`);
       return { ok: false };
     }
     // Update last_used_at; fire-and-forget is acceptable here.

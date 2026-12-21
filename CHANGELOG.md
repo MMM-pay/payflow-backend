@@ -7,6 +7,12 @@ All notable changes to payflow-backend. The format follows
 ## [Unreleased]
 
 ### Added
+- **Monthly merchant summary webhook (#460).**
+  `POST /api/merchants/:address/reports/monthly` queues the current UTC month's
+  MRR, new subscribers, churn and top plan to webhooks subscribed to
+  `monthly_report`; merchant notification preferences can enable or disable
+  the event, and a merchant/month receipt prevents duplicate sends. The
+  endpoint accepts a fresh merchant signature or a SEP-10 bearer token.
 - **Batch mandate status lookup (#453).** `POST /api/mandates/batch` takes up to
   50 ids in one request and returns a map of id to mandate object, with a
   per-id error for ids that do not exist; more than 50 ids is

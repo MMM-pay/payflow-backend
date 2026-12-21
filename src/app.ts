@@ -22,7 +22,7 @@ import { serializeApiResponses } from "./routes/serializers.ts";
 import { asReader, TokenMetadataService } from "./lib/tokens.ts";
 import { sendApiError } from "./routes/errors.ts";
 import type { HealthResponse, SyncResponse } from "./routes/types.ts";
-import type { RpcStatus } from "./lib/stellar.ts";
+import type { RpcLike, RpcStatus } from "./lib/stellar.ts";
 import type { WebhookDispatcher } from "./lib/webhooks.ts";
 import type { Sep10Auth } from "./routes/auth.ts";
 import { logger, requestForLog } from "./lib/logger.ts";
@@ -188,6 +188,7 @@ export interface NetworkRuntime {
   indexer?: IndexerStatus | undefined;
   summaryCache?: MerchantSummaryCache | undefined;
   rpc?: RpcStatus | undefined;
+  transactionRpc?: RpcLike | undefined;
   /** Delivers charge events to registered webhooks. */
   webhooks?: WebhookDispatcher | undefined;
   /** SEP-10 sign-in (`/api/auth`); absent when it is not configured. */
@@ -513,7 +514,12 @@ export function createApp(
     next();
   });
 
-  app.use(express.json({ limit: "64kb" }));
+  app.use((req, res, next) => {
+    const batchCancellation =
+      req.method === "POST"
+      && /^\/api(?:\/v[12])?(?:\/[^/]+)?\/plans\/\d+\/mandates\/cancel-all$/.test(req.path);
+    express.json({ limit: batchCancellation ? "8mb" : "64kb" })(req, res, next);
+  });
   app.use(rejectReadBody);
 
   // Count every completed request and record its latency. The finish event
@@ -767,6 +773,9 @@ export function createApp(
       tokens: tokenServiceOf(rt),
       webhooks: rt.webhooks,
       auth: rt.auth,
+      transactionRpc: rt.transactionRpc,
+      subscriptionId: rt.config.subscriptionId,
+      networkPassphrase: rt.config.networkPassphrase,
     })),
   );
   app.use(API_V1, apiRouter);

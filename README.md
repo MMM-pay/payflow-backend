@@ -586,6 +586,8 @@ unversioned `/api/<network>/...` paths remain as aliases.
 | `GET` | `/api/plans?merchant=&limit=&sort=` | Published plans, each with its merchant's self-declared `merchantName` and distinct `activeSubscribers`; `sort=subscribers` ranks them by that maintained count (ties by plan id) |
 | `GET` | `/api/plans/:id` | One plan |
 | `GET` | `/api/plans/:id/stats` | Per-plan statistics: active and total mandates, cancellations, total collected, average charges per mandate, average and median lifetime value per subscriber net of fee |
+| `POST` | `/api/plans/:id/mandates/cancel-all` | Queue merchant-signed `end_mandate` transactions for every active mandate on a deprecated plan; requires SEP-10 or a `mandates:write` API key |
+| `GET` | `/api/jobs/:id` | Read a batch cancellation job and per-mandate transaction outcomes; merchant-only |
 | `POST` | `/api/plans/:id/views` | Record a page view in a per-plan minute bucket |
 | `GET` | `/api/plans/:id/funnel?from=&to=` | Views, indexed subscriptions and conversion ratio for a Unix-seconds window (defaults to the previous 30 days) |
 | `GET` | `/api/mandates?ids=&subscriber=&merchant=&status=&cursor=&limit=` | Mandates, newest first; `subscriber` is served by an index, and adding `merchant` scopes a subscriber's mandates to one merchant |
@@ -595,7 +597,8 @@ unversioned `/api/<network>/...` paths remain as aliases.
 | `GET` | `/api/mandates/:id/attempts?limit=` | The keeper's charge attempts over the last 90 days, newest first: result (`settled`, `failed`, `skipped`), error code, tx hash, vault shortfall, failure streak and next retry |
 | `GET` | `/api/stream?merchant=&subscriber=` | Server-sent `charged`, `subscribed`, `cancelled` and `mandate_ended` events (25-second heartbeat) |
 | `POST` | `/api/webhooks` | Register a URL to receive signed merchant notifications; proves control of the merchant address with a signature |
-| `GET` / `PUT` | `/api/merchants/:address/notification-preferences` | Read or set the webhook events enabled for a merchant (`charged`, `charge.failing`, `charge.recovered`); signed merchant proof or SEP-10 bearer token required |
+| `GET` / `PUT` | `/api/merchants/:address/notification-preferences` | Read or set the webhook events enabled for a merchant (`charged`, `charge.failing`, `charge.recovered`, `monthly_report`); signed merchant proof or SEP-10 bearer token required |
+| `POST` | `/api/merchants/:address/reports/monthly` | Queue the current UTC month's MRR, new subscribers, churn and top plan for subscribed webhooks; one report per merchant per month |
 | `POST` | `/api/webhooks/:id/rotate` | Replace a webhook's signing secret; both secrets sign during the overlap |
 | `POST` | `/api/webhooks/:id/test` | Send a signed `ping` through the normal delivery path; returns status code and latency |
 | `GET` | `/api/webhooks/:id/deliveries?cursor=&limit=` | Paginated history of the webhook's last 100 attempts, including request hash, response snippet and latency |
@@ -622,7 +625,7 @@ unversioned `/api/<network>/...` paths remain as aliases.
 | `GET` | `/api/stats` | Protocol totals, charge volume, fees and last indexed ledger |
 
 Merchant webhook preferences default to all supported events:
-`charged`, `charge.failing` and `charge.recovered`. `PUT
+`charged`, `charge.failing`, `charge.recovered` and `monthly_report`. `PUT
 /api/merchants/:address/notification-preferences` replaces that list (an empty
 array disables deliveries); `GET` reads it. Both endpoints require either a
 SEP-10 bearer token for the merchant or a fresh ed25519 signature. The signed
@@ -630,6 +633,23 @@ GET message is
 `payflow-notification-preferences:get:v1:<merchant>:<timestamp>`; the signed
 PUT message is
 `payflow-notification-preferences:set:v1:<merchant>:<sorted comma-separated events>:<timestamp>`.
+
+The monthly report endpoint requires a SEP-10 bearer token for the merchant or
+a fresh ed25519 signature over
+`payflow-monthly-report:v1:<merchant>:<timestamp>`. Reports cover the current
+UTC calendar month to date and are sent only to webhooks subscribed to
+`monthly_report` while that event is enabled in the merchant's notification
+preferences. A repeat request in the same month returns `already_queued`
+without sending another report.
+
+To batch-cancel a deprecated plan, send one merchant-signed transaction XDR
+calling the subscription contract's `end_mandate` function for every active
+mandate to `POST /api/plans/:id/mandates/cancel-all`. The API verifies the
+network, contract, merchant signature and mandate arguments, then submits
+transactions in account-sequence order as a background job. Check progress at
+`GET /api/jobs/:id`; only the merchant that queued the job can read it. Both
+routes accept a SEP-10 bearer token or an API key created with the
+`mandates:write` scope. The body is limited to 8 MB.
 
 `/api/mandates` also accepts `ids`, a comma-separated batch of up to 100
 mandate ids (`?ids=1,2,3`). Ids that do not exist are omitted; more than 100
@@ -937,7 +957,8 @@ HMAC-SHA256 secret used to sign deliveries; treat it as a secret and never
 log it.
 
 A registration may also carry `events`, an array of the event types that
-webhook should receive: `charged`, `charge.failing` and/or `charge.recovered`.
+webhook should receive: `charged`, `charge.failing`, `charge.recovered` and/or
+`monthly_report`.
 Omitting it subscribes the webhook to all three, the behaviour before
 filtering existed. An empty list, an unknown name or a duplicate is a `400
 invalid_request`. A webhook that does not list an event is never enqueued for
@@ -1261,6 +1282,7 @@ examined without API downtime.
 | `KEEPER_BATCH_SIZE` | `10` | Mandates per `charge_many` call (2–25); keep it at or below the contract's list cap |
 | `KEEPER_MAX_CHARGES_PER_RUN` | `25` | Most mandates one keeper pass settles, across every channel and batch (1–1000). A large backlog is spread over later passes |
 | `INDEXER_INTERVAL_MS` | `10000` | Indexing poll interval |
+| `INDEXER_LAG_ALERT_LEDGERS` | `100` | Log a stdout warning when the projected cursor falls this many ledgers behind the RPC; one warning per lag episode |
 | `INDEXER_BATCH_SIZE` | `8000` | Ledgers one batch reads and applies before the cursor moves (1–8000, the RPC's getEvents window) |
 | `INDEXER_FETCH_CONCURRENCY` | `4` | Ledger batches one pass may fetch at once (max 16). Applied in order; `1` is sequential |
 | `INDEXER_PROGRESS_LEDGERS` | `10000` | Ledgers between two `indexer progress` log lines (cursor, lag, events, ledgers per second); `0` turns them off |
