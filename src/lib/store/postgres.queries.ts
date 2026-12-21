@@ -180,6 +180,28 @@ CREATE TABLE IF NOT EXISTS merchant_monthly_report_receipts (
   created_at BIGINT NOT NULL,
   PRIMARY KEY (merchant, month)
 );
+CREATE TABLE IF NOT EXISTS merchant_jobs (
+  id TEXT PRIMARY KEY,
+  merchant TEXT NOT NULL,
+  plan_id BIGINT NOT NULL,
+  status TEXT NOT NULL,
+  lease_owner TEXT,
+  lease_until BIGINT NOT NULL DEFAULT 0,
+  created_at BIGINT NOT NULL,
+  updated_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS merchant_jobs_status ON merchant_jobs(status, created_at);
+CREATE TABLE IF NOT EXISTS merchant_job_transactions (
+  job_id TEXT NOT NULL,
+  mandate_id BIGINT NOT NULL,
+  transaction_xdr TEXT NOT NULL,
+  position INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  tx_hash TEXT,
+  error TEXT,
+  updated_at BIGINT NOT NULL,
+  PRIMARY KEY (job_id, mandate_id)
+);
 CREATE TABLE IF NOT EXISTS refresh_tokens (
   token_hash TEXT PRIMARY KEY,
   account TEXT NOT NULL,

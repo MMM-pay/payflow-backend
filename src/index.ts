@@ -313,6 +313,7 @@ if (runApi) {
       indexer: rt.indexer.status,
       summaryCache: rt.summaryCache,
       rpc: rt.server,
+      transactionRpc: rt.server,
       tokens: rt.tokens,
       webhooks: rt.dispatcher,
       auth: rt.auth,

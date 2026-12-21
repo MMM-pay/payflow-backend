@@ -19,7 +19,7 @@ does to it.
 | --- | --- | --- | --- |
 | **Raw log** | `events`, `cursor` | The chain, via Soroban RPC | Kept; it is the input |
 | **Projection** | `plans`, `mandates`, `plan_active_subscribers`, `plan_subscriber_counts`, `charges`, `vault_events`, `fee_history`, `mandate_events`, `mandate_timeline`, `merchant_profiles`, `contract_upgrades` | Derived from `events` | Emptied and replayed from `events` |
-| **Operational** | `webhooks`, `webhook_deliveries`, `webhook_event_receipts`, `webhook_attempts`, `merchant_notification_preferences`, `charge_attempts`, `keeper_claims`, `audit_logs`, `past_due_mandates` | Written by the API, keeper or webhook dispatcher | Kept |
+| **Operational** | `webhooks`, `webhook_deliveries`, `webhook_event_receipts`, `webhook_attempts`, `merchant_notification_preferences`, `merchant_monthly_report_receipts`, `merchant_jobs`, `merchant_job_transactions`, `charge_attempts`, `keeper_claims`, `audit_logs`, `past_due_mandates` | Written by the API, keeper or webhook dispatcher | Kept |
 
 A projection can always be thrown away and rebuilt from the raw log, so it is
 never authoritative for money (see [SECURITY.md](../SECURITY.md)). Operational

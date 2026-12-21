@@ -586,6 +586,8 @@ unversioned `/api/<network>/...` paths remain as aliases.
 | `GET` | `/api/plans?merchant=&limit=&sort=` | Published plans, each with its merchant's self-declared `merchantName` and distinct `activeSubscribers`; `sort=subscribers` ranks them by that maintained count (ties by plan id) |
 | `GET` | `/api/plans/:id` | One plan |
 | `GET` | `/api/plans/:id/stats` | Per-plan statistics: active and total mandates, cancellations, total collected, average charges per mandate, average and median lifetime value per subscriber net of fee |
+| `POST` | `/api/plans/:id/mandates/cancel-all` | Queue merchant-signed `end_mandate` transactions for every active mandate on a deprecated plan; requires SEP-10 or a `mandates:write` API key |
+| `GET` | `/api/jobs/:id` | Read a batch cancellation job and per-mandate transaction outcomes; merchant-only |
 | `POST` | `/api/plans/:id/views` | Record a page view in a per-plan minute bucket |
 | `GET` | `/api/plans/:id/funnel?from=&to=` | Views, indexed subscriptions and conversion ratio for a Unix-seconds window (defaults to the previous 30 days) |
 | `GET` | `/api/mandates?ids=&subscriber=&merchant=&status=&cursor=&limit=` | Mandates, newest first; `subscriber` is served by an index, and adding `merchant` scopes a subscriber's mandates to one merchant |
@@ -639,6 +641,15 @@ UTC calendar month to date and are sent only to webhooks subscribed to
 `monthly_report` while that event is enabled in the merchant's notification
 preferences. A repeat request in the same month returns `already_queued`
 without sending another report.
+
+To batch-cancel a deprecated plan, send one merchant-signed transaction XDR
+calling the subscription contract's `end_mandate` function for every active
+mandate to `POST /api/plans/:id/mandates/cancel-all`. The API verifies the
+network, contract, merchant signature and mandate arguments, then submits
+transactions in account-sequence order as a background job. Check progress at
+`GET /api/jobs/:id`; only the merchant that queued the job can read it. Both
+routes accept a SEP-10 bearer token or an API key created with the
+`mandates:write` scope. The body is limited to 8 MB.
 
 `/api/mandates` also accepts `ids`, a comma-separated batch of up to 100
 mandate ids (`?ids=1,2,3`). Ids that do not exist are omitted; more than 100

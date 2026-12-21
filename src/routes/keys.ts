@@ -27,11 +27,17 @@ import {
 } from "./auth.ts";
 import { sendApiError } from "./errors.ts";
 import { addressSchema, idSchema, validate } from "./validate.ts";
-import type { ApiKeyCreateResponse, ApiKeyListResponse, MerchantApiKey } from "./types.ts";
+import type {
+  ApiKeyCreateResponse,
+  ApiKeyListResponse,
+  MerchantApiKey,
+} from "./types.ts";
 
+const keyScopesSchema = z.array(z.enum(["read", "mandates:write"]))
+  .refine((scopes) => new Set(scopes).size === scopes.length, "scopes must not contain duplicates");
 const createKeySchema = z.object({
   name: z.string().max(100).optional().default(""),
-  scopes: z.array(z.enum(["read"])).optional().default(["read"]),
+  scopes: keyScopesSchema.optional().default(["read"]),
 });
 
 function rowToKey(merchant: string, row: {
@@ -43,7 +49,7 @@ function rowToKey(merchant: string, row: {
     merchant,
     keyPrefix: row.key_prefix,
     name: row.name,
-    scopes: row.scopes.split(","),
+    scopes: keyScopesSchema.parse(row.scopes.split(",")),
     createdAt: row.created_at,
     lastUsedAt: row.last_used_at ?? null,
   };

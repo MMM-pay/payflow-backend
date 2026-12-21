@@ -1181,6 +1181,122 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         },
       },
     },
+    [p("/plans/{id}/mandates/cancel-all")]: {
+      post: {
+        tags: ["mandates"],
+        summary: "Queue cancellation of every active plan mandate",
+        description:
+          "The plan must be deprecated and belong to the authenticated merchant. Supply one merchant-signed Stellar transaction calling `end_mandate` for each active mandate; transactions must use consecutive account sequence numbers and are submitted in sequence order. Each is verified against the configured subscription contract, network, merchant and mandate before a background job submits it. Authenticate with a SEP-10 bearer token or an API key with the `mandates:write` scope.",
+        operationId: `cancelAllPlanMandates${operationSuffix(root)}`,
+        parameters: [idParameter()],
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                properties: {
+                  transactions: {
+                    type: "array",
+                    minItems: 1,
+                    items: {
+                      type: "object",
+                      properties: {
+                        mandateId: { type: "integer", minimum: 1 },
+                        transaction: {
+                          type: "string",
+                          maxLength: 16_384,
+                          description: "Merchant-signed base64 Stellar transaction XDR.",
+                        },
+                      },
+                      required: ["mandateId", "transaction"],
+                      additionalProperties: false,
+                    },
+                  },
+                },
+                required: ["transactions"],
+                additionalProperties: false,
+              },
+            },
+          },
+        },
+        responses: {
+          "202": {
+            description: "The complete batch was queued.",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    jobId: { type: "string", format: "uuid" },
+                    status: { type: "string", enum: ["queued"] },
+                    planId: { type: "integer" },
+                    total: { type: "integer" },
+                  },
+                  required: ["jobId", "status", "planId", "total"],
+                },
+              },
+            },
+          },
+          "400": invalidRequest(),
+          "401": unauthorizedProof(),
+          "403": errorResponse("The authenticated merchant does not own the plan or the API key lacks mandates:write scope."),
+          "404": errorResponse("The plan does not exist."),
+          "409": errorResponse("The plan must be deprecated before its active mandates can be cancelled."),
+        },
+      },
+    },
+    [p("/jobs/{id}")]: {
+      get: {
+        tags: ["mandates"],
+        summary: "Get a batch cancellation job",
+        description:
+          "Returns progress and per-mandate transaction outcomes. Only the authenticated merchant that created the job can read it; use SEP-10 or an API key with `mandates:write`.",
+        operationId: `getBatchCancellationJob${operationSuffix(root)}`,
+        parameters: [{
+          name: "id",
+          in: "path",
+          required: true,
+          description: "The UUID returned when the batch was queued.",
+          schema: { type: "string", format: "uuid" },
+        }],
+        responses: {
+          "200": {
+            description: "The cancellation job and its transaction outcomes.",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    jobId: { type: "string", format: "uuid" },
+                    planId: { type: "integer" },
+                    status: { type: "string", enum: ["queued", "running", "completed", "partial_failure", "failed"] },
+                    createdAt: { type: "integer" },
+                    updatedAt: { type: "integer" },
+                    transactions: {
+                      type: "array",
+                      items: {
+                        type: "object",
+                        properties: {
+                          mandateId: { type: "integer" },
+                          status: { type: "string", enum: ["pending", "submitted", "completed", "failed"] },
+                          txHash: { type: ["string", "null"] },
+                          error: { type: ["string", "null"] },
+                        },
+                        required: ["mandateId", "status", "txHash", "error"],
+                      },
+                    },
+                  },
+                  required: ["jobId", "planId", "status", "createdAt", "updatedAt", "transactions"],
+                },
+              },
+            },
+          },
+          "401": unauthorizedProof(),
+          "404": errorResponse("The job does not exist or belongs to another merchant."),
+        },
+      },
+    },
     [p("/merchants/{address}/notification-preferences")]: {
       get: {
         tags: ["merchants"],
@@ -2506,7 +2622,7 @@ function componentSchemas(): Record<string, SchemaObject> {
         merchant: { type: "string", description: "The merchant's Stellar account address." },
         keyPrefix: { type: "string", description: "First 12 characters of the key — enough to identify it, not enough to authenticate." },
         name: { type: "string", description: "Human-readable label." },
-        scopes: { type: "array", items: { type: "string" }, description: "Operations this key permits." },
+        scopes: { type: "array",         items: { type: "string", enum: ["read", "mandates:write"] }, description: "Operations this key permits." },
         createdAt: { type: "integer", description: "Unix seconds." },
         lastUsedAt: { type: ["integer", "null"], description: "Unix seconds of the last authenticated request; null if never used." },
       },

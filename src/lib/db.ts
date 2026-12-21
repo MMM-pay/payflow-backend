@@ -227,6 +227,30 @@ CREATE TABLE IF NOT EXISTS merchant_monthly_report_receipts (
   PRIMARY KEY (merchant, month)
 );
 
+CREATE TABLE IF NOT EXISTS merchant_jobs (
+  id         TEXT    PRIMARY KEY,
+  merchant   TEXT    NOT NULL,
+  plan_id    INTEGER NOT NULL,
+  status     TEXT    NOT NULL,
+  lease_owner TEXT,
+  lease_until INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS merchant_jobs_status ON merchant_jobs(status, created_at);
+
+CREATE TABLE IF NOT EXISTS merchant_job_transactions (
+  job_id         TEXT    NOT NULL,
+  mandate_id     INTEGER NOT NULL,
+  transaction_xdr TEXT   NOT NULL,
+  position       INTEGER NOT NULL,
+  status         TEXT    NOT NULL,
+  tx_hash        TEXT,
+  error          TEXT,
+  updated_at     INTEGER NOT NULL,
+  PRIMARY KEY (job_id, mandate_id)
+);
+
 CREATE TABLE IF NOT EXISTS webhooks (
   id          INTEGER PRIMARY KEY,
   merchant    TEXT    NOT NULL,

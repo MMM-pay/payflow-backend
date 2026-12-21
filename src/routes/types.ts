@@ -854,7 +854,7 @@ export interface MerchantApiKey {
   keyPrefix: string;
   name: string;
   /** The operations this key permits; currently only "read". */
-  scopes: string[];
+  scopes: MerchantApiKeyScope[];
   /** Unix seconds. */
   createdAt: number;
   /** Unix seconds of the last authenticated request; null if never used. */
@@ -862,6 +862,8 @@ export interface MerchantApiKey {
 }
 
 /** `POST /merchants/:address/keys`: the new key, returned this once only. */
+export type MerchantApiKeyScope = "read" | "mandates:write";
+
 export interface ApiKeyCreateResponse extends MerchantApiKey {
   /** The full raw API key. Store it now — it cannot be recovered later. */
   key: string;
