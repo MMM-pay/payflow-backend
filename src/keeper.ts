@@ -1010,7 +1010,16 @@ export class Keeper {
     if (this.stopping) return [];
     // One pass settles at most `KEEPER_MAX_CHARGES_PER_RUN` mandates (#254),
     // so a backlog is spread over several passes instead of one long burst.
-    const due = await this.findDue(now, this.maxCharges);
+    const found = await this.findDue(now, this.maxCharges);
+    // The SQL projection should return each mandate once, but keep this pass
+    // defensive: a duplicate row or replay must never submit or record the
+    // same mandate twice in one keeper tick.
+    const seen = new Set<number>();
+    const due = found.filter((mandate) => {
+      if (seen.has(mandate.id)) return false;
+      seen.add(mandate.id);
+      return true;
+    });
     const { chargeable, skipped } = await this.withoutShortfalls(due);
     const fee = chargeable.length > 0 ? await this.inclusionFee() : undefined;
     const channels = chargeable.length > 0 ? await this.distributableChannels() : [];

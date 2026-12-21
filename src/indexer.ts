@@ -712,11 +712,24 @@ export class Indexer {
     const filters: rpc.Api.EventFilter[] = [
       { type: "contract", contractIds: this.contractIds() },
     ];
-    const concurrencySetting =
-      "INDEXER_FETCH_CONCURRENCY" in this.config
-        ? this.config.INDEXER_FETCH_CONCURRENCY
-        : undefined;
-    const concurrency = Math.max(1, concurrencySetting ?? 1);
+    let concurrencySetting: number | undefined;
+    if (
+      "INDEXER_CONCURRENCY" in this.config &&
+      typeof this.config.INDEXER_CONCURRENCY === "number"
+    ) {
+      concurrencySetting = this.config.INDEXER_CONCURRENCY;
+    } else if (
+      "indexerConcurrency" in this.config &&
+      typeof this.config.indexerConcurrency === "number"
+    ) {
+      concurrencySetting = this.config.indexerConcurrency;
+    } else if (
+      "INDEXER_FETCH_CONCURRENCY" in this.config &&
+      typeof this.config.INDEXER_FETCH_CONCURRENCY === "number"
+    ) {
+      concurrencySetting = this.config.INDEXER_FETCH_CONCURRENCY;
+    }
+    const concurrency = Math.max(1, Math.min(8, concurrencySetting ?? 1));
     const windows: Array<{ start: number; end: number }> = [];
     for (let s = start; s < latest && windows.length < concurrency; s += batchSize) {
       windows.push({ start: s, end: Math.min(s + batchSize, latest) });

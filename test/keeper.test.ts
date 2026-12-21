@@ -328,6 +328,47 @@ function channelState(): {
 }
 
 describe("keeper channel accounts", () => {
+  test("does not retry a mandate already charged in the same batch tick", async () => {
+    const db = openDatabase(":memory:");
+    insertDue(db, 1, 1_000);
+    insertDue(db, 2, 1_001);
+    const submitted: string[] = [];
+    const base = fakeRpc(new Set([keyA.publicKey()]), submitted);
+    const server = {
+      ...base,
+      getTransaction: async () =>
+        ({
+          status: rpc.Api.GetTransactionStatus.SUCCESS,
+          returnValue: xdr.ScVal.scvVec([
+            xdr.ScVal.scvBool(true),
+            xdr.ScVal.scvBool(false),
+          ]),
+        }) as never,
+    } as KeeperRpc;
+    const keeper = new Keeper(
+      db,
+      server,
+      keeperConfig({ KEEPER_SECRET: keyA.secret() }, undefined, {}, {
+        KEEPER_BATCH: true,
+        KEEPER_BATCH_SIZE: 10,
+      }),
+    );
+
+    const results = await keeper.tick(10_000);
+
+    assert.deepEqual(
+      results.map((result) => [result.mandateId, result.status]),
+      [[1, "settled"], [2, "failed"]],
+    );
+    assert.equal(submitted.length, 1, "one batch transaction is submitted for the tick");
+    assert.equal(
+      db.prepare("SELECT COUNT(*) AS n FROM charge_attempts").get()!.n,
+      2,
+      "the already-charged result is recorded once and not retried",
+    );
+    db.close();
+  });
+
   test("uses one charge_many transaction for multiple due mandates when batching is enabled", async () => {
     const db = openDatabase(":memory:");
     insertDue(db, 1, 1_000);
