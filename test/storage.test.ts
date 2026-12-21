@@ -31,6 +31,7 @@ const DATABASE_URL = process.env.DATABASE_URL;
 const MERCHANT = "GB343X4K4TIYARSAAQZ55RIZY2YLFNOQCM3LNQSRBV56TMVGIF55WCOH";
 const SUBSCRIBER = "GAIJKXL3Q45ZR32QRDVPUDD4DPLT5GYCHJFESQPHHWJRYX4YZCG25JJR";
 const TOKEN = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
+const FIXED_NOW_MS = 1_700_000_000_000;
 
 type Backend = { name: string; open: () => Promise<Storage> };
 
@@ -90,7 +91,7 @@ function event(
 
 async function project(storage: Storage): Promise<Record<string, unknown>> {
   const originalNow = Date.now;
-  Date.now = () => 1_700_000_000_000;
+  Date.now = () => FIXED_NOW_MS;
   try {
     const indexer = new Indexer(storage, {} as never, {} as never);
     await indexer.apply(event("plan_created", [MERCHANT, 1n], {
@@ -132,48 +133,54 @@ async function project(storage: Storage): Promise<Record<string, unknown>> {
 }
 
 async function apiResponses(storage: Storage): Promise<unknown[]> {
-  const network: NetworkConfig = {
-    name: "testnet",
-    rpcUrl: "https://rpc.invalid",
-    networkPassphrase: "Test SDF Network ; September 2015",
-    planRegistryId: "C".repeat(56),
-    vaultId: "C".repeat(56),
-    subscriptionId: "C".repeat(56),
-    startLedger: 0,
-    databasePath: ":memory:",
-  };
-  const tokens = new TokenMetadataService(asReader(undefined), {
-    networkPassphrase: network.networkPassphrase,
-  });
-  const app = createApp(
-    [{ config: network, db: storage, tokens, summaryCache: new MerchantSummaryCache() }],
-    { CORS_ORIGIN: "*" } as Config,
-  );
-  const server = await new Promise<Server>((resolve) => {
-    const listening = app.listen(0, () => resolve(listening));
-  });
+  const originalNow = Date.now;
+  Date.now = () => FIXED_NOW_MS;
   try {
-    const port = (server.address() as AddressInfo).port;
-    const paths = [
-      "/api/plans",
-      "/api/plans/1",
-      "/api/mandates",
-      "/api/mandates/1/charges",
-      "/api/due",
-      `/api/merchants/${MERCHANT}/summary`,
-      `/api/subscribers/${SUBSCRIBER}/summary`,
-      "/api/stats",
-    ];
-    const responses = await Promise.all(paths.map(async (path) => {
-      const response = await fetch(`http://127.0.0.1:${port}${path}`);
-      assert.equal(response.status, 200, `${path} status`);
-      return response.json();
-    }));
-    return responses;
-  } finally {
-    await new Promise<void>((resolve, reject) => {
-      server.close((err) => (err ? reject(err) : resolve()));
+    const network: NetworkConfig = {
+      name: "testnet",
+      rpcUrl: "https://rpc.invalid",
+      networkPassphrase: "Test SDF Network ; September 2015",
+      planRegistryId: "C".repeat(56),
+      vaultId: "C".repeat(56),
+      subscriptionId: "C".repeat(56),
+      startLedger: 0,
+      databasePath: ":memory:",
+    };
+    const tokens = new TokenMetadataService(asReader(undefined), {
+      networkPassphrase: network.networkPassphrase,
     });
+    const app = createApp(
+      [{ config: network, db: storage, tokens, summaryCache: new MerchantSummaryCache() }],
+      { CORS_ORIGIN: "*" } as Config,
+    );
+    const server = await new Promise<Server>((resolve) => {
+      const listening = app.listen(0, () => resolve(listening));
+    });
+    try {
+      const port = (server.address() as AddressInfo).port;
+      const paths = [
+        "/api/plans",
+        "/api/plans/1",
+        "/api/mandates",
+        "/api/mandates/1/charges",
+        "/api/due",
+        `/api/merchants/${MERCHANT}/summary`,
+        `/api/subscribers/${SUBSCRIBER}/summary`,
+        "/api/stats",
+      ];
+      const responses = await Promise.all(paths.map(async (path) => {
+        const response = await fetch(`http://127.0.0.1:${port}${path}`);
+        assert.equal(response.status, 200, `${path} status`);
+        return response.json();
+      }));
+      return responses;
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()));
+      });
+    }
+  } finally {
+    Date.now = originalNow;
   }
 }
 
