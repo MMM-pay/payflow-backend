@@ -544,6 +544,19 @@ export class Indexer {
   }
 
   /**
+   * Persist the next ledger to fetch. The initial checkpoint is written
+   * before the first RPC window, and later checkpoints commit with their
+   * projected window.
+   */
+  private async checkpoint(nextLedger: number, storage: Storage = this.db): Promise<void> {
+    await storage.run(
+      `INSERT INTO cursor (id, last_ledger) VALUES (1, ?)
+       ON CONFLICT(id) DO UPDATE SET last_ledger = excluded.last_ledger`,
+      [nextLedger],
+    );
+  }
+
+  /**
    * Re-apply every contract event in [start, end) from the full-history
    * archive, then advance the cursor to `end`. Writes are idempotent, so a
    * backfill interrupted mid-range is replayed from the saved cursor on the
@@ -576,11 +589,7 @@ export class Indexer {
     }
     // Only advance after the whole gap is applied, so a retry replays it
     // safely: every apply path is idempotent.
-    await this.db.run(
-      `INSERT INTO cursor (id, last_ledger) VALUES (1, ?)
-       ON CONFLICT(id) DO UPDATE SET last_ledger = excluded.last_ledger`,
-      [end],
-    );
+    await this.checkpoint(end);
     this.status.cursor = end;
     return applied;
   }
@@ -687,9 +696,14 @@ export class Indexer {
       "SELECT last_ledger FROM cursor WHERE id = 1",
     );
     const start = await this.firstLedger(savedCursor?.last_ledger ?? 0);
+    // Record the chosen starting point before fetching. If the first RPC
+    // request fails and the node's retention window moves before the retry,
+    // firstLedger can now detect the gap instead of silently choosing a newer
+    // oldest ledger.
+    if (start > 0 && savedCursor?.last_ledger !== start) await this.checkpoint(start);
 
     this.status.latest = latest;
-    if (start > latest) {
+    if (start >= latest) {
       this.status.cursor = start;
       this.updateFreshness(latestCloseTime, null, start, latest);
       await this.refreshEventsLedger();
@@ -700,14 +714,6 @@ export class Indexer {
     // endLedger is exclusive. Including `latest` would read a ledger that is
     // still being ingested and could miss part of it.
     const batchSize = this.batchSize;
-    const end = Math.min(start + batchSize, latest);
-    if (end <= start) {
-      this.status.cursor = start;
-      this.updateFreshness(latestCloseTime, null, start, latest);
-      await this.refreshEventsLedger();
-      await this.publishMetrics(0);
-      return { applied: 0, mismatched: 0, cursor: start, latest };
-    }
 
     const filters: rpc.Api.EventFilter[] = [
       { type: "contract", contractIds: this.contractIds() },
@@ -777,11 +783,7 @@ export class Indexer {
           await this.markProjected([...pendingEvents], storage);
         }
 
-        await storage.run(
-          `INSERT INTO cursor (id, last_ledger) VALUES (1, ?)
-           ON CONFLICT(id) DO UPDATE SET last_ledger = excluded.last_ledger`,
-          [nextCursor],
-        );
+        await this.checkpoint(nextCursor, storage);
         return { applied: wApplied, mismatched: wMismatched, lastSeenCloseTime: wLastSeenCloseTime, notifications };
       });
 
