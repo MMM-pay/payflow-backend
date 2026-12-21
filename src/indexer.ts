@@ -7,6 +7,15 @@ import { openDatabase } from "./lib/db.ts";
 import { pruneOldEvents } from "./lib/db.ts";
 import { updateActivePlanSubscriber, type ActivePlanSubscriber } from "./lib/plan-subscribers.ts";
 
+/** The events that append a row to a mandate's timeline. */
+type TimelineEvent =
+  | SubscribedEvent
+  | ChargedEvent
+  | CancelledEvent
+  | MandateEndedEvent
+  | MandateCompletedEvent
+  | PauseChangedEvent;
+
 export type IndexerConfig = Config | NetworkConfig;
 import {
   big,
@@ -18,6 +27,23 @@ import {
   type Archive,
   type DecodedEvent,
 } from "./lib/stellar.ts";
+import {
+  assertNever,
+  classifyEvent,
+  type CancelledEvent,
+  type ChargedEvent,
+  type DebitEvent,
+  type DepositEvent,
+  type FeeChangedEvent,
+  type MandateCompletedEvent,
+  type MandateEndedEvent,
+  type PauseChangedEvent,
+  type PlanCreatedEvent,
+  type PlanStatusChangedEvent,
+  type ProfileUpdatedEvent,
+  type SubscribedEvent,
+  type WithdrawEvent,
+} from "./lib/events.ts";
 import { childLogger } from "./lib/logger.ts";
 import { withSpan } from "./lib/telemetry.ts";
 
@@ -54,6 +80,16 @@ function groupByLedger(events: readonly rpc.Api.EventResponse[]): rpc.Api.EventR
       ledgers.push(current);
     }
     current.push(event);
+  }
+  // Apply each ledger's events in the same stable order a local rebuild reads
+  // them back in (`ledger, event_id`). Two events in one ledger can touch the
+  // same row, so the order decides the final projection.
+  for (const ledgerEvents of ledgers) {
+    ledgerEvents.sort((left, right) => {
+      const a = eventIdOf(left);
+      const b = eventIdOf(right);
+      return a < b ? -1 : a > b ? 1 : 0;
+    });
   }
   return ledgers;
 }
@@ -1116,74 +1152,82 @@ export class Indexer {
       return "mismatched";
     }
 
-    switch (e.name) {
+    const classified = classifyEvent(e);
+    if (!classified.known) return this.onUnknownEvent(classified.event);
+    const event = classified.event;
+    switch (event.name) {
       case "plan_created":
-        await this.onPlanCreated(e, storage);
+        await this.onPlanCreated(event, storage);
         return "applied";
       case "plan_status_changed":
-        await this.onPlanStatus(e, storage);
+        await this.onPlanStatus(event, storage);
         return "applied";
       case "subscribed":
-        await this.onSubscribed(e, storage);
-        await this.recordChurn(e, "started", str(e.topics[2]), storage);
-        this.notify(e, notifications);
-        await this.recordTimeline(e, storage);
+        await this.onSubscribed(event, storage);
+        await this.recordChurn(event, "started", str(event.topics[2]), storage);
+        this.notify(event, notifications);
+        await this.recordTimeline(event, storage);
         return "applied";
       case "profile_updated":
-        await this.onProfileUpdated(e, storage);
+        await this.onProfileUpdated(event, storage);
         return "applied";
       case "charged":
-        await this.onCharged(e, storage);
-        this.notify(e, notifications);
-        await this.recordTimeline(e, storage);
+        await this.onCharged(event, storage);
+        this.notify(event, notifications);
+        await this.recordTimeline(event, storage);
         return "applied";
       case "cancelled":
         {
-          const merchant = await this.onStatus(e, "Cancelled", "subscriber", storage);
-          await this.recordChurn(e, "cancelled", merchant, storage);
-          this.notify(e, notifications);
-          await this.recordTimeline(e, storage);
+          const merchant = await this.onStatus(event, "Cancelled", "subscriber", storage);
+          await this.recordChurn(event, "cancelled", merchant, storage);
+          this.notify(event, notifications);
+          await this.recordTimeline(event, storage);
           return "applied";
         }
       case "mandate_ended": {
-        const merchant = await this.onStatus(e, "Cancelled", "merchant", storage) ?? str(e.topics[1]);
-        await this.recordChurn(e, "ended", merchant, storage);
-        await this.recordTimeline(e, storage);
-        this.notify(e, notifications);
+        const merchant = await this.onStatus(event, "Cancelled", "merchant", storage) ?? str(event.topics[1]);
+        await this.recordChurn(event, "ended", merchant, storage);
+        await this.recordTimeline(event, storage);
+        this.notify(event, notifications);
         return "applied";
       }
       case "mandate_completed": {
-        const merchant = await this.onStatus(e, "Completed", null, storage);
-        await this.recordChurn(e, "completed", merchant, storage);
-        this.notify(e, notifications);
-        await this.recordTimeline(e, storage);
+        const merchant = await this.onStatus(event, "Completed", null, storage);
+        await this.recordChurn(event, "completed", merchant, storage);
+        this.notify(event, notifications);
+        await this.recordTimeline(event, storage);
         return "applied";
       }
       case "pause_changed":
-        await this.onPauseChanged(e, storage);
-        await this.recordTimeline(e, storage);
+        await this.onPauseChanged(event, storage);
+        await this.recordTimeline(event, storage);
         return "applied";
       case "fee_changed":
-        await this.onFeeChanged(e, storage);
+        await this.onFeeChanged(event, storage);
         return "applied";
       case "deposit":
       case "withdraw":
       case "debit":
-        await this.onVaultEvent(e, storage);
+        await this.onVaultEvent(event, storage);
         return "applied";
       case "upgraded": {
         // Emitted by a contract's admin-gated upgrade with the new wasm hash.
-        const raw = e.data.new_wasm_hash;
+        const raw = event.data.new_wasm_hash;
         const hash =
           raw instanceof Uint8Array ? Buffer.from(raw).toString("hex") : typeof raw === "string" ? raw : "";
         if (!hash) return "unknown";
-        await this.recordContractUpgrade(e.contractId, e.txHash, e.ledger, e.closeTime ?? null, hash, storage);
+        await this.recordContractUpgrade(event.contractId, event.txHash, event.ledger, event.closeTime ?? null, hash, storage);
         return "applied";
       }
       default:
-        logger.debug({ name: e.name }, "unhandled event");
-        return "unknown";
+        return assertNever(event);
     }
+  }
+
+  /** The catch-all for an event name outside `KnownEvent`: log it and skip it. */
+  private onUnknownEvent(e: DecodedEvent): ApplyOutcome {
+    logger.debug({ name: e.name, contractId: e.contractId, ledger: e.ledger }, "unhandled event");
+    return "unknown";
   }
 
   private notify(event: DecodedEvent, notifications?: DecodedEvent[]): void {
@@ -1191,7 +1235,7 @@ export class Indexer {
     else this.events.emit("applied", event);
   }
 
-  private async onPlanCreated(e: DecodedEvent, storage: Storage): Promise<void> {
+  private async onPlanCreated(e: PlanCreatedEvent, storage: Storage): Promise<void> {
     const [merchant, planId] = e.topics;
     await this.merchantCache.invalidate(str(merchant));
     await storage.run(
@@ -1218,7 +1262,7 @@ export class Indexer {
    * aggregation table. A tx can emit different kinds for the same mandate;
    * (mandate_id, tx_hash, kind) makes crash replays idempotent.
    */
-  private async recordTimeline(e: DecodedEvent, storage: Storage): Promise<void> {
+  private async recordTimeline(e: TimelineEvent, storage: Storage): Promise<void> {
     const mandateId = num(e.topics[0]);
     const details: Record<string, string | boolean> = {};
     if (e.name === "pause_changed") {
@@ -1234,13 +1278,13 @@ export class Indexer {
     );
   }
 
-  private async onPlanStatus(e: DecodedEvent, storage: Storage): Promise<void> {
+  private async onPlanStatus(e: PlanStatusChangedEvent, storage: Storage): Promise<void> {
     const [, planId] = e.topics;
     await storage.run("UPDATE plans SET active = ? WHERE id = ?", [e.data.active ? 1 : 0, num(planId)]);
   }
 
   /** Update a merchant's profile without letting a replay roll it backwards. */
-  private async onProfileUpdated(e: DecodedEvent, storage: Storage): Promise<void> {
+  private async onProfileUpdated(e: ProfileUpdatedEvent, storage: Storage): Promise<void> {
     const [merchant] = e.topics;
     await storage.run(
       `INSERT INTO merchant_profiles (merchant, name, url, ledger)
@@ -1252,7 +1296,7 @@ export class Indexer {
     );
   }
 
-  private async onSubscribed(e: DecodedEvent, storage: Storage): Promise<void> {
+  private async onSubscribed(e: SubscribedEvent, storage: Storage): Promise<void> {
     const [mandateId, subscriber, merchant] = e.topics;
     const id = num(mandateId);
     const previous = await storage.get<ActivePlanSubscriber>(
@@ -1357,7 +1401,7 @@ export class Indexer {
   }
 
   /** The ledger close time is stable across replays; wall time is only a fallback. */
-  private chargedAt(e: DecodedEvent): number {
+  private chargedAt(e: ChargedEvent): number {
     const closeTime = e.closeTime;
     if (closeTime === undefined || closeTime === null) {
       logger.warn(
@@ -1369,7 +1413,7 @@ export class Indexer {
     return closeTime * 1000;
   }
 
-  private async onCharged(e: DecodedEvent, storage: Storage): Promise<void> {
+  private async onCharged(e: ChargedEvent, storage: Storage): Promise<void> {
     const [mandateId, subscriber, merchant] = e.topics;
     const id = num(mandateId);
     await this.merchantCache.invalidate(str(merchant));
@@ -1416,7 +1460,7 @@ export class Indexer {
 
   /** `endedBy` records which side cancelled; completion leaves it null. */
   private async onStatus(
-    e: DecodedEvent,
+    e: CancelledEvent | MandateEndedEvent | MandateCompletedEvent,
     status: string,
     endedBy: string | null,
     storage: Storage,
@@ -1454,7 +1498,7 @@ export class Indexer {
    * both counts but can never be counted as leaving twice.
    */
   private async recordChurn(
-    e: DecodedEvent,
+    e: SubscribedEvent | CancelledEvent | MandateEndedEvent | MandateCompletedEvent,
     kind: "started" | "cancelled" | "ended" | "completed",
     merchant: string | undefined,
     storage: Storage,
@@ -1481,7 +1525,7 @@ export class Indexer {
     );
   }
 
-  private async onPauseChanged(e: DecodedEvent, storage: Storage): Promise<void> {
+  private async onPauseChanged(e: PauseChangedEvent, storage: Storage): Promise<void> {
     const [mandateId] = e.topics;
     const mid = num(mandateId);
     const row = await storage.get<ActivePlanSubscriber & { merchant: string; status_ledger: number }>(
@@ -1503,7 +1547,7 @@ export class Indexer {
     }
   }
 
-  private async onVaultEvent(e: DecodedEvent, storage: Storage): Promise<void> {
+  private async onVaultEvent(e: DepositEvent | WithdrawEvent | DebitEvent, storage: Storage): Promise<void> {
     const [user, token, counterparty] = e.topics;
     await storage.run(
       `INSERT INTO vault_events
@@ -1523,7 +1567,7 @@ export class Indexer {
     );
   }
 
-  private async onFeeChanged(e: DecodedEvent, storage: Storage): Promise<void> {
+  private async onFeeChanged(e: FeeChangedEvent, storage: Storage): Promise<void> {
     await storage.run(
       `INSERT INTO fee_history (tx_hash, old_fee_bps, new_fee_bps, ledger)
          VALUES (?, ?, ?, ?) ON CONFLICT (tx_hash) DO NOTHING`,

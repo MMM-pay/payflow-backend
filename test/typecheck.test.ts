@@ -38,7 +38,7 @@ describe("test files are type-checked", () => {
       // what lets them use `import.meta`.
       await cp(join(root, "package.json"), join(dir, "package.json"));
       // The compiler finds the dependencies through node_modules.
-      await symlink(join(root, "node_modules"), join(dir, "node_modules"), "dir");
+      await symlink(join(root, "node_modules"), join(dir, "node_modules"), "junction");
 
       // The probe: a file under `test/` with a deliberate type error.
       const probe = comparablePath(join(dir, "test", "typecheck-probe.ts"));

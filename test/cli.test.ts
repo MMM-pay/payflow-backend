@@ -1023,8 +1023,10 @@ describe("cli reindex", () => {
         rpc,
       });
       assert.equal(first.code, 0);
-      const after = openDatabase(path).prepare("SELECT * FROM mandates WHERE id = 7").get();
-      const charges = openDatabase(path).prepare("SELECT COUNT(*) AS n FROM charges").get();
+      const readDb = openDatabase(path);
+      const after = readDb.prepare("SELECT * FROM mandates WHERE id = 7").get();
+      const charges = readDb.prepare("SELECT COUNT(*) AS n FROM charges").get();
+      readDb.close();
 
       // The same range, applied again: every write is an idempotent upsert, so
       // the projection must not move.

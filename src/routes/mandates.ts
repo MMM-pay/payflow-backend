@@ -14,12 +14,11 @@ import {
   planTokensByIds,
 } from "../lib/queries.ts";
 import type { TokenMetadataService } from "../lib/tokens.ts";
-import { encodeChargeCursor, encodeCursor, limitOf, tokenFields } from "./helpers.ts";
+import { encodeChargeCursor, limitOf, nextCursorOf, tokenFields, withPagination } from "./helpers.ts";
 import { sendApiError } from "./errors.ts";
 import {
   addressSchema,
   chargeCursorSchema,
-  cursorSchema,
   dateBoundSchema,
   idSchema,
   limitSchema,
@@ -77,7 +76,7 @@ function parseIds(raw: unknown): { ids: number[]; tooMany: boolean } | null {
 export function mandatesRouter(db: Storage, tokens: TokenMetadataService): Router {
   const r = Router();
 
-  r.get("/mandates", queryOnly("ids", "subscriber", "merchant", "status", "cursor", "limit"), async (req, res) => {
+  r.get("/mandates", queryOnly("ids", "subscriber", "merchant", "status", "cursor", "limit"), withPagination(async (req, res, paging) => {
     const { ids } = req.query;
     let parsedIds: number[] | undefined;
     if (ids !== undefined) {
@@ -116,24 +115,13 @@ export function mandatesRouter(db: Storage, tokens: TokenMetadataService): Route
       present(req.query.status),
     );
     if (!status.ok) return;
-    const cursor = validate(
-      req,
-      res,
-      "cursor",
-      cursorSchema.optional(),
-      present(req.query.cursor),
-    );
-    if (!cursor.ok) return;
-    const limit = validate(req, res, "limit", limitSchema.optional(), present(req.query.limit));
-    if (!limit.ok) return;
-
     const page = await listMandates(db, {
       ids: parsedIds,
       subscriber: subscriber.value,
       merchant: merchant.value,
       status: status.value,
-      cursor: cursor.value,
-      limit: limitOf(limit.value),
+      cursor: paging.cursor,
+      limit: paging.limit,
     });
     // A mandate carries no token of its own; it inherits its plan's, batched
     // into one read per page (see lib/queries.ts).
@@ -146,8 +134,64 @@ export function mandatesRouter(db: Storage, tokens: TokenMetadataService): Route
     );
     const body: MandatePage = {
       mandates,
-      nextCursor: page.nextCursorId === null ? null : encodeCursor(page.nextCursorId),
+      nextCursor: nextCursorOf(page.nextCursorId),
     };
+    res.json(body);
+  }));
+
+  /**
+   * `POST /mandates/batch`: look up up to 50 mandates in one request.
+   *
+   * The body is `{ "ids": ["1", "2"] }`. The answer maps each found id to
+   * its mandate object and each missing id to a per-id error, so one unknown
+   * id never fails the whole batch. More than 50 ids is a `400 too_many_ids`.
+   */
+  r.post("/mandates/batch", async (req, res) => {
+    const rawIds = (req.body as { ids?: unknown } | undefined)?.ids;
+    if (Array.isArray(rawIds) && rawIds.length > MAX_BATCH_IDS) {
+      sendApiError(
+        res,
+        req,
+        400,
+        "too_many_ids",
+        "The `ids` field accepts at most 50 mandate ids.",
+      );
+      return;
+    }
+    const parsed = z
+      .object({ ids: z.array(batchIdSchema) })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      const details = parsed.error.issues.map((issue) => ({
+        path: "ids",
+        message: issue.message,
+      }));
+      sendApiError(res, req, 400, "invalid_ids", undefined, details);
+      return;
+    }
+    const ids = [...new Set(parsed.data.ids)];
+    const rows = await getMandatesByIds(db, ids);
+    const planTokens = await planTokensByIds(db, rows.map((row) => row.plan_id));
+    const enriched = await Promise.all(
+      rows.map(async (row) => ({
+        ...row,
+        ...(await tokenFields(tokens, planTokens.get(row.plan_id))),
+      })),
+    );
+    const found = new Map(enriched.map((row) => [row.id, row]));
+    const body: BatchMandatesResponse = { mandates: {}, errors: {} };
+    for (const id of ids) {
+      const key = String(id);
+      const mandate = found.get(id);
+      if (mandate) {
+        body.mandates[key] = mandate;
+      } else {
+        body.errors[key] = {
+          code: "mandate_not_found",
+          message: "No mandate exists with that id.",
+        };
+      }
+    }
     res.json(body);
   });
 

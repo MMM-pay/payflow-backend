@@ -358,7 +358,9 @@ describe("database backup", () => {
       writeCursor(db, 100);
       db.close();
 
-      backupDatabase(openDatabase(primary), backup);
+      const primaryDb = openDatabase(primary);
+      backupDatabase(primaryDb, backup);
+      primaryDb.close();
 
       const copy = openDatabase(backup);
       const plan = copy.prepare("SELECT * FROM plans WHERE id = 1").get() as { name: string; amount: string };
