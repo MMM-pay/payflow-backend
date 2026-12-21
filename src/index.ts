@@ -20,6 +20,7 @@ import { logger } from "./lib/logger.ts";
 import { drain, every, serial, type Loop } from "./lib/loop.ts";
 import { Reconciler } from "./reconcile.ts";
 import { initTelemetry, withSpan } from "./lib/telemetry.ts";
+import { IndexerLagAlert } from "./lib/indexer-lag-alert.ts";
 
 const config = loadConfig();
 const stopTelemetry = initTelemetry(config.OTEL_EXPORTER_OTLP_ENDPOINT);
@@ -53,6 +54,9 @@ const runtimes = await Promise.all(networks.map(async (network) => {
   );
   const tokenCache = createCache<TokenMetadata>(config.REDIS_URL, `payflow:${network.name}:token`);
   const indexer = new Indexer(db, server, network, summaryCache, archive);
+  const lagAlert = new IndexerLagAlert(config.INDEXER_LAG_ALERT_LEDGERS, (progress) => {
+    logger.warn({ network: network.name, ...progress }, "indexer ledger lag alert");
+  });
   const dispatcher = new WebhookDispatcher({
     db,
     events: indexer.events,
@@ -64,6 +68,7 @@ const runtimes = await Promise.all(networks.map(async (network) => {
   const runPass = serial(async () => {
     try {
       const r = await withSpan(`indexer.pass.${network.name}`, () => indexer.tick());
+      lagAlert.check(r.cursor, r.latest);
       indexer.status.lastRunAt = Date.now();
       indexer.status.lastError = null;
       if (r.applied > 0) {

@@ -1261,6 +1261,7 @@ examined without API downtime.
 | `KEEPER_BATCH_SIZE` | `10` | Mandates per `charge_many` call (2–25); keep it at or below the contract's list cap |
 | `KEEPER_MAX_CHARGES_PER_RUN` | `25` | Most mandates one keeper pass settles, across every channel and batch (1–1000). A large backlog is spread over later passes |
 | `INDEXER_INTERVAL_MS` | `10000` | Indexing poll interval |
+| `INDEXER_LAG_ALERT_LEDGERS` | `100` | Log a stdout warning when the projected cursor falls this many ledgers behind the RPC; one warning per lag episode |
 | `INDEXER_BATCH_SIZE` | `8000` | Ledgers one batch reads and applies before the cursor moves (1–8000, the RPC's getEvents window) |
 | `INDEXER_FETCH_CONCURRENCY` | `4` | Ledger batches one pass may fetch at once (max 16). Applied in order; `1` is sequential |
 | `INDEXER_PROGRESS_LEDGERS` | `10000` | Ledgers between two `indexer progress` log lines (cursor, lag, events, ledgers per second); `0` turns them off |
