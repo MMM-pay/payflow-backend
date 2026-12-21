@@ -320,6 +320,12 @@ const schema = z.object({
    */
   INDEXER_FETCH_CONCURRENCY: z.coerce.number().int().positive().max(16).default(4),
   /**
+   * How many ledger projection workers may run in parallel. Projection writes
+   * remain ordered by ledger; this setting only controls concurrent RPC fetch
+   * windows used to reduce catch-up time.
+   */
+  INDEXER_CONCURRENCY: z.coerce.number().int().positive().max(8).default(1),
+  /**
    * How many ledgers the indexer advances between two `indexer progress`
    * log lines. A catch-up over a long range is otherwise silent between
    * passes that apply no events; this gives operators a steady heartbeat of
@@ -535,6 +541,8 @@ export interface NetworkConfig {
   allowGaps?: boolean | undefined;
   /** Ledgers between two `indexer progress` log lines; 0 turns them off. */
   progressLedgers?: number | undefined;
+  /** Maximum number of concurrent ledger projection workers. */
+  indexerConcurrency?: number | undefined;
   /** Ledgers one indexing batch reads and applies at a time (#241). */
   batchSize?: number | undefined;
   /** How often the indexer loop runs a pass, in milliseconds (#241). */
@@ -674,6 +682,7 @@ export function networkConfigs(config: Config, env: NodeJS.ProcessEnv = process.
     archiveUrl: config.ARCHIVE_URL,
     allowGaps: config.ALLOW_GAPS,
     progressLedgers: config.INDEXER_PROGRESS_LEDGERS,
+    indexerConcurrency: config.INDEXER_CONCURRENCY,
     // A network may pace its own passes; otherwise it follows the defaults.
     batchSize: network.batchSize ?? config.INDEXER_BATCH_SIZE,
     indexerIntervalMs: network.indexerIntervalMs ?? config.INDEXER_INTERVAL_MS,

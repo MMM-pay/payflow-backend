@@ -1,29 +1,32 @@
 import { Router } from "express";
+import { z } from "zod";
 import type { Storage } from "../lib/store/types.ts";
 import {
   getMandateById,
+  getMandatesByIds,
   isFunded,
   lastKnownBalances,
+  listMandateChargePage,
   listMandateTimeline,
   listMandates,
   planTokensByIds,
 } from "../lib/queries.ts";
-import {
-  listChargeAttemptsPage,
-  listDueMandatesPage,
-  listMandateChargesPage,
-} from "../lib/pagination.ts";
+import { listChargeAttemptsPage, listDueMandatesPage } from "../lib/pagination.ts";
 import type { TokenMetadataService } from "../lib/tokens.ts";
 import {
   decodeSortCursor,
+  encodeChargeCursor,
   encodeCursor,
   encodeSortCursor,
   limitOf,
+  nextCursorOf,
   tokenFields,
+  withPagination,
 } from "./helpers.ts";
 import { sendApiError } from "./errors.ts";
 import {
   addressSchema,
+  chargeCursorSchema,
   cursorSchema,
   dateBoundSchema,
   idSchema,
@@ -33,8 +36,8 @@ import {
   queryOnly,
   validate,
 } from "./validate.ts";
-import { z } from "zod";
 import type {
+  BatchMandatesResponse,
   ChargeAttemptPage,
   ChargePage,
   DueMandateRow,
@@ -45,17 +48,22 @@ import type {
 /** Upper bound on ids in one batch request. */
 const MAX_IDS = 100;
 
-const INVALID_CURSOR = "must be a cursor returned by the API";
+/** Upper bound on ids in one `POST /mandates/batch` request. */
+const MAX_BATCH_IDS = 50;
 
-/** Cursor for a mandate's charges: the last row's (ledger, tx_hash). */
-const chargeCursorSchema = z.string().transform((value, ctx) => {
-  const d = decodeSortCursor(value);
-  if (!d || !Number.isSafeInteger(d.ledger) || typeof d.tx_hash !== "string") {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, message: INVALID_CURSOR });
-    return z.NEVER;
-  }
-  return { ledger: d.ledger as number, tx_hash: d.tx_hash };
-});
+/** A mandate id in a batch body: a positive integer string or number. */
+const batchIdSchema = z
+  .union([
+    z.string().regex(/^\d+$/, "must be a positive integer"),
+    z.number().int("must be a positive integer"),
+  ])
+  .transform(Number)
+  .refine(
+    (value) => Number.isSafeInteger(value) && value > 0,
+    "must be a positive integer",
+  );
+
+const INVALID_CURSOR = "must be a cursor returned by the API";
 
 /** Cursor for the due list: the last row's (next_charge, id). */
 const dueCursorSchema = z.string().transform((value, ctx) => {
@@ -89,7 +97,7 @@ function parseIds(raw: unknown): { ids: number[]; tooMany: boolean } | null {
 export function mandatesRouter(db: Storage, tokens: TokenMetadataService): Router {
   const r = Router();
 
-  r.get("/mandates", queryOnly("ids", "subscriber", "merchant", "status", "cursor", "limit"), async (req, res) => {
+  r.get("/mandates", queryOnly("ids", "subscriber", "merchant", "status", "cursor", "limit"), withPagination(async (req, res, paging) => {
     const { ids } = req.query;
     let parsedIds: number[] | undefined;
     if (ids !== undefined) {
@@ -128,24 +136,13 @@ export function mandatesRouter(db: Storage, tokens: TokenMetadataService): Route
       present(req.query.status),
     );
     if (!status.ok) return;
-    const cursor = validate(
-      req,
-      res,
-      "cursor",
-      cursorSchema.optional(),
-      present(req.query.cursor),
-    );
-    if (!cursor.ok) return;
-    const limit = validate(req, res, "limit", limitSchema.optional(), present(req.query.limit));
-    if (!limit.ok) return;
-
     const page = await listMandates(db, {
       ids: parsedIds,
       subscriber: subscriber.value,
       merchant: merchant.value,
       status: status.value,
-      cursor: cursor.value,
-      limit: limitOf(limit.value),
+      cursor: paging.cursor,
+      limit: paging.limit,
     });
     // A mandate carries no token of its own; it inherits its plan's, batched
     // into one read per page (see lib/queries.ts).
@@ -158,8 +155,120 @@ export function mandatesRouter(db: Storage, tokens: TokenMetadataService): Route
     );
     const body: MandatePage = {
       mandates,
-      nextCursor: page.nextCursorId === null ? null : encodeCursor(page.nextCursorId),
+      nextCursor: nextCursorOf(page.nextCursorId),
     };
+    res.json(body);
+  }));
+
+  /**
+   * `POST /mandates/batch`: look up up to 50 mandates in one request.
+   *
+   * The body is `{ "ids": ["1", "2"] }`. The answer maps each found id to
+   * its mandate object and each missing id to a per-id error, so one unknown
+   * id never fails the whole batch. More than 50 ids is a `400 too_many_ids`.
+   */
+  r.post("/mandates/batch", async (req, res) => {
+    const rawIds = (req.body as { ids?: unknown } | undefined)?.ids;
+    if (Array.isArray(rawIds) && rawIds.length > MAX_BATCH_IDS) {
+      sendApiError(
+        res,
+        req,
+        400,
+        "too_many_ids",
+        "The `ids` field accepts at most 50 mandate ids.",
+      );
+      return;
+    }
+    const parsed = z
+      .object({ ids: z.array(batchIdSchema) })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      const details = parsed.error.issues.map((issue) => ({
+        path: "ids",
+        message: issue.message,
+      }));
+      sendApiError(res, req, 400, "invalid_ids", undefined, details);
+      return;
+    }
+    const ids = [...new Set(parsed.data.ids)];
+    const rows = await getMandatesByIds(db, ids);
+    const planTokens = await planTokensByIds(db, rows.map((row) => row.plan_id));
+    const enriched = await Promise.all(
+      rows.map(async (row) => ({
+        ...row,
+        ...(await tokenFields(tokens, planTokens.get(row.plan_id))),
+      })),
+    );
+    const found = new Map(enriched.map((row) => [row.id, row]));
+    const body: BatchMandatesResponse = { mandates: {}, errors: {} };
+    for (const id of ids) {
+      const key = String(id);
+      const mandate = found.get(id);
+      if (mandate) {
+        body.mandates[key] = mandate;
+      } else {
+        body.errors[key] = {
+          code: "mandate_not_found",
+          message: "No mandate exists with that id.",
+        };
+      }
+    }
+    res.json(body);
+  });
+
+  /**
+   * `POST /mandates/batch`: look up up to 50 mandates in one request.
+   *
+   * The body is `{ "ids": ["1", "2"] }`. The answer maps each found id to
+   * its mandate object and each missing id to a per-id error, so one unknown
+   * id never fails the whole batch. More than 50 ids is a `400 too_many_ids`.
+   */
+  r.post("/mandates/batch", async (req, res) => {
+    const rawIds = (req.body as { ids?: unknown } | undefined)?.ids;
+    if (Array.isArray(rawIds) && rawIds.length > MAX_BATCH_IDS) {
+      sendApiError(
+        res,
+        req,
+        400,
+        "too_many_ids",
+        "The `ids` field accepts at most 50 mandate ids.",
+      );
+      return;
+    }
+    const parsed = z
+      .object({ ids: z.array(batchIdSchema) })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      const details = parsed.error.issues.map((issue) => ({
+        path: "ids",
+        message: issue.message,
+      }));
+      sendApiError(res, req, 400, "invalid_ids", undefined, details);
+      return;
+    }
+    const ids = [...new Set(parsed.data.ids)];
+    const rows = await getMandatesByIds(db, ids);
+    const planTokens = await planTokensByIds(db, rows.map((row) => row.plan_id));
+    const enriched = await Promise.all(
+      rows.map(async (row) => ({
+        ...row,
+        ...(await tokenFields(tokens, planTokens.get(row.plan_id))),
+      })),
+    );
+    const found = new Map(enriched.map((row) => [row.id, row]));
+    const body: BatchMandatesResponse = { mandates: {}, errors: {} };
+    for (const id of ids) {
+      const key = String(id);
+      const mandate = found.get(id);
+      if (mandate) {
+        body.mandates[key] = mandate;
+      } else {
+        body.errors[key] = {
+          code: "mandate_not_found",
+          message: "No mandate exists with that id.",
+        };
+      }
+    }
     res.json(body);
   });
 
@@ -198,13 +307,7 @@ export function mandatesRouter(db: Storage, tokens: TokenMetadataService): Route
     if (!id.ok) return;
     const limit = validate(req, res, "limit", limitSchema.optional(), present(req.query.limit));
     if (!limit.ok) return;
-    const cursor = validate(
-      req,
-      res,
-      "cursor",
-      chargeCursorSchema.optional(),
-      present(req.query.cursor),
-    );
+    const cursor = validate(req, res, "cursor", chargeCursorSchema.optional(), present(req.query.cursor));
     if (!cursor.ok) return;
     const from = validate(
       req,
@@ -227,7 +330,7 @@ export function mandatesRouter(db: Storage, tokens: TokenMetadataService): Route
       sendApiError(res, req, 404, "mandate_not_found");
       return;
     }
-    const page = await listMandateChargesPage(
+    const page = await listMandateChargePage(
       db,
       id.value,
       limitOf(limit.value),
@@ -236,8 +339,8 @@ export function mandatesRouter(db: Storage, tokens: TokenMetadataService): Route
       cursor.value,
     );
     const body: ChargePage = {
-      charges: page.rows,
-      nextCursor: page.nextCursor === null ? null : encodeSortCursor(page.nextCursor),
+      charges: page.charges,
+      nextCursor: page.nextCursor === null ? null : encodeChargeCursor(page.nextCursor),
     };
     res.json(body);
   });

@@ -43,6 +43,13 @@ ALTER TABLE plans ADD COLUMN IF NOT EXISTS created_at BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE plans ADD COLUMN IF NOT EXISTS updated_at BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE plans ADD COLUMN IF NOT EXISTS deleted_at BIGINT NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS plans_merchant ON plans(merchant);
+CREATE INDEX IF NOT EXISTS plans_name_lower ON plans(LOWER(name) text_pattern_ops);
+CREATE TABLE IF NOT EXISTS plan_views (
+  plan_id BIGINT NOT NULL,
+  minute BIGINT NOT NULL,
+  views BIGINT NOT NULL DEFAULT 0,
+  PRIMARY KEY (plan_id, minute)
+);
 CREATE TABLE IF NOT EXISTS mandates (
   id BIGINT PRIMARY KEY,
   subscriber TEXT NOT NULL,
@@ -249,8 +256,14 @@ CREATE TABLE IF NOT EXISTS webhook_attempts (
   http_status INTEGER,
   error TEXT,
   next_retry_at BIGINT,
-  attempted_at BIGINT NOT NULL
+  attempted_at BIGINT NOT NULL,
+  request_body_hash TEXT,
+  response_body_snippet TEXT,
+  latency_ms INTEGER
 );
+ALTER TABLE webhook_attempts ADD COLUMN IF NOT EXISTS request_body_hash TEXT;
+ALTER TABLE webhook_attempts ADD COLUMN IF NOT EXISTS response_body_snippet TEXT;
+ALTER TABLE webhook_attempts ADD COLUMN IF NOT EXISTS latency_ms INTEGER;
 CREATE INDEX IF NOT EXISTS webhook_attempts_webhook ON webhook_attempts(webhook_id, id);
 
 -- One row per keeper charge attempt (#144): when it ran, how it ended

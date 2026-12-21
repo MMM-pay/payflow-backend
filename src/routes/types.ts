@@ -204,6 +204,13 @@ export interface PlanStatsResponse {
   medianLtv: string;
 }
 
+export interface PlanFunnelResponse {
+  views: number;
+  subscribes: number;
+  /** Subscriptions divided by views; zero when no views were recorded. */
+  conversion_rate: number;
+}
+
 /** One keeper attempt to charge a mandate. */
 export interface ChargeAttemptRow {
   id: number;
@@ -240,8 +247,32 @@ export interface MandatePage {
   nextCursor: string | null;
 }
 
+/** A per-id error in a batch mandate lookup. */
+export interface BatchMandateError {
+  /** Stable error code; `mandate_not_found` when no mandate has that id. */
+  code: string;
+  message: string;
+}
+
+/**
+ * `POST /api/mandates/batch`: a map of id -> mandate object for the ids that
+ * exist, plus an error object per id that does not. Keys are the decimal id
+ * strings.
+ */
+export interface BatchMandatesResponse {
+  mandates: Record<string, MandateRow>;
+  errors: Record<string, BatchMandateError>;
+}
+
+export interface ChargeHistoryRow extends ChargeRow {
+  /** What the subscriber paid: `amount + fee`, token's smallest unit. */
+  gross_amount: string;
+  /** What the merchant kept: the charge `amount`, token's smallest unit. */
+  net_amount: string;
+}
+
 export interface ChargePage {
-  charges: ChargeRow[];
+  charges: ChargeHistoryRow[];
   /** Opaque cursor to fetch the page after this one; null on the final page. */
   nextCursor: string | null;
 }
@@ -416,6 +447,20 @@ export interface MerchantSummary {
   /** String ARR: active mandates normalised to a 365-day year. */
   arr: string;
   tokens: TokenRevenue[];
+}
+
+export interface MerchantAnalyticsResponse {
+  merchant: string;
+  avg_mandate_tenure_days: {
+    median: number;
+    p90: number;
+  };
+  /** Median subscriber lifetime value, in the token's smallest unit. */
+  ltv_p50: string;
+  /** Nearest-rank 90th percentile lifetime value, in the token's smallest unit. */
+  ltv_p90: string;
+  /** Cancellations in the last 30 days divided by the current active mandate count. */
+  churn_rate_30d: number;
 }
 
 export interface ForecastResponse {
@@ -674,11 +719,19 @@ export interface WebhookDelivery {
   nextRetryAt: number | null;
   /** Unix seconds. */
   attemptedAt: number;
+  /** SHA-256 of the exact JSON request body, or null for attempts predating this field. */
+  requestBodyHash: string | null;
+  /** At most 512 bytes of the endpoint's response body; null if no response arrived. */
+  responseBodySnippet: string | null;
+  /** Round-trip time in milliseconds, or null for attempts predating this field. */
+  latencyMs: number | null;
 }
 
 export interface WebhookDeliveriesResponse {
   webhookId: number;
   deliveries: WebhookDelivery[];
+  /** Opaque cursor to fetch the next page; null on the final page. */
+  nextCursor: string | null;
 }
 
 /** `GET /api/auth`: a SEP-10 challenge transaction for the client to sign. */

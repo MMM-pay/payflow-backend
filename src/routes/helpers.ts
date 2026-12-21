@@ -1,6 +1,8 @@
 /** Shared helpers for the per-resource routers. */
+import type { Request, RequestHandler, Response } from "express";
 import type { TokenMetadataService } from "../lib/tokens.ts";
 import type { TokenFields } from "./types.ts";
+import { cursorSchema, limitSchema, present, validate } from "./validate.ts";
 
 /** Upper bound on `limit` so one query cannot drag the synchronous SQLite. */
 export const MAX_LIMIT = 200;
@@ -51,7 +53,7 @@ export function encodeCursor(id: number): string {
  * Encode a multi-column keyset cursor as base64url JSON. Opaque to clients;
  * the values are the sort key of the last row on the page.
  */
-export function encodeSortCursor(key: Record<string, string | number>): string {
+export function encodeSortCursor(key: object): string {
   return Buffer.from(JSON.stringify(key), "utf8").toString("base64url");
 }
 
@@ -82,4 +84,44 @@ export function decodeCursor(raw: string): number | null {
     // Not a cursor we issued.
   }
   return null;
+}
+
+/** Encode a charge-history cursor: the (ledger, tx_hash) keyset position. */
+export function encodeChargeCursor(cursor: { ledger: number; txHash: string }): string {
+  return Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url");
+}
+
+/** The paging parameters of a list request, validated and resolved. */
+export interface PageParams {
+  /** Primary key of the last row of the previous page; absent on the first page. */
+  cursor: number | undefined;
+  /** Rows to return, defaulted and capped by limitOf. */
+  limit: number;
+}
+
+/**
+ * The nextCursor of a list response: the opaque cursor for the key a page
+ * query reported, or null on the final page.
+ */
+export function nextCursorOf(nextCursorId: number | null): string | null {
+  return nextCursorId === null ? null : encodeCursor(nextCursorId);
+}
+
+/**
+ * Wrap a cursor-paginated list handler. The wrapper validates the cursor and
+ * limit query parameters (answering 400 invalid_request itself when either is
+ * wrong) and hands the handler the resolved { cursor, limit }, so a list route
+ * does not repeat the parsing. The route still has to allow both names in its
+ * queryOnly guard.
+ */
+export function withPagination(
+  handler: (req: Request, res: Response, page: PageParams) => void | Promise<void>,
+): RequestHandler {
+  return (req, res) => {
+    const cursor = validate(req, res, "cursor", cursorSchema.optional(), present(req.query.cursor));
+    if (!cursor.ok) return;
+    const limit = validate(req, res, "limit", limitSchema.optional(), present(req.query.limit));
+    if (!limit.ok) return;
+    return handler(req, res, { cursor: cursor.value, limit: limitOf(limit.value) });
+  };
 }

@@ -13,6 +13,7 @@
  * ```
  */
 import type {
+  BatchMandatesResponse,
   AuthTokenResponse,
   ChargeAttemptPage,
   ChargePage,
@@ -23,6 +24,7 @@ import type {
   KeeperHistoryResponse,
   MandatePage,
   MandateRow,
+  MerchantAnalyticsResponse,
   MerchantChurnResponse,
   MerchantNotificationPreferences,
   MerchantRevenueResponse,
@@ -30,6 +32,7 @@ import type {
   MerchantSummary,
   NotificationEvent,
   PlanPage,
+  PlanFunnelResponse,
   PlanRow,
   PlanStatsResponse,
   ProtocolResponse,
@@ -49,11 +52,14 @@ import type {
 // src/routes/types.ts serves the handlers, this client and every consumer.
 export type {
   ApiErrorResponse,
+  BatchMandateError,
+  BatchMandatesResponse,
   AuthTokenResponse,
   ApiKeyCreateResponse,
   ApiKeyListResponse,
   ChargeAttemptPage,
   ChargeAttemptRow,
+  ChargeHistoryRow,
   ChargePage,
   ChargeRow,
   ChurnBucket,
@@ -68,6 +74,7 @@ export type {
   MandatePage,
   MandateRow,
   MerchantApiKey,
+  MerchantAnalyticsResponse,
   MerchantChurnResponse,
   MerchantNotificationPreferences,
   MerchantRevenueResponse,
@@ -76,6 +83,7 @@ export type {
   MerchantSummary,
   NotificationEvent,
   PlanPage,
+  PlanFunnelResponse,
   PlanRow,
   PlanStatsResponse,
   ProtocolFeeChange,
@@ -109,6 +117,14 @@ const API_PATH = "/api/v1";
 
 export interface PlansQuery {
   merchant?: string;
+  /** Case-insensitive substring match on the plan name. */
+  q?: string;
+  /** Case-insensitive name-prefix match for discovery search (#225). */
+  name_prefix?: string;
+  /** Only plans with this active status: `true` for open plans, `false` for deactivated ones. */
+  active?: boolean;
+  /** Only plans for this token: `native` or a contract address. */
+  token?: string;
   /** Opaque cursor from a previous page; fetch the page after it. */
   cursor?: string;
   limit?: number;
@@ -131,7 +147,16 @@ export interface PageQuery {
   limit?: number;
 }
 
+export interface PlanFunnelQuery {
+  /** Inclusive start of the window in Unix seconds. */
+  from?: number;
+  /** Exclusive end of the window in Unix seconds. */
+  to?: number;
+}
+
 export interface ChargesQuery extends PageQuery {
+  /** Opaque cursor from a previous page; fetch the page after it. */
+  cursor?: string;
   /** Start of the range, inclusive: unix seconds or an ISO 8601 date. */
   from?: number | string;
   /** End of the range, inclusive: unix seconds or an ISO 8601 date. */
@@ -202,7 +227,7 @@ export class PayflowApiError extends Error {
   }
 }
 
-/** Small typed wrapper over the Payflow REST API. Read-only endpoints. */
+/** Typed wrapper over the Payflow REST API. */
 export class PayflowClient {
   private readonly baseUrl: string;
   private readonly fetchImpl: typeof globalThis.fetch;
@@ -238,6 +263,27 @@ export class PayflowClient {
     return body as T;
   }
 
+  private async post<T>(path: string, payload: unknown): Promise<T> {
+    const res = await this.fetchImpl(this.baseUrl + path, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const text = await res.text();
+    let body: unknown = null;
+    if (text) {
+      try {
+        body = JSON.parse(text) as unknown;
+      } catch {
+        body = text;
+      }
+    }
+    if (!res.ok) {
+      throw new PayflowApiError(res.status, body);
+    }
+    return body as T;
+  }
+
   private put<T>(path: string, body: unknown): Promise<T> {
     return this.request<T>(new URL(this.baseUrl + path), {
       method: "PUT",
@@ -262,8 +308,26 @@ export class PayflowClient {
     return this.get<PlanStatsResponse>(`${API_PATH}/plans/${id}/stats`);
   }
 
+  planFunnel(
+    id: number,
+    query: PlanFunnelQuery = {},
+  ): Promise<PlanFunnelResponse> {
+    return this.get<PlanFunnelResponse>(`${API_PATH}/plans/${id}/funnel`, query);
+  }
+
+  recordPlanView(id: number): Promise<void> {
+    return this.request<void>(new URL(`${API_PATH}/plans/${id}/views`, this.baseUrl), {
+      method: "POST",
+    });
+  }
+
   mandates(query: MandatesQuery = {}): Promise<MandatePage> {
     return this.get<MandatePage>(`${API_PATH}/mandates`, query);
+  }
+
+  /** Look up up to 50 mandates in one request; missing ids carry a per-id error. */
+  batchMandates(ids: (number | string)[]): Promise<BatchMandatesResponse> {
+    return this.post<BatchMandatesResponse>("/api/mandates/batch", { ids });
   }
 
   mandate(id: number): Promise<MandateRow> {
@@ -290,6 +354,12 @@ export class PayflowClient {
 
   merchantSummary(address: string): Promise<MerchantSummary> {
     return this.get<MerchantSummary>(`${API_PATH}/merchants/${encodeURIComponent(address)}/summary`);
+  }
+
+  merchantAnalytics(address: string): Promise<MerchantAnalyticsResponse> {
+    return this.get<MerchantAnalyticsResponse>(
+      `${API_PATH}/merchants/${encodeURIComponent(address)}/analytics`,
+    );
   }
 
   /** Read notification preferences using the merchant's signed GET proof. */
@@ -432,7 +502,7 @@ export class PayflowClient {
     return this.request<WebhookRegistration>(new URL(`${API_PATH}/webhooks`, this.baseUrl), {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ merchant, url, secret, ...proof }),
+      body: JSON.stringify({ ...proof, merchant, url, secret }),
     });
   }
 
@@ -440,7 +510,7 @@ export class PayflowClient {
   listWebhooks(merchant: string, proof: WebhookProof): Promise<WebhookListResponse> {
     return this.get<WebhookListResponse>(
       `${API_PATH}/webhooks`,
-      { merchant, ...proof },
+      { ...proof, merchant },
     );
   }
 
@@ -472,18 +542,48 @@ export class PayflowClient {
   }
 
   /** List a webhook's last 100 delivery attempts, newest first. */
-  listWebhookDeliveries(id: number, proof: WebhookProof): Promise<WebhookDeliveriesResponse> {
+  listWebhookDeliveries(
+    id: number,
+    proof: WebhookProof,
+    page: WebhookDeliveryPage = {},
+  ): Promise<WebhookDeliveriesResponse> {
     return this.get<WebhookDeliveriesResponse>(
       `${API_PATH}/webhooks/${id}/deliveries`,
-      { ...proof },
+      { ...proof, ...page },
+    );
+  }
+
+  /** Immediately redeliver one of the webhook's recorded deliveries. */
+  redeliverWebhookDelivery(
+    id: number,
+    deliveryId: number,
+    proof: WebhookProof,
+  ): Promise<WebhookTestResult> {
+    return this.request<WebhookTestResult>(
+      new URL(`${API_PATH}/webhooks/${id}/deliveries/${deliveryId}/redeliver`, this.baseUrl),
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(proof),
+      },
     );
   }
 }
 
 /** Proof of control of a merchant address for webhook management endpoints. */
 export interface WebhookProof {
+  /** Merchant address for signed requests; may be omitted with a SEP-10 bearer token. */
+  merchant?: string;
   /** Unix seconds, within ten minutes of the API's clock. */
   timestamp: number;
   /** Base64 ed25519 signature of the endpoint's documented message. */
   signature: string;
+}
+
+/** Keyset pagination for webhook delivery history. */
+export interface WebhookDeliveryPage {
+  /** Opaque nextCursor returned by the previous page. */
+  cursor?: string;
+  /** Number of attempts to return (maximum 100). */
+  limit?: number;
 }

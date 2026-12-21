@@ -189,6 +189,7 @@ written through the same code, so it cannot drift from what the service does.
 | `due` | The mandates that are due for charging, each with the `funded` flag the last indexed vault balance gives |
 | `charge <id>` | Trigger a charge for one mandate, through the keeper |
 | `reindex` | Rebuild the projection from a ledger |
+| `export --merchant <address>` | One merchant's profile, plans, mandates, charges and churn log as a single JSON document on stdout, streamed in pages; carries `schema` and `schemaVersion` |
 
 Every command has its own help:
 
@@ -555,11 +556,12 @@ pass history, and only public keys are ever logged.
 
 ## API
 
-Base path `/api/v1`. `/api` answers the same routes as an alias, so a client
-written before versioning keeps working, and a breaking change lands in
-`/api/v2` instead of altering the versioned surface underneath an existing
-client. All amounts are strings in the token's smallest unit (stroops for XLM)
-to avoid JavaScript float precision loss.
+The API is served under `/api/v1` and `/api/v2`; both currently return the same
+response shapes from shared handlers. `/api` remains an alias for v1, so
+existing clients keep working while future breaking changes can be isolated
+to v2. The v2 OpenAPI document is at `/api/v2/openapi.yaml` (also
+`/v2/openapi.yaml`). All amounts are strings in the token's smallest unit
+(stroops for XLM) to avoid JavaScript float precision loss.
 
 `/health` is a **liveness** probe and always answers 200, so a slow backfill
 does not get the service restarted. `/ready` is a **readiness** probe: it
@@ -584,8 +586,11 @@ unversioned `/api/<network>/...` paths remain as aliases.
 | `GET` | `/api/plans?merchant=&limit=&sort=` | Published plans, each with its merchant's self-declared `merchantName` and distinct `activeSubscribers`; `sort=subscribers` ranks them by that maintained count (ties by plan id) |
 | `GET` | `/api/plans/:id` | One plan |
 | `GET` | `/api/plans/:id/stats` | Per-plan statistics: active and total mandates, cancellations, total collected, average charges per mandate, average and median lifetime value per subscriber net of fee |
-| `GET` | `/api/mandates?ids=&subscriber=&merchant=&status=` | Mandates |
+| `POST` | `/api/plans/:id/views` | Record a page view in a per-plan minute bucket |
+| `GET` | `/api/plans/:id/funnel?from=&to=` | Views, indexed subscriptions and conversion ratio for a Unix-seconds window (defaults to the previous 30 days) |
+| `GET` | `/api/mandates?ids=&subscriber=&merchant=&status=&cursor=&limit=` | Mandates, newest first; `subscriber` is served by an index, and adding `merchant` scopes a subscriber's mandates to one merchant |
 | `GET` | `/api/mandates/:id` | One mandate |
+| `POST` | `/api/mandates/batch` | Look up up to 50 mandate ids in one request; returns found mandates and per-id errors, keyed by id |
 | `GET` | `/api/mandates/:id/charges?from=&to=` | Settlement history, optionally bounded by ledger close time |
 | `GET` | `/api/mandates/:id/attempts?limit=` | The keeper's charge attempts over the last 90 days, newest first: result (`settled`, `failed`, `skipped`), error code, tx hash, vault shortfall, failure streak and next retry |
 | `GET` | `/api/stream?merchant=&subscriber=` | Server-sent `charged`, `subscribed`, `cancelled` and `mandate_ended` events (25-second heartbeat) |
@@ -593,7 +598,8 @@ unversioned `/api/<network>/...` paths remain as aliases.
 | `GET` / `PUT` | `/api/merchants/:address/notification-preferences` | Read or set the webhook events enabled for a merchant (`charged`, `charge.failing`, `charge.recovered`); signed merchant proof or SEP-10 bearer token required |
 | `POST` | `/api/webhooks/:id/rotate` | Replace a webhook's signing secret; both secrets sign during the overlap |
 | `POST` | `/api/webhooks/:id/test` | Send a signed `ping` through the normal delivery path; returns status code and latency |
-| `GET` | `/api/webhooks/:id/deliveries` | The webhook's last 100 delivery attempts: event, status code, error, attempt, next retry |
+| `GET` | `/api/webhooks/:id/deliveries?cursor=&limit=` | Paginated history of the webhook's last 100 attempts, including request hash, response snippet and latency |
+| `POST` | `/api/webhooks/:id/deliveries/:deliveryId/redeliver` | Immediately retry a recorded delivery |
 | `GET` / `POST` | `/api/auth` | SEP-10 challenge, and a JWT for a signed challenge (only when `SEP10_SIGNING_KEY` is set) |
 | `GET` | `/api/vault/:address` | Latest balance per token |
 | `GET` | `/api/vault/:address/events?limit=` | Vault deposit, withdrawal and debit history, newest first |
@@ -602,6 +608,7 @@ unversioned `/api/<network>/...` paths remain as aliases.
 | `GET` | `/api/keeper` | Last 20 keeper passes, failures, skipped mandates and mandate backoff (only when enabled) |
 | `GET` | `/api/due` | Mandates chargeable right now, each with a `funded` flag |
 | `GET` | `/api/merchants/:address/summary` | Active mandates, revenue, MRR and ARR |
+| `GET` | `/api/merchants/:address/analytics` | Median/p90 mandate tenure, subscriber LTV p50/p90, and 30-day cancellation ratio |
 | `GET` | `/api/merchants/:address/profile` | The merchant's **self-declared** display name and URL, from the plan registry's `set_profile`; not verified by the contract or this API |
 | `GET` | `/api/merchants/:address/unpaid?limit=` | Due mandates the last known vault balance cannot cover (`/api/due`'s `funded: false`), with the shortfall and time overdue, longest overdue first |
 | `GET` | `/api/merchants/:address/subscribers?limit=` | The merchant's distinct subscribers, grouped by lifetime value, each with `ltv` net of fee |
@@ -628,6 +635,16 @@ PUT message is
 mandate ids (`?ids=1,2,3`). Ids that do not exist are omitted; more than 100
 ids returns `400` with `error.code = "too_many_ids"` and a non-numeric id
 returns `400` with `error.code = "invalid_ids"`.
+
+`POST /api/mandates/batch` looks up up to 50 mandate ids in one request. The
+body is `{ "ids": ["1", "2"] }` (positive integer strings or integers); the
+response is `{ "mandates": { "1": { ... } }, "errors": { "999": { "code":
+"mandate_not_found", "message": "..." } } }`, keyed by decimal id. Repeated
+ids are de-duped. More than 50 ids returns `400` with `error.code =
+"too_many_ids"`; a malformed body or id returns `400` with `error.code =
+"invalid_ids"`. Like `/api/mandates`, it is a public read endpoint and needs no
+credentials. It is also served under `/api/v1/mandates/batch` and
+`/api/<network>/mandates/batch`.
 
 `/api/mandates/:id/charges` accepts `from` and `to`, either as unix seconds or
 as an ISO 8601 date/date-time (`2026-10-01` covers that whole UTC day). Both
@@ -1021,10 +1038,18 @@ headers, same signatures, same retries — and answers with the attempt's
 
 `GET /api/webhooks/:id/deliveries` (signed over
 `payflow-webhook-deliveries:v1:<merchant>:<id>:<timestamp>`, as query
-parameters) lists the webhook's last 100 delivery attempts, newest first: a
-delivery that failed and was retried shows each attempt, with its status code,
-error and the retry it scheduled. Older attempts are pruned as new ones are
-written.
+parameters) lists the webhook's last 100 delivery attempts, newest first. It
+uses `limit` (default 100, maximum 100) and the opaque `nextCursor` as `cursor`
+to fetch subsequent pages. A delivery that failed and was retried shows each
+attempt, including its status code, error, scheduled retry, SHA-256 hash of the
+exact request body, response-body snippet (at most 512 bytes), and latency in
+milliseconds. Older attempts are pruned as new ones are written.
+
+`POST /api/webhooks/:id/deliveries/:deliveryId/redeliver` (signed over
+`payflow-webhook-redeliver:v1:<merchant>:<id>:<deliveryId>:<timestamp>`)
+immediately retries that delivery using the original payload and idempotency
+key, and returns the same status, status code, latency, error and retry fields
+as the test-event endpoint. A deleted webhook cannot be redelivered.
 
 #### SEP-10 sign-in
 
@@ -1048,9 +1073,10 @@ the server's public key as `SIGNING_KEY` and the endpoint as
 | `plan_gone` | 410 | `GET /api/plans/:id` or `GET /api/plans/:id/stats` for a plan that was deactivated; a plan that never existed is `plan_not_found` (404). Plans in lists carry `open`, false once closed to new subscribers |
 | `mandate_not_found` | 404 | `GET /api/mandates/:id` or `GET /api/mandates/:id/charges` with no such mandate |
 | `profile_not_found` | 404 | `GET /api/merchants/:address/profile` for a merchant that has not set a profile |
-| `invalid_ids` | 400 | `?ids=` contains a non-positive-integer token |
-| `too_many_ids` | 400 | `?ids=` lists more than 100 ids |
+| `invalid_ids` | 400 | `?ids=` contains a non-positive-integer token, or a `POST /api/mandates/batch` body is malformed |
+| `too_many_ids` | 400 | `?ids=` lists more than 100 ids, or a `POST /api/mandates/batch` body lists more than 50 ids |
 | `invalid_request` | 400 | A query or path parameter is not valid; `error.details` says which |
+| `conflict` | 409 | A webhook delivery is already being redelivered |
 | `payload_too_large` | 413 | A JSON or SEP-10 form request body exceeds the 64 KB limit |
 | `invalid_token_id` | 400 | `GET /api/tokens/:id` with a malformed contract id |
 | `token_metadata_unavailable` | 502 | `GET /api/tokens/:id` while the token contract cannot be read |

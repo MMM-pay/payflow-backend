@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { test, describe, before, after } from "node:test";
 import type { Server } from "node:http";
 import { Keypair } from "@stellar/stellar-sdk";
@@ -49,7 +49,7 @@ describe("webhook management", () => {
   /** Every POST the dispatcher made. */
   const calls: Array<{ url: string; headers: Record<string, string>; body: string }> = [];
   /** Per-URL scripted answers, consumed in order; then 200. "throw" is a network error. */
-  const script = new Map<string, Array<number | "throw">>();
+  const script = new Map<string, Array<number | "throw" | { status: number; body: string }>>();
   const lookupImpl = async (hostname: string) => [{
     address: hostname === "private.example" ? "10.0.0.8" : "93.184.216.34",
     family: 4 as const,
@@ -62,7 +62,8 @@ describe("webhook management", () => {
     calls.push({ url, headers, body: String(init?.body ?? "") });
     const next = script.get(url)?.shift() ?? 200;
     if (next === "throw") throw new Error("connect ECONNREFUSED");
-    return { status: next, ok: next >= 200 && next < 300, text: async () => "" } as unknown as Response;
+    const status = typeof next === "number" ? next : next.status;
+    return new Response(typeof next === "number" ? "" : next.body, { status });
   };
   const dispatcher = new WebhookDispatcher({
     db,
@@ -102,10 +103,26 @@ describe("webhook management", () => {
     fetch(`${base}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
   const rotate = (id: number, key?: Keypair) => post(`/api/webhooks/${id}/rotate`, proof("payflow-webhook-rotate:v1", id, key));
   const ping = (id: number, key?: Keypair) => post(`/api/webhooks/${id}/test`, proof("payflow-webhook-test:v1", id, key));
-  const history = (id: number, key?: Keypair) =>
-    fetch(`${base}/api/webhooks/${id}/deliveries?${new URLSearchParams(
-      Object.entries(proof("payflow-webhook-deliveries:v1", id, key)).map(([k, v]) => [k, String(v)]),
+  const history = (id: number, key?: Keypair, options: { limit?: number; cursor?: string } = {}) => {
+    const params = {
+      ...proof("payflow-webhook-deliveries:v1", id, key),
+      ...options,
+    };
+    return fetch(`${base}/api/webhooks/${id}/deliveries?${new URLSearchParams(
+      Object.entries(params).map(([k, v]) => [k, String(v)]),
     )}`);
+  };
+  const redeliver = (webhookId: number, deliveryId: number, key: Keypair = merchantKey) => {
+    const timestamp = nowSec();
+    const signature = Buffer.from(key.sign(Buffer.from(
+      `payflow-webhook-redeliver:v1:${key.publicKey()}:${webhookId}:${deliveryId}:${timestamp}`,
+    ))).toString("base64");
+    return post(`/api/webhooks/${webhookId}/deliveries/${deliveryId}/redeliver`, {
+      merchant: key.publicKey(),
+      timestamp,
+      signature,
+    });
+  };
   const charge = (mandateId: bigint, tx: string): void => {
     ix.apply({
       name: "charged",
@@ -329,11 +346,25 @@ describe("webhook management", () => {
       assert.equal(res.headers.get("cache-control"), "no-store");
       const body = (await res.json()) as WebhookDeliveriesResponse;
       assert.equal(body.webhookId, hook.id);
+      assert.equal(body.nextCursor, null);
       const [succeeded, failed, ...rest] = body.deliveries;
       assert.equal(rest.length, 0);
       assert.deepEqual(
         { ...succeeded, id: 0, attemptedAt: 0 },
-        { id: 0, deliveryId: pending.id,         eventId: "charge:tx-flaky:3", attempt: 2, status: "delivered", statusCode: 200, error: null, nextRetryAt: null, attemptedAt: 0 },
+        {
+          id: 0,
+          deliveryId: pending.id,
+          eventId: "charge:tx-flaky:3",
+          attempt: 2,
+          status: "delivered",
+          statusCode: 200,
+          error: null,
+          nextRetryAt: null,
+          attemptedAt: 0,
+          requestBodyHash: createHash("sha256").update(calls.find((c) => c.url === "https://m.example/flaky")!.body).digest("hex"),
+          responseBodySnippet: "",
+          latencyMs: succeeded!.latencyMs,
+        },
       );
       assert.equal(failed!.deliveryId, pending.id);
       assert.equal(failed!.attempt, 1);
@@ -352,10 +383,62 @@ describe("webhook management", () => {
 
       const rows = (db.prepare("SELECT COUNT(*) AS n FROM webhook_attempts WHERE webhook_id = ?").get(busy.id) as { n: number }).n;
       assert.equal(rows, 100, "older rows are pruned from the table, not just hidden");
-      const kept = (await dispatcher.history(merchant, busy.id))!;
-      assert.equal(kept.length, 100);
-      assert.deepEqual(kept.map((d) => d.deliveryId), deliveryIds.slice(5).reverse(), "the newest 100, newest first");
-      assert.equal((await dispatcher.history(merchant, quiet.id))!.length, 1, "another webhook's history is untouched");
+      const kept = (await dispatcher.history(merchant, busy.id, { limit: 100 }))!;
+      assert.equal(kept.deliveries.length, 100);
+      assert.deepEqual(kept.deliveries.map((d) => d.deliveryId), deliveryIds.slice(5).reverse(), "the newest 100, newest first");
+      assert.equal((await dispatcher.history(merchant, quiet.id, { limit: 100 }))!.deliveries.length, 1, "another webhook's history is untouched");
+    });
+
+    test("paginates history and manually redelivers with the original payload and key", async () => {
+      const hook = await dispatcher.register(merchant, "https://m.example/redeliver", "redeliver-secret");
+      script.set("https://m.example/redeliver", [
+        { status: 200, body: "a".repeat(600) },
+        { status: 200, body: "second response" },
+      ]);
+      const initial = await dispatcher.ping(merchant, hook.id);
+      assert.ok(initial);
+      const originalCall = calls.at(-1)!;
+      assert.equal((await redeliver(hook.id, initial.deliveryId, otherKey)).status, 404);
+      assert.equal((await redeliver(hook.id, 999_999)).status, 404);
+      assert.equal(
+        (await post(
+          `/api/webhooks/${hook.id}/deliveries/${initial.deliveryId}/redeliver`,
+          proof("payflow-webhook-test:v1", hook.id),
+        )).status,
+        401,
+      );
+      db.prepare("UPDATE webhook_deliveries SET status = 'redelivering' WHERE id = ?").run(initial.deliveryId);
+      const inProgress = await redeliver(hook.id, initial.deliveryId);
+      assert.equal(inProgress.status, 409);
+      assert.equal(((await inProgress.json()) as { error: { code: string } }).error.code, "conflict");
+      db.prepare("UPDATE webhook_deliveries SET status = 'delivered' WHERE id = ?").run(initial.deliveryId);
+
+      const redeliveryResponse = await redeliver(hook.id, initial.deliveryId);
+      assert.equal(redeliveryResponse.status, 200);
+      const redelivery = (await redeliveryResponse.json()) as WebhookTestResult;
+      assert.equal(redelivery.deliveryId, initial.deliveryId);
+      assert.equal(redelivery.status, "delivered");
+
+      const redeliveryCall = calls.at(-1)!;
+      assert.equal(redeliveryCall.body, originalCall.body);
+      assert.equal(redeliveryCall.headers["idempotency-key"], originalCall.headers["idempotency-key"]);
+
+      const firstPageResponse = await history(hook.id, merchantKey, { limit: 1 });
+      assert.equal(firstPageResponse.status, 200);
+      const firstPage = (await firstPageResponse.json()) as WebhookDeliveriesResponse;
+      assert.ok(firstPage.nextCursor);
+      assert.equal(firstPage.deliveries[0]!.requestBodyHash, createHash("sha256").update(originalCall.body).digest("hex"));
+      assert.equal(firstPage.deliveries[0]!.responseBodySnippet, "second response");
+      assert.ok(Number.isInteger(firstPage.deliveries[0]!.latencyMs));
+
+      const secondPageResponse = await history(hook.id, merchantKey, {
+        limit: 1,
+        cursor: firstPage.nextCursor!,
+      });
+      assert.equal(secondPageResponse.status, 200);
+      const secondPage = (await secondPageResponse.json()) as WebhookDeliveriesResponse;
+      assert.equal(secondPage.deliveries[0]!.responseBodySnippet, "a".repeat(512));
+      assert.equal(secondPage.nextCursor, null);
     });
 
     test("needs the merchant's proof; a deleted webhook keeps its history", async () => {
