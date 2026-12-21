@@ -23,6 +23,7 @@ import { vaultRouter } from "./vault.ts";
 import { webhooksRouter } from "./webhooks.ts";
 import { notificationPreferencesRouter } from "./notification-preferences.ts";
 import { keysRouter } from "./keys.ts";
+import { monthlyReportsRouter } from "./monthly-reports.ts";
 
 export { defaultMerchantSummaryCache, MerchantSummaryCache };
 
@@ -119,6 +120,7 @@ export function buildRoutes(
   r.use(statsRouter(db));
   r.use(tokensRouter(tokens));
   r.use(keysRouter(db, auth));
+  if (webhooks) r.use(monthlyReportsRouter(db, webhooks, auth, defaultToken));
   if (events) r.use(streamRouter(events, db));
   if (auth) r.use(authRouter(auth));
   if (webhooks) r.use(webhooksRouter(db, webhooks, auth));

@@ -595,7 +595,8 @@ unversioned `/api/<network>/...` paths remain as aliases.
 | `GET` | `/api/mandates/:id/attempts?limit=` | The keeper's charge attempts over the last 90 days, newest first: result (`settled`, `failed`, `skipped`), error code, tx hash, vault shortfall, failure streak and next retry |
 | `GET` | `/api/stream?merchant=&subscriber=` | Server-sent `charged`, `subscribed`, `cancelled` and `mandate_ended` events (25-second heartbeat) |
 | `POST` | `/api/webhooks` | Register a URL to receive signed merchant notifications; proves control of the merchant address with a signature |
-| `GET` / `PUT` | `/api/merchants/:address/notification-preferences` | Read or set the webhook events enabled for a merchant (`charged`, `charge.failing`, `charge.recovered`); signed merchant proof or SEP-10 bearer token required |
+| `GET` / `PUT` | `/api/merchants/:address/notification-preferences` | Read or set the webhook events enabled for a merchant (`charged`, `charge.failing`, `charge.recovered`, `monthly_report`); signed merchant proof or SEP-10 bearer token required |
+| `POST` | `/api/merchants/:address/reports/monthly` | Queue the current UTC month's MRR, new subscribers, churn and top plan for subscribed webhooks; one report per merchant per month |
 | `POST` | `/api/webhooks/:id/rotate` | Replace a webhook's signing secret; both secrets sign during the overlap |
 | `POST` | `/api/webhooks/:id/test` | Send a signed `ping` through the normal delivery path; returns status code and latency |
 | `GET` | `/api/webhooks/:id/deliveries?cursor=&limit=` | Paginated history of the webhook's last 100 attempts, including request hash, response snippet and latency |
@@ -622,7 +623,7 @@ unversioned `/api/<network>/...` paths remain as aliases.
 | `GET` | `/api/stats` | Protocol totals, charge volume, fees and last indexed ledger |
 
 Merchant webhook preferences default to all supported events:
-`charged`, `charge.failing` and `charge.recovered`. `PUT
+`charged`, `charge.failing`, `charge.recovered` and `monthly_report`. `PUT
 /api/merchants/:address/notification-preferences` replaces that list (an empty
 array disables deliveries); `GET` reads it. Both endpoints require either a
 SEP-10 bearer token for the merchant or a fresh ed25519 signature. The signed
@@ -630,6 +631,14 @@ GET message is
 `payflow-notification-preferences:get:v1:<merchant>:<timestamp>`; the signed
 PUT message is
 `payflow-notification-preferences:set:v1:<merchant>:<sorted comma-separated events>:<timestamp>`.
+
+The monthly report endpoint requires a SEP-10 bearer token for the merchant or
+a fresh ed25519 signature over
+`payflow-monthly-report:v1:<merchant>:<timestamp>`. Reports cover the current
+UTC calendar month to date and are sent only to webhooks subscribed to
+`monthly_report` while that event is enabled in the merchant's notification
+preferences. A repeat request in the same month returns `already_queued`
+without sending another report.
 
 `/api/mandates` also accepts `ids`, a comma-separated batch of up to 100
 mandate ids (`?ids=1,2,3`). Ids that do not exist are omitted; more than 100
@@ -937,7 +946,8 @@ HMAC-SHA256 secret used to sign deliveries; treat it as a secret and never
 log it.
 
 A registration may also carry `events`, an array of the event types that
-webhook should receive: `charged`, `charge.failing` and/or `charge.recovered`.
+webhook should receive: `charged`, `charge.failing`, `charge.recovered` and/or
+`monthly_report`.
 Omitting it subscribes the webhook to all three, the behaviour before
 filtering existed. An empty list, an unknown name or a duplicate is a `400
 invalid_request`. A webhook that does not list an event is never enqueued for

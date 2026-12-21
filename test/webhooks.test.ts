@@ -519,7 +519,7 @@ describe("webhooks", () => {
       assert.equal(body.webhooks[1]!.url, "https://owner.example/a");
       assert.deepEqual(
         body.webhooks[1]!.events,
-        ["charged", "charge.failing", "charge.recovered"],
+        ["charged", "charge.failing", "charge.recovered", "monthly_report"],
         "the listing says which events the webhook receives",
       );
       assert.equal(body.webhooks[1]!.failed, false);

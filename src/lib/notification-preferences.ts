@@ -1,7 +1,12 @@
 import { z } from "zod";
 import type { Storage } from "./store/types.ts";
 
-export const NOTIFICATION_EVENTS = ["charged", "charge.failing", "charge.recovered"] as const;
+export const NOTIFICATION_EVENTS = [
+  "charged",
+  "charge.failing",
+  "charge.recovered",
+  "monthly_report",
+] as const;
 export type NotificationEvent = (typeof NOTIFICATION_EVENTS)[number];
 
 export const DEFAULT_NOTIFICATION_EVENTS: readonly NotificationEvent[] = [...NOTIFICATION_EVENTS];

@@ -75,7 +75,7 @@ export interface MerchantProfile {
   ledger: number;
 }
 
-export type NotificationEvent = "charged" | "charge.failing" | "charge.recovered";
+export type NotificationEvent = "charged" | "charge.failing" | "charge.recovered" | "monthly_report";
 
 export interface MerchantNotificationPreferences {
   merchant: string;

@@ -763,9 +763,9 @@ function apiPaths(root: string): Record<string, PathItemObject> {
     [p("/webhooks")]: {
       post: {
         tags: ["webhooks"],
-        summary: "Register a webhook for charge events",
+        summary: "Register a webhook for merchant notifications",
         description:
-          "Registers a URL to receive signed POSTs when one of the merchant's mandates charges. The caller proves control of the merchant's Stellar address with an ed25519 signature over `payflow-webhook:v1:<merchant>:<url>:<timestamp>`; the returned secret is used to verify the `Payflow-Signature` header on deliveries. `events` selects the event types this webhook receives; omitted, it receives every supported event. A `charge.failing` or `charge.recovered` event is only enqueued for a webhook that lists it, so a filtered webhook never sees it, not even in its delivery history. Compute HMAC-SHA256 over the exact raw request body bytes and compare it with each `sha256=<hex>` value in the comma-separated header using a constant-time comparison. During secret rotation, accept a matching signature under either active secret.",
+          "Registers a URL to receive signed POSTs for the merchant's configured notifications, including charge events and monthly reports. The caller proves control of the merchant's Stellar address with an ed25519 signature over `payflow-webhook:v1:<merchant>:<url>:<timestamp>`; the returned secret is used to verify the `Payflow-Signature` header on deliveries. `events` selects the event types this webhook receives; omitted, it receives every supported event. An event is only enqueued for a webhook that lists it, so a filtered webhook never sees it, not even in its delivery history. Compute HMAC-SHA256 over the exact raw request body bytes and compare it with each `sha256=<hex>` value in the comma-separated header using a constant-time comparison. During secret rotation, accept a matching signature under either active secret.",
         operationId: `registerWebhook${operationSuffix(root)}`,
         requestBody: {
           required: true,
@@ -1136,6 +1136,51 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         },
       },
     },
+    [p("/merchants/{address}/reports/monthly")]: {
+      post: {
+        tags: ["merchants"],
+        summary: "Queue this month's merchant summary",
+        description:
+          "Queues the current UTC calendar month's MRR, new subscribers, churn and top plan for webhook delivery. A merchant can queue at most one report per calendar month; the webhook must subscribe to `monthly_report` and the merchant must enable that event in notification preferences. Prove control with a SEP-10 bearer token for the account, or sign `payflow-monthly-report:v1:<merchant>:<timestamp>` with the merchant's ed25519 key.",
+        operationId: `createMerchantMonthlyReport${operationSuffix(root)}`,
+        parameters: [merchantAccountParameter()],
+        requestBody: {
+          required: false,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                properties: {
+                  timestamp: { type: "integer", description: "Unix seconds; required without a SEP-10 bearer token." },
+                  signature: { type: "string", description: "Base64 ed25519 signature of the documented report request message; required without a SEP-10 bearer token." },
+                },
+              },
+            },
+          },
+        },
+        responses: {
+          "202": {
+            description: "The report was queued for webhook delivery.",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/MerchantMonthlyReportResponse" },
+              },
+            },
+          },
+          "200": {
+            description: "The report was already queued, notifications are disabled, or no webhook is subscribed.",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/MerchantMonthlyReportResponse" },
+              },
+            },
+          },
+          "400": invalidRequest(),
+          "401": errorResponse('The signature is invalid or expired, or the bearer token is invalid (error.code = "unauthorized").'),
+          "403": errorResponse('The bearer token belongs to another account (error.code = "forbidden").'),
+        },
+      },
+    },
     [p("/merchants/{address}/notification-preferences")]: {
       get: {
         tags: ["merchants"],
@@ -1175,7 +1220,7 @@ function apiPaths(root: string): Record<string, PathItemObject> {
                 properties: {
                   events: {
                     type: "array",
-                    items: { type: "string", enum: ["charged", "charge.failing", "charge.recovered"] },
+                    items: { type: "string", enum: ["charged", "charge.failing", "charge.recovered", "monthly_report"] },
                     description: "Unique event names to enable; an empty array disables all notifications.",
                   },
                   timestamp: { type: "integer", description: "Unix seconds; required without a SEP-10 bearer token." },
@@ -2400,7 +2445,7 @@ function componentSchemas(): Record<string, SchemaObject> {
     AmountString: amountSchema(),
     NotificationEvent: {
       type: "string",
-      enum: ["charged", "charge.failing", "charge.recovered"],
+      enum: ["charged", "charge.failing", "charge.recovered", "monthly_report"],
       description: "An event type that can trigger a merchant webhook delivery.",
     },
     MerchantNotificationPreferences: {
@@ -2420,6 +2465,38 @@ function componentSchemas(): Record<string, SchemaObject> {
         },
       },
       required: ["merchant", "events", "updatedAt"],
+    },
+    MerchantMonthlyReportResponse: {
+      type: "object",
+      properties: {
+        status: {
+          type: "string",
+          enum: ["queued", "already_queued", "disabled", "no_webhook"],
+        },
+        month: { type: "string", pattern: "^\\d{4}-\\d{2}$" },
+        mrr: { $ref: "#/components/schemas/AmountString" },
+        newSubscribers: { type: "integer" },
+        churn: {
+          type: "object",
+          properties: {
+            cancelled: { type: "integer" },
+            ended: { type: "integer" },
+            completed: { type: "integer" },
+            total: { type: "integer" },
+          },
+          required: ["cancelled", "ended", "completed", "total"],
+        },
+        topPlan: {
+          type: ["object", "null"],
+          properties: {
+            id: { type: "integer" },
+            name: { type: "string" },
+            activeSubscribers: { type: "integer" },
+          },
+          required: ["id", "name", "activeSubscribers"],
+        },
+      },
+      required: ["status", "month", "mrr", "newSubscribers", "churn", "topPlan"],
     },
     ApiKey: {
       type: "object",
