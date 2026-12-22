@@ -1506,6 +1506,28 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         },
       },
     },
+    [p("/subscribers/{address}/data")]: {
+      delete: {
+        tags: ["subscribers"],
+        summary: "Erase a subscriber's personal data from the projection",
+        description:
+          "Right-to-erasure (#459). Soft-deletes the subscriber's rows in the read-side projection by stamping `erased_at`, so subscriber-facing read routes no longer expose them. Aggregate totals and counts used by merchant revenue, plan statistics and protocol statistics are retained, and nothing is changed on chain. Requires a valid SEP-10 JWT whose subject matches the `:address` path parameter. A repeat call is idempotent and keeps the original timestamp.",
+        operationId: `eraseSubscriberData${operationSuffix(root)}`,
+        parameters: [addressParameter()],
+        security: [{ bearerAuth: [] }],
+        responses: {
+          "200": {
+            description: "The erasure result, with the timestamp and soft-deleted row counts.",
+            content: {
+              "application/json": { schema: { $ref: "#/components/schemas/SubscriberErasure" } },
+            },
+          },
+          "400": invalidRequest(),
+          "401": { description: "No valid SEP-10 bearer token supplied." },
+          "403": { description: "The token's subject does not match the requested address." },
+        },
+      },
+    },
     [p("/vault/{address}")]: {
       get: {
         tags: ["vault"],
@@ -3026,6 +3048,43 @@ function componentSchemas(): Record<string, SchemaObject> {
         totalPaid: amount(),
       },
       required: ["subscriber", "exportedAt", "mandates", "charges", "chargeAttempts", "totalPaid"],
+    },
+    SubscriberErasure: {
+      type: "object",
+      description: "Result of erasing a subscriber's data from the read-side projection (GDPR right-to-erasure).",
+      properties: {
+        subscriber: { type: "string", description: ADDRESS_DESCRIPTION },
+        erasedAt: { type: "string", format: "date-time", description: "When the erasure was recorded, ISO 8601 UTC. Repeat calls keep the original timestamp." },
+        erased: {
+          type: "object",
+          description: "Rows soft-deleted by this call; zero on a repeat call.",
+          properties: {
+            mandates: { type: "integer", description: "Mandate rows marked with erased_at." },
+            charges: { type: "integer", description: "Charge rows marked with erased_at." },
+            vaultEvents: { type: "integer", description: "Vault event rows marked with erased_at." },
+            chargeAttempts: { type: "integer", description: "Keeper charge attempt rows marked with erased_at." },
+            planActiveSubscribers: { type: "integer", description: "Plan active-subscriber membership rows marked with erased_at." },
+            mandateEvents: { type: "integer", description: "Churn log rows marked with erased_at." },
+            mandateTimeline: { type: "integer", description: "Timeline rows marked with erased_at." },
+          },
+          required: [
+            "mandates",
+            "charges",
+            "vaultEvents",
+            "chargeAttempts",
+            "planActiveSubscribers",
+            "mandateEvents",
+            "mandateTimeline",
+          ],
+        },
+        alreadyErased: { type: "boolean", description: "True when the subscriber had already been erased before this call." },
+        retained: {
+          type: "array",
+          items: { type: "string" },
+          description: "What was deliberately kept for accounting.",
+        },
+      },
+      required: ["subscriber", "erasedAt", "erased", "alreadyErased", "retained"],
     },
     UpcomingCharge: {
       type: "object",

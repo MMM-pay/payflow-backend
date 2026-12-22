@@ -41,7 +41,7 @@ export async function listMandateChargesPage(
   to?: number,
   cursor?: ChargeCursor,
 ): Promise<{ rows: ChargeRow[]; nextCursor: ChargeCursor | null }> {
-  const where = ["mandate_id = ?"];
+  const where = ["mandate_id = ?", "erased_at IS NULL"];
   const args: unknown[] = [mandateId];
   if (from !== undefined) {
     where.push("created_at >= ?");
@@ -96,7 +96,7 @@ export async function listChargeAttemptsPage(
   }>(
     `SELECT id, mandate_id, attempted_at, result, error_code, tx_hash, shortfall, failures, retry_at
        FROM charge_attempts
-      WHERE ${where.join(" AND ")}
+      WHERE ${where.join(" AND ")} AND erased_at IS NULL
       ORDER BY id DESC
       LIMIT ?`,
     args,
@@ -150,7 +150,7 @@ export async function listMerchantSubscribersPage(
             COALESCE(SUM(CAST(c.amount AS INTEGER)), 0) AS total_collected
        FROM mandates m
        LEFT JOIN charges c ON c.mandate_id = m.id AND c.merchant = m.merchant
-      WHERE m.merchant = ?
+      WHERE m.merchant = ? AND m.erased_at IS NULL
       GROUP BY m.subscriber
       ${having}
       ORDER BY total_collected DESC, m.subscriber
@@ -193,6 +193,7 @@ export async function listDueMandatesPage(
     `SELECT id, subscriber, merchant, plan_id, next_charge, amount
        FROM mandates
       WHERE status = 'Active' AND next_charge <= ?
+        AND erased_at IS NULL
         AND (max_charges = 0 OR charges_made < max_charges)
         ${after}
       ORDER BY next_charge ASC, id ASC

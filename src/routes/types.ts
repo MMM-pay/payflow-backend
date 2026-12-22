@@ -493,6 +493,30 @@ export interface SubscriberExport {
   totalPaid: string;
 }
 
+/** Counts of soft-deleted rows from a right-to-erasure request. */
+export interface SubscriberErasureCounts {
+  mandates: number;
+  charges: number;
+  vaultEvents: number;
+  chargeAttempts: number;
+  planActiveSubscribers: number;
+  mandateEvents: number;
+  mandateTimeline: number;
+}
+
+/** Result of erasing a subscriber's data from the read-side projection. */
+export interface SubscriberErasure {
+  subscriber: string;
+  /** When the erasure was recorded, ISO 8601 UTC. */
+  erasedAt: string;
+  /** How many rows were soft-deleted by this call; zero on a repeat call. */
+  erased: SubscriberErasureCounts;
+  /** True when this subscriber had already been erased before this call. */
+  alreadyErased: boolean;
+  /** What was deliberately kept for accounting. */
+  retained: string[];
+}
+
 /** One subscriber of a merchant, grouped across all of that subscriber's mandates with the merchant. */
 export interface MerchantSubscriber {
   /** Subscriber address. */

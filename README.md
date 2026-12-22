@@ -619,6 +619,7 @@ unversioned `/api/<network>/...` paths remain as aliases.
 | `GET` | `/api/subscribers/:address/summary` | Mandates and total paid |
 | `GET` | `/api/subscribers/:address/charges.csv?from=&to=` | CSV of the subscriber's payments: date, merchant, plan, amount, fee and tx hash |
 | `GET` | `/api/subscribers/:address/upcoming?days=30` | Charges due over the next N days, with projected times |
+| `DELETE` | `/api/subscribers/:address/data` | Soft-delete the subscriber's personal data from the projection (right to erasure; SEP-10 JWT required) |
 | `GET` | `/api/stats` | Protocol totals, charge volume, fees and last indexed ledger |
 
 Merchant webhook preferences default to all supported events:
@@ -658,6 +659,15 @@ made as a CSV download, oldest first: `date`, `merchant`, `plan`, `amount`,
 fee), `fee` is the protocol's share, and both have seven decimals. `plan` is
 the plan id. `from` and `to` are optional unix-second bounds, half-open like
 the merchant export.
+
+`DELETE /api/subscribers/:address/data` implements the GDPR right to erasure
+for the read-side projection. The subscriber authenticates with a SEP-10
+bearer JWT whose subject is the address in the path. Rows identifying the
+subscriber are soft-deleted with an `erased_at` timestamp and excluded from
+subscriber-facing reads; aggregate counts and monetary totals stay so merchant
+revenue and protocol statistics do not change. A repeat call is idempotent and
+keeps the first timestamp. Nothing is changed on chain. See
+[docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) section 7.16.
 
 Every address the API takes is checked as a Stellar StrKey — an account
 (`G...`) or a contract (`C...`) — so a mistyped address is a `400
