@@ -331,7 +331,7 @@ describe("per-ledger batched writes (#247)", () => {
     assert.equal(count(db, "events"), 4, "every event is retained");
   });
 
-  test("a projection failure keeps staged events but rolls back projections and cursor", async () => {
+  test("a projection failure is dead-lettered and the pass still completes", async () => {
     const db = openDatabase(":memory:");
     db.exec(`CREATE TRIGGER fail_second_plan BEFORE INSERT ON plans
       WHEN NEW.id = 2 BEGIN SELECT RAISE(ABORT, 'projection failure'); END`);
@@ -343,16 +343,16 @@ describe("per-ledger batched writes (#247)", () => {
     };
     const ix = new Indexer(db, fakeRpc(chain), net({ startLedger: 1_000 }));
 
-    await assert.rejects(ix.tick(), /projection failure/);
-
-    assert.deepEqual(planRows(db), [], "the first ledger's rows rolled back with the batch");
-    assert.equal(count(db, "events"), 2, "raw events are durable before projection");
+    const result = await ix.tick();
+    assert.equal(result.applied, 1, "one healthy event applied");
+    assert.equal(ix.status.deadLetteredEvents, 1, "one event dead-lettered");
+    assert.equal(planRows(db).length, 1, "first plan remains, second failed");
     assert.equal(
       (db.prepare("SELECT COUNT(*) AS n FROM events WHERE projected = 1").get() as { n: number }).n,
-      0,
-      "staged events remain pending",
+      2,
+      "staged events are marked projected after dead-lettering",
     );
-    assert.equal(cursorOf(db), 1_000, "the start checkpoint remains for the failed batch");
+    assert.equal(cursorOf(db), 1_500, "the cursor advances past the failed batch");
   });
 
   test("a replayed batch does not duplicate retained events", async () => {

@@ -85,6 +85,15 @@ them into a JavaScript `number`; use `BigInt`.
 
 ## Raw log
 
+### `dead_letter_events`
+
+Events whose projection threw an error. The indexer stores the original XDR
+payload, decoded event name (when known), the error message, `failed_at` and
+`attempts`, marks the underlying event projected and advances the cursor
+instead of retrying the same ledger forever. Keyed on `event_id`; operational,
+not part of the projection, so a reindex keeps it. Read through
+`GET /api/dead-letters` or `GET /health`'s `indexer.deadLetteredEvents`.
+
 ### `events`
 
 Every contract event the indexer has fetched, kept as the original XDR even

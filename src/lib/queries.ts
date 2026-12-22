@@ -10,6 +10,7 @@ import type {
   ChargeAttemptRow,
   ChargeHistoryRow,
   ChargeRow,
+  DeadLetterRow,
   ChurnBucket,
   ChurnBucketSize,
   CohortRetention,
@@ -83,12 +84,47 @@ export interface UpcomingMandateRow {
  * by a primary-key cursor. Fetch one extra row so the caller can tell whether
  * a further page exists.
  */
+/**
+ * Committed monthly recurring revenue per plan: each active mandate's amount
+ * normalised to a 30-day month (the same arithmetic as the merchant summary),
+ * summed per plan. Amounts stay bigint so no precision is lost.
+ */
+async function committedMrrByPlan(
+  db: Storage,
+  planIds: readonly number[],
+): Promise<Map<number, string>> {
+  const result = new Map<number, string>();
+  if (planIds.length === 0) return result;
+  const rows = await db.all<{ plan_id: number; amount: string; period: number }>(
+    `SELECT plan_id, amount, period FROM mandates
+      WHERE status = 'Active' AND period > 0
+        AND plan_id IN (${planIds.map(() => "?").join(", ")})`,
+    planIds,
+  );
+  for (const row of rows) {
+    const id = Number(row.plan_id);
+    const current = BigInt(result.get(id) ?? "0");
+    const contribution = (BigInt(row.amount) * BigInt(SECONDS_PER_MONTH)) / BigInt(row.period);
+    result.set(id, (current + contribution).toString());
+  }
+  for (const id of planIds) {
+    if (!result.has(id)) result.set(id, "0");
+  }
+  return result;
+}
+
+/** Attach each plan's committed MRR to a list of plan rows. */
+async function withCommittedMrr(db: Storage, rows: PlanRow[]): Promise<PlanRow[]> {
+  const mrr = await committedMrrByPlan(db, rows.map((row) => row.id));
+  return rows.map((row) => ({ ...row, committedMrr: mrr.get(row.id) ?? "0" }));
+}
+
 export async function listPlans(
   db: Storage,
   filter: ListPlansFilter,
 ): Promise<{ rows: PlanRow[]; nextCursorId: number | null }> {
   const { where, args } = planFilter(filter);
-  return cursorPage<PlanRow>(
+  const page = await cursorPage<PlanRow>(
     db,
     `FROM (
        SELECT plans.*, COALESCE(plan_subscriber_counts.active_subscribers, 0) AS "activeSubscribers"
@@ -99,6 +135,7 @@ export async function listPlans(
     args,
     filter,
   );
+  return { ...page, rows: await withCommittedMrr(db, page.rows) };
 }
 
 /** The WHERE clause and bound values of the merchant and name filters a plan listing takes. */
@@ -154,7 +191,7 @@ export async function listPlansBySubscribers(
   filter: Omit<ListPlansFilter, "cursor">,
 ): Promise<PlanRow[]> {
   const { where, args } = planFilter(filter);
-  return db.all<PlanRow>(
+  const rows = await db.all<PlanRow>(
       `SELECT plans.*, COALESCE(plan_subscriber_counts.active_subscribers, 0) AS "activeSubscribers"
          FROM plans
          LEFT JOIN plan_subscriber_counts ON plan_subscriber_counts.plan_id = plans.id
@@ -164,6 +201,7 @@ export async function listPlansBySubscribers(
         LIMIT ?`,
     [...args, filter.limit],
   );
+  return withCommittedMrr(db, rows);
 }
 
 /**
@@ -198,13 +236,16 @@ export async function cursorPage<T extends { id: number }>(
 
 /** Look up a single plan by on-chain id. */
 export async function getPlanById(db: Storage, id: number): Promise<PlanRow | undefined> {
-  return db.get<PlanRow>(
+  const row = await db.get<PlanRow>(
     `SELECT plans.*, COALESCE(plan_subscriber_counts.active_subscribers, 0) AS "activeSubscribers"
        FROM plans
        LEFT JOIN plan_subscriber_counts ON plan_subscriber_counts.plan_id = plans.id
       WHERE plans.id = ?`,
     [id],
   );
+  if (!row) return undefined;
+  const [enriched] = await withCommittedMrr(db, [row]);
+  return enriched;
 }
 
 /** A merchant's self-declared profile, or undefined when it never set one. */
@@ -243,6 +284,8 @@ export interface PlanStatsAggregate {
   totalMandates: number;
   cancellations: number;
   totalCollected: bigint;
+  /** Committed MRR of the plan's active mandates, token's smallest unit. */
+  committedMrr: bigint;
   totalCharges: number;
   /** Mean lifetime value (net of fee) per subscriber of the plan; floored. */
   averageLtv: bigint;
@@ -269,7 +312,7 @@ export async function getPlanStats(
   db: Storage,
   planId: number,
 ): Promise<PlanStatsAggregate> {
-  const [mandateCounts, revenue] = await Promise.all([
+  const [mandateCounts, revenue, recurring] = await Promise.all([
     db.get<{
       total_mandates: number;
       active_mandates: number;
@@ -288,6 +331,11 @@ export async function getPlanStats(
          FROM charges c
          JOIN mandates m ON m.id = c.mandate_id
         WHERE m.plan_id = ?`,
+      [planId],
+    ),
+    db.all<{ amount: string; period: number }>(
+      `SELECT amount, period FROM mandates
+        WHERE plan_id = ? AND status = 'Active' AND period > 0`,
       [planId],
     ),
   ]);
@@ -322,6 +370,10 @@ export async function getPlanStats(
 
   const total = Number(mandateCounts?.total_mandates ?? 0);
   const totalCollected = BigInt(revenue?.total_collected ?? 0);
+  const committedMrr = recurring.reduce(
+    (sum, row) => sum + (BigInt(row.amount) * BigInt(SECONDS_PER_MONTH)) / BigInt(row.period),
+    0n,
+  );
   const subscribers = BigInt(ltv?.subscribers ?? 0);
   const middleSum = BigInt(ltv?.middle_sum ?? 0);
   const middleCount = BigInt(ltv?.middle_count ?? 0);
@@ -331,6 +383,7 @@ export async function getPlanStats(
     totalMandates: total,
     cancellations: Number(mandateCounts?.cancellations ?? 0),
     totalCollected,
+    committedMrr,
     // Charges settled is a count, never an amount; safe to coerce to a number.
     totalCharges: Number(revenue?.total_charges ?? 0),
     // The subscribers' values sum to the plan's net collected total, so the
@@ -1739,6 +1792,64 @@ export async function listRawContractEvents(
     "SELECT event_id, contract_id, ledger, tx_hash, event_index, topics, data, close_time FROM events WHERE (ledger, event_id) > (?, ?) AND contract_id = ? ORDER BY ledger, event_id LIMIT ?",
     [ledger, eventId, contract, limit],
   );
+}
+
+/**
+ * Dead-lettered events, newest failure first. `cursor` is the opaque
+ * `{ failedAt, eventId }` position of the last row on the previous page.
+ */
+export async function listDeadLetters(
+  db: Storage,
+  limit: number,
+  cursor: { failedAt: number; eventId: string } | null = null,
+): Promise<{ rows: DeadLetterRow[]; nextCursor: { failedAt: number; eventId: string } | null }> {
+  const rows = cursor === null
+    ? await db.all<{
+        event_id: string; contract_id: string; ledger: number; tx_hash: string; event_index: string;
+        topics: string; data: string; close_time: number | null; name: string | null;
+        error: string; failed_at: number; attempts: number;
+      }>(
+        `SELECT event_id, contract_id, ledger, tx_hash, event_index, topics, data, close_time,
+                name, error, failed_at, attempts
+           FROM dead_letter_events
+          ORDER BY failed_at DESC, event_id DESC
+          LIMIT ?`,
+        [limit + 1],
+      )
+    : await db.all<{
+        event_id: string; contract_id: string; ledger: number; tx_hash: string; event_index: string;
+        topics: string; data: string; close_time: number | null; name: string | null;
+        error: string; failed_at: number; attempts: number;
+      }>(
+        `SELECT event_id, contract_id, ledger, tx_hash, event_index, topics, data, close_time,
+                name, error, failed_at, attempts
+           FROM dead_letter_events
+          WHERE (failed_at, event_id) < (?, ?)
+          ORDER BY failed_at DESC, event_id DESC
+          LIMIT ?`,
+        [cursor.failedAt, cursor.eventId, limit + 1],
+      );
+  const hasMore = rows.length > limit;
+  const page = hasMore ? rows.slice(0, limit) : rows;
+  const last = page.at(-1);
+  return {
+    rows: page.map((row) => ({
+      eventId: row.event_id,
+      contract: row.contract_id,
+      ledger: row.ledger,
+      txHash: row.tx_hash,
+      index: row.event_index,
+      name: row.name,
+      topics: JSON.parse(row.topics) as string[],
+      data: row.data,
+      closeTime: row.close_time,
+      error: row.error,
+      failedAt: row.failed_at,
+      attempts: row.attempts,
+    })),
+    nextCursor:
+      hasMore && last ? { failedAt: last.failed_at, eventId: last.event_id } : null,
+  };
 }
 
 /** Full event history, independent of the aggregate mandate_events churn log. */

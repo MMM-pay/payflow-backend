@@ -192,11 +192,11 @@ describe("indexer sync", () => {
     const received: string[] = [];
     ix.events.on("applied", (event: { name: string }) => received.push(event.name));
 
-    await assert.rejects(ix.tick(), /projection failure/);
+    await ix.tick();
 
-    assert.deepEqual(plans(db), []);
-    assert.equal(readCursor(db, 0), 100);
-    assert.deepEqual(received, []);
+    assert.equal(plans(db).length, 1, "the first plan remains");
+    assert.equal(readCursor(db, 0), 102, "the cursor advances past the failed ledger");
+    assert.deepEqual(received, [], "plan events do not emit charged notifications");
     db.close();
   });
 

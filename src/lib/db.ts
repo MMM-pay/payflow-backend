@@ -43,6 +43,26 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS events_ledger ON events(ledger, event_id);
 
+-- Events whose projection threw an error. The indexer records the original
+-- event alongside the failure and moves on instead of retrying the same
+-- ledger forever, so an operator can inspect and repair the bad event.
+CREATE TABLE IF NOT EXISTS dead_letter_events (
+  event_id     TEXT PRIMARY KEY,
+  contract_id  TEXT NOT NULL,
+  ledger       INTEGER NOT NULL,
+  tx_hash      TEXT NOT NULL,
+  event_index  TEXT NOT NULL,
+  topics       TEXT NOT NULL,
+  data         TEXT NOT NULL,
+  close_time   INTEGER,
+  name         TEXT,
+  error        TEXT NOT NULL,
+  failed_at    INTEGER NOT NULL,
+  attempts     INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS dead_letter_events_failed_at
+  ON dead_letter_events(failed_at DESC, event_id DESC);
+
 CREATE TABLE IF NOT EXISTS cursor (
   id           INTEGER PRIMARY KEY CHECK (id = 1),
   last_ledger  INTEGER NOT NULL

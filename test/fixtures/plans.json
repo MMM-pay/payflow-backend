@@ -14,6 +14,7 @@
       "updated_at": 0,
       "deleted_at": 0,
       "activeSubscribers": 1,
+      "committedMrr": "10000000",
       "tokenSymbol": null,
       "decimals": null,
       "open": true,

@@ -48,6 +48,11 @@ export interface PlanRow extends TokenFields {
   active: number;
   /** Distinct subscribers with at least one active mandate on this plan. */
   activeSubscribers: number;
+  /**
+   * Committed monthly recurring revenue: active mandates on this plan
+   * normalised to a 30-day month. Decimal string in the token's smallest unit.
+   */
+  committedMrr: string;
   /** True while the plan accepts new subscribers (`active` is 1). */
   open?: boolean;
   ledger: number;
@@ -172,6 +177,34 @@ export interface MerchantUnpaidResponse {
   unpaid: UnpaidMandateRow[];
 }
 
+/** One event whose projection threw, captured for inspection. */
+export interface DeadLetterRow {
+  eventId: string;
+  contract: string;
+  ledger: number;
+  txHash: string;
+  index: string;
+  /** Decoded event name when the event decoded before failing; otherwise null. */
+  name: string | null;
+  /** Base64-encoded Soroban XDR topics, as in `/events`. */
+  topics: string[];
+  /** Base64-encoded Soroban XDR data value. */
+  data: string;
+  closeTime: number | null;
+  /** The projection error message. */
+  error: string;
+  /** Unix seconds when the failure was recorded. */
+  failedAt: number;
+  /** How many times this event has been dead-lettered. */
+  attempts: number;
+}
+
+export interface DeadLetterPage {
+  deadLetters: DeadLetterRow[];
+  /** Opaque cursor to fetch the page after this one; null on the final page. */
+  nextCursor: string | null;
+}
+
 export interface PlanPage {
   plans: PlanRow[];
   /** Opaque cursor to fetch the page after this one; null on the final page. */
@@ -189,6 +222,11 @@ export interface PlanStatsResponse {
   cancellations: number;
   /** String sum of settled charge amounts, token's smallest unit. */
   totalCollected: string;
+  /**
+   * Committed monthly recurring revenue of this plan's active mandates,
+   * normalised to a 30-day month. Decimal string in the token's smallest unit.
+   */
+  committedMrr: string;
   /** Settled charges across all mandates of this plan. */
   totalCharges: number;
   /** Mean settled charges per mandate (plain division; 0 when no mandates). */
@@ -796,6 +834,8 @@ export interface HealthResponse {
     reconciliations: number;
     /** Mandate rows the reconciler has brought back in line with the chain. */
     corrections: number;
+    /** Events whose projection threw and was dead-lettered since process start. */
+    deadLetteredEvents: number;
     /** Last ledger the raw event stream reaches. */
     eventsLedger: number;
     /** Ledgers the projection trails the raw event stream by. */
