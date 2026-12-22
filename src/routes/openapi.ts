@@ -1351,6 +1351,26 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         },
       },
     },
+    [p("/merchants/{address}/revenue/tokens")]: {
+      get: {
+        tags: ["merchants"],
+        summary: "A merchant's revenue broken down by token",
+        description:
+          "Revenue split per settlement token for merchants running multi-token catalogues. Returns the total collected amount and MRR broken down by token, drawn from settled charges and active mandates.",
+        operationId: `getMerchantTokenRevenue${operationSuffix(root)}`,
+        parameters: [addressParameter()],
+        responses: {
+          "200": {
+            description: "The revenue breakdown by token.",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/TokenRevenue" },
+              },
+            },
+          },
+        },
+      },
+    },
     [p("/merchants/{address}/charges.csv")]: {
       get: {
         tags: ["merchants"],

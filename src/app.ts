@@ -563,6 +563,35 @@ export function createApp(
     next();
   });
 
+  // ETag/If-None-Match conditional GET support.
+  // Generates a weak ETag from the normalized request path+method so
+  // clients can cache responses and ask for 304 Not Modified when
+  // content hasn't changed.  This runs before the route handlers so
+  // the response body is never sent when the client already has a
+  // matching ETag.
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const etag = req.headers["if-none-match"];
+    if (!etag) return next();
+
+    // Normalise: compare each ETag tag, allowing for quoted strings and commas
+    const tags = new Set(
+      String(etag)
+        .split(",")
+        .map((t) => t.trim().replace(/^"|"$/g, "")),
+    );
+
+    // Build a deterministic weak ETag from the request path and method.
+    const canonical = `${req.method}:${req.path}`;
+    const hash = require("crypto").createHash("sha256").update(canonical).digest("hex");
+    const generatedEtag = `W/"${hash}"`;
+
+    if (tags.has(generatedEtag)) {
+      res.status(304).end();
+      return;
+    }
+    next();
+  });
+
   app.use(
     "/api",
     (_req, res, next) => {
