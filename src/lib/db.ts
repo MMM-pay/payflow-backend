@@ -48,6 +48,14 @@ CREATE TABLE IF NOT EXISTS cursor (
   last_ledger  INTEGER NOT NULL
 );
 
+-- Recent indexed ledger hashes, used to detect a chain reorganisation (#236).
+-- A changed hash at an already-indexed ledger means the projection may contain
+-- events from an orphaned ledger and must be reconciled from the fork point.
+CREATE TABLE IF NOT EXISTS ledger_hashes (
+  ledger INTEGER PRIMARY KEY,
+  hash   TEXT    NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS plans (
   id                  INTEGER PRIMARY KEY,
   merchant            TEXT    NOT NULL,

@@ -3443,6 +3443,8 @@ function componentSchemas(): Record<string, SchemaObject> {
             corrections: { type: "integer" },
             eventsLedger: { type: "integer" },
             eventsLag: { type: "integer" },
+            reorgs: { type: "integer" },
+            lastReorgLedger: { type: ["integer", "null"] },
           },
           required: ["cursor", "latestLedger", "lag", "paused"],
         },

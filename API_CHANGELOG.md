@@ -72,6 +72,9 @@ release that ships them numbers them here.
 
 ### Added
 
+- `reorgs` and `lastReorgLedger` on `/health`'s `indexer` object — count of
+  detected ledger reorganisations and the last canonical ledger kept when the
+  projection was reconciled (#236).
 - `rate` on `GET /api/merchants/:address/churn` — subscriber cancellations
   divided by mandates active at the start of the selected trailing window.
   `?days=` selects 1–3,650 days (default 30); a zero active base reports a

@@ -248,6 +248,8 @@ function healthOf(runtime: NetworkRuntime): HealthResponse {
           eventsLag: indexer.eventsLag ?? 0,
           rawEventRetentionDays: indexer.rawEventRetentionDays ?? null,
           lastPrunedAt: indexer.lastPrunedAt ?? null,
+          reorgs: indexer.reorgs ?? 0,
+          lastReorgLedger: indexer.lastReorgLedger ?? null,
         }
       : null,
     rpc: rpc && "active" in rpc && Array.isArray(rpc.endpoints) ? { active: rpc.active, endpoints: rpc.endpoints } : null,

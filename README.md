@@ -425,6 +425,20 @@ refuses to run while that process is alive, so it cannot move a database out
 from under a live server. A lock left by a crashed process is detected by its
 dead PID and taken over.
 
+### Configurable fee account
+
+By default the keeper signing key pays each settlement transaction's fee. Set
+`KEEPER_FEE_ACCOUNT` to a Stellar account address (`G...`) to pay fees from a
+dedicated fee account instead, keeping fee funding independent from the
+signing keys. The keeper wraps each built transaction in a fee-bump whose fee
+source is that account; the channel signing key still sources and signs the
+inner transaction and signs the fee-bump envelope (so it must be an authorized
+signer on the fee account). The fee account only pays the fee: the inner
+transaction sequence still comes from the channel account, so parallel channel
+settlement keeps working. The fee account is checked for the configured
+`KEEPER_CHANNEL_MIN_XLM` balance with the other channels each pass; if it is
+missing or underfunded the pass is skipped and logged.
+
 ### Rotating the keeper key without downtime
 
 `charge` is permissionless, so the keeper key is only a fee payer â€” but losing
@@ -716,6 +730,7 @@ deployment that does not scrape them should not expose them.
 | Metric | Type | What it says |
 |---|---|---|
 | `payflow_indexer_cursor` | gauge | The ledger up to which events have been projected |
+| `payflow_indexer_reorgs_total` | counter | Ledger reorganisations detected and reconciled by the indexer |
 | `payflow_indexer_latest_ledger` | gauge | The latest ledger the RPC node reported |
 | `payflow_indexer_lag` | gauge | How many ledgers the projection trails the network by |
 | `payflow_active_mandates` | gauge | Mandates currently active in the projection |
@@ -1243,7 +1258,8 @@ examined without API downtime.
 | `KEEPER_ENABLED` | `false` | Turn on automatic settlement |
 | `RUN_API`, `RUN_INDEXER`, `RUN_KEEPER` | `true` | Set one to `false` to leave that part out of this process, so the API, the indexer and the keeper can run as separate processes on the same database. Only the process running the indexer takes the database lock. Several API processes need Postgres; with SQLite run one |
 | `KEEPER_DRY_RUN` | `false` | Rehearse each pass: simulate every due charge and log the outcome without signing or submitting anything |
-| `KEEPER_SECRET` | — | `S...` key that pays settlement fees. Required when the keeper is on |
+| `KEEPER_SECRET` | — | `S...` key that signs settlements and, by default, pays their fees. Required when the keeper is on |
+| `KEEPER_FEE_ACCOUNT` | — | Optional `G...` account that pays keeper transaction fees instead of the signing key. Transactions are submitted as fee bumps with this fee source; the signing key must be an authorized signer on the fee account and still signs the inner transaction. See [Configurable fee account](#configurable-fee-account) |
 | `KEEPER_SECRET_NEXT` | — | Standby `S...` key for zero-downtime rotation; see [Rotating the keeper key](#rotating-the-keeper-key-without-downtime) |
 | `KEEPER_CHANNEL_SECRETS` | *(empty)* | Extra `S...` channel keys, comma-separated: each settles in parallel with its own sequence and fees; see [Settling in parallel with channel accounts](#settling-in-parallel-with-channel-accounts) |
 | `KEEPER_CONCURRENCY` | *(one per channel)* | Most settlement transactions in flight at once (at least 1). May not exceed the number of channels (`KEEPER_SECRET` plus distinct `KEEPER_CHANNEL_SECRETS`); a larger value fails startup. See [the concurrency cap](#the-concurrency-cap-and-double-settlement) |

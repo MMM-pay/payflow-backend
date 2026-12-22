@@ -119,6 +119,12 @@ export const METRIC_DEFINITIONS: MetricDefinition[] = [
     type: "counter",
   },
   {
+    key: "indexer_reorgs",
+    name: "payflow_indexer_reorgs_total",
+    help: "Ledger reorganisations detected and reconciled by the indexer.",
+    type: "counter",
+  },
+  {
     key: "active_mandates",
     name: "payflow_active_mandates",
     help: "Mandates whose status is active in the projection.",

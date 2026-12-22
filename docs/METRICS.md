@@ -63,6 +63,19 @@ stalled indexer or an RPC node that stopped advancing.
 
 ---
 
+### `payflow_indexer_reorgs_total` · counter
+
+Ledger reorganisations the indexer detected and reconciled since the process
+started. A reorg changes the hash of an already-indexed ledger; the indexer
+drops raw events above the fork ledger, rebuilds the projection from the
+remaining canonical events, and re-indexes the rewritten branch. Label:
+`network`.
+
+**Suggested alert:** Any increase is worth reviewing if the RPC provider is
+not expected to reorganise history.
+
+---
+
 ### `payflow_indexer_rpc_failovers_total` · counter
 
 Times an active Soroban RPC endpoint switches after a failed call or a health

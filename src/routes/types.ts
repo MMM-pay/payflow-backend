@@ -807,6 +807,10 @@ export interface HealthResponse {
     rawEventRetentionDays: number | null;
     /** Unix seconds when the last automatic prune completed; null until the first prune. */
     lastPrunedAt: number | null;
+    /** Ledger reorganisations detected and reconciled since process start. */
+    reorgs: number;
+    /** Last ledger kept as canonical when a reorg was reconciled, or null. */
+    lastReorgLedger: number | null;
   } | null;
   rpc?: {
     active: string;
