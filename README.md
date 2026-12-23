@@ -633,6 +633,7 @@ unversioned `/api/<network>/...` paths remain as aliases.
 | `GET` | `/api/subscribers/:address/summary` | Mandates and total paid |
 | `GET` | `/api/subscribers/:address/charges.csv?from=&to=` | CSV of the subscriber's payments: date, merchant, plan, amount, fee and tx hash |
 | `GET` | `/api/subscribers/:address/upcoming?days=30` | Charges due over the next N days, with projected times |
+| `DELETE` | `/api/subscribers/:address/data` | Soft-delete the subscriber's personal data from the projection (right to erasure; SEP-10 JWT required) |
 | `GET` | `/api/stats` | Protocol totals, charge volume, fees and last indexed ledger |
 
 Merchant webhook preferences default to all supported events:
@@ -672,6 +673,15 @@ made as a CSV download, oldest first: `date`, `merchant`, `plan`, `amount`,
 fee), `fee` is the protocol's share, and both have seven decimals. `plan` is
 the plan id. `from` and `to` are optional unix-second bounds, half-open like
 the merchant export.
+
+`DELETE /api/subscribers/:address/data` implements the GDPR right to erasure
+for the read-side projection. The subscriber authenticates with a SEP-10
+bearer JWT whose subject is the address in the path. Rows identifying the
+subscriber are soft-deleted with an `erased_at` timestamp and excluded from
+subscriber-facing reads; aggregate counts and monetary totals stay so merchant
+revenue and protocol statistics do not change. A repeat call is idempotent and
+keeps the first timestamp. Nothing is changed on chain. See
+[docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) section 7.16.
 
 Every address the API takes is checked as a Stellar StrKey — an account
 (`G...`) or a contract (`C...`) — so a mistyped address is a `400
@@ -743,6 +753,7 @@ deployment that does not scrape them should not expose them.
 | `payflow_keeper_passes_total` | counter | Keeper passes run |
 | `payflow_keeper_backoffs_total` | counter | Failed charges given a retry time, by `reason`: `mandate` and `permanent` grow the mandate's backoff, `keeper` and `infrastructure` do not |
 | `payflow_keeper_in_flight` | gauge | Settlement transactions in flight right now; never above `KEEPER_CONCURRENCY` |
+| `payflow_keeper_preflight_skips_total` | counter | Mandates skipped before submission because the vault balance was below the charge amount |
 
 Every gauge carries a `network` label — and only that label, so the series
 stay bounded however many merchants there are — so an instance that serves
@@ -1296,7 +1307,7 @@ examined without API downtime.
 | `API_RATE_LIMIT_WINDOW_MS` | `60000` | Per-IP API rate-limit window in milliseconds |
 | `API_RATE_LIMIT_MAX` | `120` | Maximum requests per IP in each API rate-limit window |
 | `METRICS_ENABLED` | `false` | Serve the Prometheus metrics at `/metrics` |
-| `CORS_ORIGIN` | *(empty)* | Comma-separated exact browser origins allowed to call the API (`https://app.example`). Empty refuses cross-origin reads; `*` allows every origin. SEP-10 always answers `*` |
+| `CORS_ORIGINS` | *(empty)* | Comma-separated exact browser origins allowed to call the API (`https://app.example`). Empty refuses cross-origin reads (same-origin only); `*` allows every origin. SEP-10 always answers `*`. `CORS_ORIGIN` is accepted as an alias |
 | `REQUIRE_HTTPS` | on when `NODE_ENV=production` | Reject plaintext requests with `403 forbidden`, judged by the proxy's `X-Forwarded-Proto`. `/health`, `/ready` and `/metrics` are exempt for platform probes |
 | `HSTS_MAX_AGE_S` | `31536000` | `Strict-Transport-Security` max-age (with `includeSubDomains`); `0` drops the header |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | — | OTLP/HTTP collector base URL. Unset disables tracing at no cost |

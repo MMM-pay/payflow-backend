@@ -37,6 +37,7 @@ import type {
   PlanStatsResponse,
   ProtocolResponse,
   StatsResponse,
+  SubscriberErasure,
   SubscriberSummary,
   UpcomingChargesResponse,
   VaultBalancePage,
@@ -91,6 +92,7 @@ export type {
   RevenueBucket,
   RevenueBucketSize,
   StatsResponse,
+  SubscriberErasure,
   SubscriberSummary,
   TokenFields,
   TokenMetadata,
@@ -445,6 +447,21 @@ export class PayflowClient {
     return this.get<UpcomingChargesResponse>(
       `${API_PATH}/subscribers/${encodeURIComponent(address)}/upcoming`,
       days !== undefined ? { days } : undefined,
+    );
+  }
+
+  /**
+   * Erase this subscriber's personal data from the read-side projection
+   * (GDPR right-to-erasure). Requires the subscriber's SEP-10 bearer token;
+   * the token's subject must equal `address`.
+   */
+  eraseSubscriberData(address: string, bearerToken: string): Promise<SubscriberErasure> {
+    return this.request<SubscriberErasure>(
+      new URL(`${API_PATH}/subscribers/${encodeURIComponent(address)}/data`, this.baseUrl),
+      {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${bearerToken}` },
+      },
     );
   }
 

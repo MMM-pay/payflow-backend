@@ -191,6 +191,12 @@ export const METRIC_DEFINITIONS: MetricDefinition[] = [
     type: "counter",
   },
   {
+    key: "keeper_preflight_skips",
+    name: "payflow_keeper_preflight_skips_total",
+    help: "Mandates skipped before submission because the subscriber's vault balance was below the charge amount.",
+    type: "counter",
+  },
+  {
     key: "http_requests",
     name: "payflow_http_requests_total",
     help: "HTTP requests handled since the process started, labelled by method and status class (2xx, 4xx, 5xx).",

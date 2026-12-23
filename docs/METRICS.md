@@ -227,6 +227,21 @@ Any observation means the keeper may start failing to submit transactions.
 
 ---
 
+### `payflow_keeper_preflight_skips_total` · counter
+
+Mandates the keeper skipped before submission because the subscriber's vault
+balance was below the charge amount (`preflight_skip`). No transaction was built
+or submitted for these mandates. No labels.
+
+**Suggested alert:**
+```
+increase(payflow_keeper_preflight_skips_total[1h]) > 0
+```
+A shortfall means a subscriber's vault needs a top-up; repeated skips back the
+mandate off and can trigger `charge.failing`.
+
+---
+
 ### `payflow_http_request_duration_seconds` · histogram
 
 HTTP request latency in seconds. Labelled by `method` (HTTP verb), `route`
