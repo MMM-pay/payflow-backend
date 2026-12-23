@@ -282,8 +282,7 @@ in the builder, production dependencies only in the final image.
 - **One transaction per batch.** A batch's raw events, its projection rows and
   its cursor are written in one transaction, and within it each ledger is
   written together: one multi-row `INSERT OR IGNORE` carries a ledger's raw
-  events instead of one round trip per event. Batching the whole pass into one
-  transaction was rejected on purpose: a fetch failure after some batches have
+  events instead of one round trip per event. An event whose projection throws is recorded in the `dead_letter_events` table with its original XDR payload and the error, then marked projected and skipped, so the loop keeps advancing instead of retrying the same ledger forever; `/health` reports `indexer.deadLetteredEvents` and `GET /api/dead-letters` lists them. Batching the whole pass into one transaction was rejected on purpose: a fetch failure after some batches have
   been applied must leave their cursor in place, so the next pass resumes at the
   failed one instead of re-reading everything.
 - **Catch-up progress is logged at a steady cadence.** Each time the cursor
@@ -596,10 +595,11 @@ unversioned `/api/<network>/...` paths remain as aliases.
 | `GET` | `/metrics` | Prometheus metrics: the indexer's gauges, the business gauges (active mandates, active merchants, MRR per network) and the keeper's counters (only when `METRICS_ENABLED=true`) |
 | `GET` | `/api/openapi.json` | The OpenAPI 3.1 description of this API |
 | `GET` | `/api/docs` | Human-readable API reference, rendered by a self-hosted ReDoc bundle |
-| `GET` | `/api/plans?merchant=&limit=` | Published plans |
-| `GET` | `/api/plans?merchant=&limit=&sort=` | Published plans, each with its merchant's self-declared `merchantName` and distinct `activeSubscribers`; `sort=subscribers` ranks them by that maintained count (ties by plan id) |
-| `GET` | `/api/plans/:id` | One plan. Every plan, here and in the list, carries `charge_success_rate_30d`: settled / (settled + failed) of the keeper's charge attempts over the last 30 days (0 to 1), or `null` when there were none |
-| `GET` | `/api/plans/:id/stats` | Per-plan statistics: active and total mandates, cancellations, total collected, average charges per mandate, average and median lifetime value per subscriber net of fee |
+| `GET` | `/api/plans?merchant=&limit=` | Published plans, each with `activeSubscribers` and `committedMrr` (active mandates normalised to a 30-day month) |
+| `GET` | `/api/plans?merchant=&limit=&sort=` | Published plans, each with its merchant's self-declared `merchantName`, distinct `activeSubscribers` and `committedMrr`; `sort=subscribers` ranks them by that maintained count (ties by plan id) |
+| `GET` | `/api/plans/:id` | One plan, including `committedMrr`. Every plan, here and in the list, carries `charge_success_rate_30d`: settled / (settled + failed) of the keeper's charge attempts over the last 30 days (0 to 1), or `null` when there were none |
+| `GET` | `/api/plans/:id/stats` | Per-plan statistics: active and total mandates, cancellations, total collected, `committedMrr`, average charges per mandate, average and median lifetime value per subscriber net of fee |
+| `GET` | `/api/dead-letters?limit=&cursor=` | Events whose projection failed, kept in the dead-letter table for inspection |
 | `POST` | `/api/plans/:id/views` | Record a page view in a per-plan minute bucket |
 | `GET` | `/api/plans/:id/funnel?from=&to=` | Views, indexed subscriptions and conversion ratio for a Unix-seconds window (defaults to the previous 30 days) |
 | `GET` | `/api/mandates?ids=&subscriber=&merchant=&status=&cursor=&limit=` | Mandates, newest first; `subscriber` is served by an index, and adding `merchant` scopes a subscriber's mandates to one merchant |

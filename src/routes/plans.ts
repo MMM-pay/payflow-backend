@@ -174,6 +174,7 @@ export function plansRouter(db: Storage, tokens: TokenMetadataService): Router {
       totalMandates: stats.totalMandates,
       cancellations: stats.cancellations,
       totalCollected: String(stats.totalCollected),
+      committedMrr: String(stats.committedMrr),
       totalCharges: stats.totalCharges,
       // A plan with no mandates has no average; report 0 rather than NaN.
       averageChargesPerMandate:

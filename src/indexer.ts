@@ -280,6 +280,11 @@ export interface IndexerStatus {
    */
   corrections?: number;
   /**
+   * Events whose projection threw and was moved to the dead-letter table
+   * since process start. Reported on `/health`.
+   */
+  deadLetteredEvents?: number;
+  /**
    * How many days raw events are kept before they are pruned. Zero means
    * events are kept indefinitely. Set by the operator via
    * `RAW_EVENT_RETENTION_DAYS` (or `DATA_RETENTION_DAYS` as a fallback).
@@ -321,6 +326,7 @@ export class Indexer {
     paused: false,
     eventsLedger: 0,
     eventsLag: 0,
+    deadLetteredEvents: 0,
     rawEventRetentionDays: undefined,
     lastPrunedAt: null,
     reorgs: 0,
@@ -886,8 +892,15 @@ export class Indexer {
         }
         const pending = await this.retain(raw);
         if (!pending) continue;
-        const decoded = decodeEvent(raw);
-        if (decoded && (await this.apply(decoded)) !== "mismatched") applied += 1;
+        try {
+          const decoded = decodeEvent(raw);
+          if (decoded) {
+            if ((await this.apply(decoded)) !== "mismatched") applied += 1;
+          }
+        } catch (err) {
+          await this.recordDeadLetter(raw, null, err);
+          this.status.deadLetteredEvents = (this.status.deadLetteredEvents ?? 0) + 1;
+        }
         await this.markProjected([eventIdOf(raw)]);
       }
       if (pastEnd || (page.events ?? []).length === 0 || !page.cursor) break;
@@ -1098,6 +1111,7 @@ export class Indexer {
       const windowResult = await this.db.transaction(async (storage) => {
         let wApplied = 0;
         let wMismatched = 0;
+        let wDeadLettered = 0;
         let wLastSeenCloseTime: number | null = null;
         const notifications: DecodedEvent[] = [];
         const seenEventIds = new Set<string>();
@@ -1111,20 +1125,34 @@ export class Indexer {
             if (!pendingEvents.has(eventId)) continue;
             const closeTime = parseCloseTime((raw as { ledgerClosedAt?: unknown }).ledgerClosedAt);
             if (closeTime !== null) wLastSeenCloseTime = closeTime;
-            const decoded = decodeEvent(raw);
-            if (!decoded) continue;
-            if ((await this.apply(decoded, storage, notifications)) !== "mismatched") wApplied += 1;
-            else wMismatched += 1;
+            let decoded: DecodedEvent | null = null;
+            try {
+              decoded = decodeEvent(raw);
+              if (!decoded) continue;
+              if ((await this.apply(decoded, storage, notifications)) !== "mismatched") wApplied += 1;
+              else wMismatched += 1;
+            } catch (err) {
+              await this.recordDeadLetter(raw, decoded, err, storage);
+              wDeadLettered += 1;
+            }
           }
           await this.markProjected([...pendingEvents], storage);
         }
 
         await this.checkpoint(nextCursor, storage);
-        return { applied: wApplied, mismatched: wMismatched, lastSeenCloseTime: wLastSeenCloseTime, notifications };
+        return {
+          applied: wApplied,
+          mismatched: wMismatched,
+          deadLettered: wDeadLettered,
+          lastSeenCloseTime: wLastSeenCloseTime,
+          notifications,
+        };
       });
 
       applied += windowResult.applied;
       mismatched += windowResult.mismatched;
+      this.status.deadLetteredEvents =
+        (this.status.deadLetteredEvents ?? 0) + windowResult.deadLettered;
       if (windowResult.lastSeenCloseTime !== null) lastSeenCloseTime = windowResult.lastSeenCloseTime;
       for (const n of windowResult.notifications) this.events.emit("applied", n);
       cursor = nextCursor;
@@ -1217,6 +1245,55 @@ export class Indexer {
     return pendingEvents;
   }
 
+  /**
+   * Move an event whose projection threw into the dead-letter table so the
+   * indexer can keep going instead of crashing the loop on the same event.
+   * The row keeps the original XDR payload and the error, and a replay updates
+   * the error and attempt count rather than duplicating it.
+   */
+  private async recordDeadLetter(
+    raw: rpc.Api.EventResponse,
+    decoded: DecodedEvent | null,
+    error: unknown,
+    storage: Storage = this.db,
+  ): Promise<void> {
+    const eventId = eventIdOf(raw);
+    const message = error instanceof Error ? error.message : String(error);
+    const failedAt = Math.floor(Date.now() / 1000);
+    logger.error(
+      { eventId, ledger: raw.ledger, txHash: raw.txHash, name: decoded?.name ?? null, err: error },
+      "event failed to project; dead-lettered",
+    );
+    try {
+      await storage.run(
+        `INSERT INTO dead_letter_events
+           (event_id, contract_id, ledger, tx_hash, event_index, topics, data, close_time, name, error, failed_at, attempts)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+         ON CONFLICT(event_id) DO UPDATE SET
+           error = excluded.error,
+           failed_at = excluded.failed_at,
+           name = excluded.name,
+           attempts = dead_letter_events.attempts + 1`,
+        [
+          eventId,
+          raw.contractId?.toString() ?? "",
+          raw.ledger,
+          raw.txHash,
+          raw.id ?? "",
+          JSON.stringify(raw.topic.map((topic) => topic.toXDR("base64"))),
+          raw.value.toXDR("base64"),
+          parseCloseTime((raw as { ledgerClosedAt?: unknown }).ledgerClosedAt),
+          decoded?.name ?? null,
+          message,
+          failedAt,
+        ],
+      );
+    } catch (deadLetterError) {
+      // A dead-letter write must not bring the indexer loop down either.
+      logger.error({ err: deadLetterError, eventId }, "failed to record dead-letter event");
+    }
+  }
+
   private async markProjected(eventIds: readonly string[], storage: Storage = this.db): Promise<void> {
     for (let i = 0; i < eventIds.length; i += RETAIN_CHUNK) {
       const chunk = eventIds.slice(i, i + RETAIN_CHUNK);
@@ -1265,8 +1342,13 @@ export class Indexer {
           value: xdr.ScVal.fromXDR(row.data, "base64"),
           ledgerClosedAt: row.close_time === null ? undefined : new Date(row.close_time * 1000).toISOString(),
         } as unknown as rpc.Api.EventResponse;
-        const decoded = decodeEvent(raw);
-        if (decoded && (await this.apply(decoded, storage)) === "applied") applied += 1;
+        try {
+          const decoded = decodeEvent(raw);
+          if (decoded && (await this.apply(decoded, storage)) === "applied") applied += 1;
+        } catch (err) {
+          await this.recordDeadLetter(raw, null, err, storage);
+          this.status.deadLetteredEvents = (this.status.deadLetteredEvents ?? 0) + 1;
+        }
       }
       return applied;
     });

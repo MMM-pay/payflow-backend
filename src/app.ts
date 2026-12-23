@@ -30,6 +30,7 @@ import { queryOnly, rejectReadBody } from "./routes/validate.ts";
 import { metrics, publishBuildInfo, publishBusinessMetrics, publishIndexerMetrics } from "./lib/metrics.ts";
 import { withSpan } from "./lib/telemetry.ts";
 import { getVersionInfo } from "./lib/version.ts";
+import { deprecationForPath, deprecationHeaders } from "./lib/deprecations.ts";
 
 /**
  * ReDoc's standalone browser bundle, read once when the app module loads.
@@ -244,6 +245,7 @@ function healthOf(runtime: NetworkRuntime): HealthResponse {
           mismatchedEvents: indexer.mismatchedEvents ?? 0,
           reconciliations: indexer.reconciliations ?? 0,
           corrections: indexer.corrections ?? 0,
+          deadLetteredEvents: indexer.deadLetteredEvents ?? 0,
           eventsLedger: indexer.eventsLedger ?? 0,
           eventsLag: indexer.eventsLag ?? 0,
           rawEventRetentionDays: indexer.rawEventRetentionDays ?? null,
@@ -428,6 +430,18 @@ export function createApp(
   if (config.REQUIRE_HTTPS === true) {
     app.use(requireHttps);
   }
+  // Deprecated routes answer with the standard Deprecation, Sunset and Link
+  // headers on every response, errors included, so a client sees the notice
+  // whether the call succeeds or not.
+  app.use((req, res, next) => {
+    const notice = deprecationForPath(req.path);
+    if (notice) {
+      for (const [name, value] of Object.entries(deprecationHeaders(notice))) {
+        res.setHeader(name, value);
+      }
+    }
+    next();
+  });
   // Compress JSON/text responses to reduce payloads. SSE and CSV responses
   // are streamed (and CSV respects backpressure), so buffering them for
   // compression would add latency and memory; they are excluded. Small
@@ -501,7 +515,15 @@ export function createApp(
         // errors included, so any wallet can sign in from a browser.
         origin: SEP10_PATH.test(req.url ?? "") ? "*" : corsAllowed,
         // Browsers hide non-safelisted response headers from scripts unless exposed.
-        exposedHeaders: ["X-Request-Id", "RateLimit", "RateLimit-Policy", "Retry-After"],
+        exposedHeaders: [
+          "X-Request-Id",
+          "RateLimit",
+          "RateLimit-Policy",
+          "Retry-After",
+          "Deprecation",
+          "Sunset",
+          "Link",
+        ],
       });
     }),
   );
