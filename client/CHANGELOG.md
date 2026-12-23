@@ -8,6 +8,10 @@ All notable changes to `@mmm-pay/payflow-client`. The format follows
 
 ### Added
 
+- `batchPlans(ids)` for `POST /api/v1/plans/batch`: up to 50 plans in one
+  request, with the `BatchPlansResponse` and `BatchPlanError` types.
+- `tokens({ cursor, limit })` for `GET /api/v1/tokens` and `token(id)` for
+  `GET /api/v1/tokens/:id`, with the `TokenPage` and `KnownToken` types.
 - `subscriberUpcoming(address, days?)` for
   `GET /api/v1/subscribers/:address/upcoming`: the charges a subscriber will
   be billed over the next `days`, merged across every active mandate, with

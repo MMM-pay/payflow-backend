@@ -7,6 +7,21 @@ All notable changes to payflow-backend. The format follows
 ## [Unreleased]
 
 ### Added
+- **Backfill a ledger range on demand (#237).** `npm run cli -- backfill --from
+  <ledger> --to <ledger> --yes` reprocesses one range behind the cursor, without
+  moving it, to recover from a gap without a full reindex. Ledgers past the
+  RPC's retention are read from `ARCHIVE_URL`. Later lifecycle events are
+  re-applied afterwards, so recovered history never overrides newer state.
+- **Token list (#234).** `GET /api/tokens` lists the tokens plans are priced in
+  with their symbol, name and decimals, next to the existing
+  `GET /api/tokens/:id`.
+- **Bulk plan lookup (#233).** `POST /api/plans/batch` returns up to 50 plans in
+  one call, with a per-id error for ids that do not exist.
+- **`HttpArchive` decodes what it reads.** Archive answers carry base64 XDR,
+  which was handed to the indexer unparsed; it is now parsed like an RPC
+  answer, and a paged request no longer sends `startLedger=undefined`.
+- **`axios` is overridden to 1.21 or later**, which fixes GHSA-6746-99mh-37fc;
+  `@stellar/stellar-sdk` pins the affected 1.20.0.
 - **GDPR right-to-erasure endpoint (#459).** `DELETE /api/v1/subscribers/:address/data`
   (also under the versioned and network aliases) lets a subscriber erase their
   personal data from the read-side projection after proving their address with

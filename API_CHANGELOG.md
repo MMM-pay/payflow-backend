@@ -75,6 +75,14 @@ release that ships them numbers them here.
 
 ### Added
 
+- `POST /api/plans/batch` — look up up to 50 plans in one request. The body is
+  `{ "ids": ["1", "2"] }`; the response is `{ "plans": { "1": {...} }, "errors":
+  { "999": { "code": "plan_not_found", "message": "..." } } }`. Deactivated
+  plans are included with `open: false`. More than 50 ids is `400
+  too_many_ids`; a malformed body or id is `400 invalid_ids` (#233).
+- `GET /api/tokens` — the tokens plans are priced in, ordered by id and paged
+  with `cursor` and `limit`, each with `symbol`, `name` and `decimals`. All
+  three are null while the token contract cannot be read (#234).
 - `committedMrr` on every plan (`GET /api/plans`, `GET /api/plans/:id`, and
   `GET /api/plans/:id/stats`) — committed monthly recurring revenue computed
   from the plan's active mandates and normalised to a 30-day month, as a
