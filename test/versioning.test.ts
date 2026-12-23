@@ -114,6 +114,7 @@ const ROUTES = [
   `/subscribers/${SUBSCRIBER}/dashboard`,
   `/vault/${SUBSCRIBER}`,
   `/vault/${SUBSCRIBER}/events`,
+  "/tokens",
   "/tokens/" + TOKEN,
   "/nope",
 ];

@@ -83,6 +83,24 @@ export interface TokenMetadata {
 }
 
 /**
+ * One entry of `GET /api/tokens`. `token` is the id exactly as plans store it.
+ * The metadata fields are all `null` when the contract could not be read.
+ */
+export interface KnownToken {
+  token: string;
+  symbol: string | null;
+  name: string | null;
+  decimals: number | null;
+}
+
+/** `GET /api/tokens`: the tokens plans are priced in, ordered by id. */
+export interface TokenPage {
+  tokens: KnownToken[];
+  /** Opaque cursor to fetch the page after this one; null on the final page. */
+  nextCursor: string | null;
+}
+
+/**
  * Token metadata joined onto a row's amounts. `null` means the token contract
  * could not be read (RPC unreachable, or the token is not an SAC); the amount
  * stays a string in the token's smallest unit either way, so a consumer must
@@ -346,6 +364,23 @@ export interface MandatePage {
   mandates: MandateRow[];
   /** Opaque cursor to fetch the page after this one; null on the final page. */
   nextCursor: string | null;
+}
+
+/** A per-id error in a batch plan lookup. */
+export interface BatchPlanError {
+  /** Stable error code; `plan_not_found` when no plan has that id. */
+  code: string;
+  message: string;
+}
+
+/**
+ * `POST /api/plans/batch`: the plans that exist, keyed by decimal id, plus an
+ * error object per id that does not. Deactivated plans are included with
+ * `open: false`, as in `GET /api/plans`.
+ */
+export interface BatchPlansResponse {
+  plans: Record<string, PlanRow>;
+  errors: Record<string, BatchPlanError>;
 }
 
 /** A per-id error in a batch mandate lookup. */

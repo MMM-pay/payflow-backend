@@ -510,6 +510,32 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         },
       },
     },
+    [p("/plans/batch")]: {
+      post: {
+        tags: ["plans"],
+        summary: "Batch plan lookup",
+        description:
+          "Look up up to 50 plans by id in one request. The body is `{ \"ids\": [\"1\", \"2\"] }`. Plans that exist are returned in `plans`, keyed by their decimal id, including deactivated ones (`open: false`); ids that do not exist get an entry in `errors`. Repeated ids are de-duped. Public read endpoint: no authentication is required.",
+        operationId: `batchPlans${operationSuffix(root)}`,
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": { schema: { $ref: "#/components/schemas/BatchPlanRequest" } },
+          },
+        },
+        responses: {
+          "200": {
+            description: "The found plans and the per-id errors.",
+            content: {
+              "application/json": { schema: { $ref: "#/components/schemas/BatchPlansResponse" } },
+            },
+          },
+          "400": errorResponse(
+            'More than 50 ids (error.code = "too_many_ids"), a malformed body or id (error.code = "invalid_ids"), or an unknown query parameter (error.code = "invalid_request").',
+          ),
+        },
+      },
+    },
     [p("/plans/{id}")]: {
       get: {
         tags: ["plans"],
@@ -1657,6 +1683,34 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         },
       },
     },
+    [p("/tokens")]: {
+      get: {
+        tags: ["tokens"],
+        summary: "The tokens plans are priced in",
+        description:
+          "Every distinct token a plan is priced in, ordered by id, with its symbol, name and decimals. When a token contract cannot be read its three metadata fields are null and the rest of the list is unaffected.",
+        operationId: `listTokens${operationSuffix(root)}`,
+        parameters: [
+          {
+            name: "cursor",
+            in: "query",
+            required: false,
+            description: "Opaque cursor from the previous page's `nextCursor`.",
+            schema: { type: "string" },
+          },
+          limitParameter(),
+        ],
+        responses: {
+          "200": {
+            description: "A page of tokens.",
+            content: {
+              "application/json": { schema: { $ref: "#/components/schemas/TokenPage" } },
+            },
+          },
+          "400": invalidRequest(),
+        },
+      },
+    },
     [p("/tokens/{id}")]: {
       get: {
         tags: ["tokens"],
@@ -2766,6 +2820,47 @@ function componentSchemas(): Record<string, SchemaObject> {
         },
       ],
     },
+    BatchPlanRequest: {
+      type: "object",
+      properties: {
+        ids: {
+          type: "array",
+          description: "Up to 50 plan ids, each a positive integer string (or integer).",
+          maxItems: 50,
+          items: {
+            oneOf: [
+              { type: "string", pattern: "^[0-9]+$" },
+              { type: "integer", minimum: 1 },
+            ],
+          },
+        },
+      },
+      required: ["ids"],
+    },
+    BatchPlanError: {
+      type: "object",
+      properties: {
+        code: { type: "string", example: "plan_not_found" },
+        message: { type: "string" },
+      },
+      required: ["code", "message"],
+    },
+    BatchPlansResponse: {
+      type: "object",
+      properties: {
+        plans: {
+          type: "object",
+          description: "Found plans, keyed by their decimal id.",
+          additionalProperties: { $ref: "#/components/schemas/Plan" },
+        },
+        errors: {
+          type: "object",
+          description: "Ids that do not exist, keyed by their decimal id.",
+          additionalProperties: { $ref: "#/components/schemas/BatchPlanError" },
+        },
+      },
+      required: ["plans", "errors"],
+    },
     BatchMandateRequest: {
       type: "object",
       properties: {
@@ -3527,6 +3622,28 @@ function componentSchemas(): Record<string, SchemaObject> {
         events: { type: "array", items: { $ref: "#/components/schemas/VaultEvent" } },
       },
       required: ["address", "events"],
+    },
+    KnownToken: {
+      type: "object",
+      description: "The metadata fields are all null when the token contract could not be read.",
+      properties: {
+        token: { type: "string", description: "The token id exactly as plans carry it." },
+        symbol: { type: ["string", "null"] },
+        name: { type: ["string", "null"] },
+        decimals: { type: ["integer", "null"], description: "Digits after the decimal point." },
+      },
+      required: ["token", "symbol", "name", "decimals"],
+    },
+    TokenPage: {
+      type: "object",
+      properties: {
+        tokens: { type: "array", items: { $ref: "#/components/schemas/KnownToken" } },
+        nextCursor: {
+          type: ["string", "null"],
+          description: "Opaque cursor to fetch the next page; null when this is the final page.",
+        },
+      },
+      required: ["tokens", "nextCursor"],
     },
     TokenMetadata: {
       type: "object",

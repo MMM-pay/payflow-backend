@@ -234,6 +234,18 @@ export const chargeCursorSchema = z
     return { ledger: decoded.ledger, txHash: decoded.txHash };
   });
 
+/** An id in a batch lookup body: a positive integer string or number. */
+export const batchIdSchema = z
+  .union([
+    z.string().regex(/^\d+$/, "must be a positive integer"),
+    z.number().int("must be a positive integer"),
+  ])
+  .transform(Number)
+  .refine(
+    (value) => Number.isSafeInteger(value) && value > 0,
+    "must be a positive integer",
+  );
+
 /**
  * An absent or empty query value.
  *

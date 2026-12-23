@@ -307,6 +307,7 @@ describe("the OpenAPI document", () => {
     const spec = await getSpec();
     for (const path of [
       "/api/plans",
+      "/api/plans/batch",
       "/api/plans/{id}",
       "/api/plans/{id}/stats",
       "/api/mandates",
@@ -323,6 +324,7 @@ describe("the OpenAPI document", () => {
       "/api/subscribers/{address}/upcoming",
       "/api/vault/{address}",
       "/api/vault/{address}/events",
+      "/api/tokens",
       "/api/tokens/{id}",
       "/api/protocol",
       "/api/stats",
