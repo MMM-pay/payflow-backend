@@ -52,6 +52,9 @@
     "redoc": "^3.4.1",
     "zod": "^4.6.7"
   },
+  "overrides": {
+    "axios": "^1.21.0"
+  },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "@apidevtools/swagger-parser": "^13.1.0",
