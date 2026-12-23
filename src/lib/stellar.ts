@@ -21,7 +21,8 @@ export type RpcLike = Pick<
   | "simulateTransaction"
   /** Account entries (signers, thresholds) for SEP-10 sign-in. */
   | "getLedgerEntries"
->;
+> &
+  Partial<Pick<rpc.Server, "getLedgers">>;
 
 /**
  * The RPC calls the keeper needs. A subset of {@link RpcLike} with
@@ -176,6 +177,15 @@ export class FailoverRpc implements RpcStatus {
 
   async getEvents(request: rpc.Api.GetEventsRequest): Promise<rpc.Api.GetEventsResponse> {
     return this.run("getEvents", (server) => server.getEvents(request));
+  }
+
+  async getLedgers(request: rpc.Api.GetLedgersRequest): Promise<rpc.Api.GetLedgersResponse> {
+    return this.run("getLedgers", (server) => {
+      if (typeof server.getLedgers !== "function") {
+        throw new Error("getLedgers is not supported by this RPC endpoint");
+      }
+      return server.getLedgers(request);
+    });
   }
 
   async getAccount(address: string): Promise<Account> {

@@ -7,6 +7,15 @@ All notable changes to payflow-backend. The format follows
 ## [Unreleased]
 
 ### Added
+- **GDPR right-to-erasure endpoint (#459).** `DELETE /api/v1/subscribers/:address/data`
+  (also under the versioned and network aliases) lets a subscriber erase their
+  personal data from the read-side projection after proving their address with
+  a SEP-10 JWT. Subscriber-linked rows are soft-deleted with an `erased_at`
+  timestamp; subscriber-facing reads exclude them, while aggregate totals and
+  counts stay for merchant revenue and protocol statistics. A `subscriber_erasures`
+  registry keeps erasure idempotent and reapplies it after a projection rebuild.
+  Nothing is removed from chain or the raw event archive. Documented in
+  `docs/THREAT_MODEL.md`.
 - **Batch mandate status lookup (#453).** `POST /api/mandates/batch` takes up to
   50 ids in one request and returns a map of id to mandate object, with a
   per-id error for ids that do not exist; more than 50 ids is

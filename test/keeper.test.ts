@@ -16,6 +16,7 @@ import { loadConfig } from "../src/config.ts";
 import { logger } from "../src/lib/logger.ts";
 import type { ChargeStreakEvent } from "../src/lib/webhooks.ts";
 import type { Config } from "../src/config.ts";
+import { metrics } from "../src/lib/metrics.ts";
 
 const MERCHANT = "GB343X4K4TIYARSAAQZ55RIZY2YLFNOQCM3LNQSRBV56TMVGIF55WCOH";
 const SUBSCRIBER = "GAIJKXL3Q45ZR32QRDVPUDD4DPLT5GYCHJFESQPHHWJRYX4YZCG25JJR";
@@ -1012,6 +1013,7 @@ describe("keeper vault balance check", () => {
   });
 
   test("skips a mandate the vault cannot cover, and logs the shortfall once", async () => {
+    metrics.reset();
     const db = openDatabase(":memory:");
     insertPlan(db, 1, TOKEN);
     insertMandate(db, 1, 1_000, "1000");
@@ -1040,7 +1042,17 @@ describe("keeper vault balance check", () => {
       required: "1000",
       balance: "400",
       shortfall: "600",
+      reason: "preflight_skip",
     });
+    const attempt = db
+      .prepare("SELECT result, error_code, shortfall FROM charge_attempts")
+      .get() as { result: string; error_code: string; shortfall: string | null };
+    assert.deepEqual(
+      { ...attempt },
+      { result: "skipped", error_code: "preflight_skip", shortfall: "600" },
+      "the skip records its preflight_skip reason",
+    );
+    assert.equal(metrics.value("keeper_preflight_skips"), 1, "the skip is counted");
     db.close();
   });
 
@@ -1750,9 +1762,9 @@ describe("keeper failing streaks", () => {
     assert.deepEqual(
       skipped.map((a) => [a.result, a.error_code, a.shortfall, a.failures]),
       [
-        ["skipped", "INSUFFICIENT_BALANCE", "600", 1],
-        ["skipped", "INSUFFICIENT_BALANCE", "600", 2],
-        ["skipped", "INSUFFICIENT_BALANCE", "600", 3],
+        ["skipped", "preflight_skip", "600", 1],
+        ["skipped", "preflight_skip", "600", 2],
+        ["skipped", "preflight_skip", "600", 3],
       ],
     );
     assert.equal(events.length, 1);
@@ -1966,7 +1978,7 @@ describe("keeper per-mandate backoff (#248)", () => {
       const row = attemptsOf(db).at(-1)!;
       assert.deepEqual(
         { result: row.result, code: row.error_code, failures: row.failures, retryAt: row.retry_at },
-        { result: "skipped", code: "INSUFFICIENT_BALANCE", failures, retryAt: now + wait },
+        { result: "skipped", code: "preflight_skip", failures, retryAt: now + wait },
         `shortfall ${failures} waits ${wait} s`,
       );
       assert.deepEqual(await keeper.findDue(now + wait - 1), [], "not retried early");
@@ -2179,7 +2191,7 @@ describe("keeper per-mandate backoff (#248)", () => {
       [
         "warn",
         "mandate backing off after a failed charge",
-        { mandateId: 1, failures: 1, reason: "mandate", errorCode: "INSUFFICIENT_BALANCE", retryAt: START + 60, retryIn: 60 },
+        { mandateId: 1, failures: 1, reason: "mandate", errorCode: "preflight_skip", retryAt: START + 60, retryIn: 60 },
       ],
       [
         "warn",

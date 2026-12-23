@@ -7,7 +7,7 @@ import { createApp } from "../src/app.ts";
 import type { Config } from "../src/config.ts";
 import type { DecodedEvent } from "../src/lib/stellar.ts";
 import type { PlanPage, PlanRow, PlanStatsResponse } from "../src/routes/types.ts";
-import { getPlanById, getPlanStats, listPlans } from "../src/lib/queries.ts";
+import { getPlanById, getPlanStats } from "../src/lib/queries.ts";
 import { asStorage } from "../src/lib/store/index.ts";
 import { testAddress } from "./addresses.ts";
 

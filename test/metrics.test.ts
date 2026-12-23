@@ -191,6 +191,7 @@ describe("GET /metrics", () => {
       "payflow_charges_settled_total",
       "payflow_charges_failed_total",
       "payflow_keeper_passes_total",
+      "payflow_keeper_preflight_skips_total",
     ]) {
       assert.ok(body.includes(name), `${name} is published`);
     }

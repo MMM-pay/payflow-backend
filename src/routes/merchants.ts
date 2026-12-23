@@ -10,6 +10,7 @@ import {
   getMerchantChurn,
   getMerchantCohorts,
   getMerchantRevenue,
+  listMerchantTokenRevenue,
 } from "../lib/queries.ts";
 import { listMerchantSubscribersPage } from "../lib/pagination.ts";
 import { churnBucketSize } from "../lib/churn.ts";
@@ -472,6 +473,21 @@ export function merchantsRouter(
       ],
     };
     res.json(body);
+  });
+
+  /**
+   * `GET /merchants/:address/revenue/tokens`: revenue split per settlement
+   * token for merchants running multi-token catalogues.
+   *
+   * Returns the total collected amount and MRR (monthly recurring revenue)
+   * broken down by token, drawn from settled charges and active mandates.
+   */
+  r.get("/merchants/:address/revenue/tokens", async (req, res) => {
+    const address = validate(req, res, "address", addressSchema, req.params.address);
+    if (!address.ok) return;
+
+    const body = await listMerchantTokenRevenue(db, address.value);
+    res.json({ tokens: body });
   });
 
   return r;

@@ -37,6 +37,14 @@ const optionalSecret = z
     (value) => value === undefined || StrKey.isValidEd25519SecretSeed(value),
     "must be a valid Stellar secret seed",
   );
+const optionalAccount = z
+  .string()
+  .optional()
+  .transform((value) => (value === "" ? undefined : value))
+  .refine(
+    (value) => value === undefined || StrKey.isValidEd25519PublicKey(value),
+    "must be a valid Stellar account address",
+  );
 const postgresUrl = z.preprocess(
   (value) => (value === "" ? undefined : value),
   z
@@ -112,6 +120,21 @@ const adminTokensSchema = z.array(
   }).strict(),
 ).max(100, "at most 100 admin tokens may be configured");
 
+const corsOriginsSchema = z
+  .string()
+  .default("")
+  .transform((value, ctx) => {
+    try {
+      return corsOrigins(value);
+    } catch (err) {
+      ctx.addIssue({
+        code: "custom",
+        message: err instanceof Error ? err.message : "invalid origin list",
+      });
+      return z.NEVER;
+    }
+  });
+
 const schema = z.object({
   STELLAR_NETWORK: z.string().default("testnet"),
   /** One or more RPC endpoints; the client fails over between them. */
@@ -145,6 +168,15 @@ const schema = z.object({
   NETWORKS: z.string().default(""),
 
   KEEPER_SECRET: optionalSecret,
+  /**
+   * Dedicated account that pays keeper transaction fees (#449). When set,
+   * the keeper wraps each transaction in a fee-bump whose fee source is this
+   * account, so the signing keys need not hold the fee funds. The fee account
+   * must exist and authorize the signing key (the signing key signs both the
+   * inner transaction and the fee bump). Leave empty to keep the signing
+   * account paying its own fees.
+   */
+  KEEPER_FEE_ACCOUNT: optionalAccount,
   /**
    * Standby key for zero-downtime rotation. When set, the keeper falls back
    * to it if `KEEPER_SECRET` becomes unusable mid-pass, and accepts it as the
@@ -393,24 +425,15 @@ const schema = z.object({
   DATABASE_STATEMENT_TIMEOUT_MS: z.coerce.number().int().positive().default(30_000),
   DATABASE_PATH: z.string().default("./payflow.db"),
   /**
-   * Comma-separated exact origins a browser may call the API from. Empty
-   * (the default) allows none; `*` allows every origin. Validated at startup
-   * so a typo fails the boot instead of silently matching no request.
+   * Comma-separated exact origins a browser may call the API from (#466).
+   * Empty (the default) allows only same-origin requests; `*` allows every
+   * origin. Validated at startup so a typo fails the boot instead of silently
+   * matching no request. `CORS_ORIGIN` is accepted as a backward-compatible
+   * alias.
    */
-  CORS_ORIGIN: z
-    .string()
-    .default("")
-    .transform((value, ctx) => {
-      try {
-        return corsOrigins(value);
-      } catch (err) {
-        ctx.addIssue({
-          code: "custom",
-          message: err instanceof Error ? err.message : "invalid origin list",
-        });
-        return z.NEVER;
-      }
-    }),
+  CORS_ORIGINS: corsOriginsSchema,
+  /** Backward-compatible alias of `CORS_ORIGINS`. */
+  CORS_ORIGIN: corsOriginsSchema,
   /** Read only to pick the `REQUIRE_HTTPS` default. */
   NODE_ENV: z.string().default("development"),
   /**
@@ -649,8 +672,21 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   ) {
     throw new Error("SEP10_SIGNING_KEY requires SEP10_JWT_SECRET and SEP10_HOME_DOMAIN to be set");
   }
+  const emptyOrigins = (value: "*" | string[]): boolean => value !== "*" && value.length === 0;
+  const primary = parsed.data.CORS_ORIGINS;
+  const legacy = parsed.data.CORS_ORIGIN;
+  if (
+    !emptyOrigins(primary) &&
+    !emptyOrigins(legacy) &&
+    JSON.stringify(primary) !== JSON.stringify(legacy)
+  ) {
+    throw new Error("Set CORS_ORIGINS or CORS_ORIGIN, not both with different values");
+  }
+  const cors = emptyOrigins(primary) ? legacy : primary;
   return {
     ...parsed.data,
+    CORS_ORIGINS: cors,
+    CORS_ORIGIN: cors,
     REQUIRE_HTTPS: parsed.data.REQUIRE_HTTPS ?? parsed.data.NODE_ENV === "production",
   };
 }

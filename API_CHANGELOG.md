@@ -86,6 +86,15 @@ release that ships them numbers them here.
   `indexer.deadLetteredEvents`.
 - `Deprecation`, `Sunset` and `Link` response headers on endpoints slated for
   removal, plus `deprecated: true` on their OpenAPI operations (#231).
+- `reorgs` and `lastReorgLedger` on `/health`'s `indexer` object — count of
+  detected ledger reorganisations and the last canonical ledger kept when the
+  projection was reconciled (#236).
+- `DELETE /api/subscribers/:address/data` (also under `/api/v1`, `/api/v2` and
+  the network aliases) — GDPR right to erasure in the read-side projection.
+  Requires a SEP-10 JWT whose subject equals `:address`. Soft-deletes the
+  subscriber's rows with an `erased_at` timestamp, excludes them from
+  subscriber-facing reads, and keeps aggregate totals for merchant revenue.
+  Repeat calls are idempotent and keep the original timestamp (#459).
 - `rate` on `GET /api/merchants/:address/churn` — subscriber cancellations
   divided by mandates active at the start of the selected trailing window.
   `?days=` selects 1–3,650 days (default 30); a zero active base reports a

@@ -7,7 +7,6 @@ import type { Config } from "../src/config.ts";
 import { PayflowClient } from "../src/client/index.ts";
 
 const config = { CORS_ORIGIN: "*" } as unknown as Config;
-const MERCHANT = "GB343X4K4TIYARSAAQZ55RIZY2YLFNOQCM3LNQSRBV56TMVGIF55WCOH";
 
 describe("deprecation headers (#231)", () => {
   const db = openDatabase(":memory:");
