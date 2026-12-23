@@ -131,6 +131,23 @@ describe("typed api client", () => {
     });
   });
 
+  test("looks up a batch of plans", async () => {
+    const result = await client.batchPlans([1, "999"]);
+    assert.equal(result.plans["1"]?.name, "Pro Monthly");
+    assert.equal(result.errors["999"]?.code, "plan_not_found");
+    await assert.rejects(client.batchPlans(["nope"]), PayflowApiError);
+  });
+
+  test("lists tokens and reads one", async () => {
+    const page = await client.tokens({ limit: 10 });
+    // No reader is wired here, so the metadata is null and the id still shows.
+    assert.deepEqual(page, {
+      tokens: [{ token: "C", symbol: null, name: null, decimals: null }],
+      nextCursor: null,
+    });
+    await assert.rejects(client.token("nope"), PayflowApiError);
+  });
+
   test("fetches per-plan statistics", async () => {
     const stats = await client.planStats(1);
     assert.equal(stats.planId, 1);

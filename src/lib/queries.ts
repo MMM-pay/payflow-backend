@@ -250,6 +250,36 @@ export async function getPlanById(db: Storage, id: number): Promise<PlanRow | un
   return enriched;
 }
 
+/** Look up a set of plans by on-chain id in one read; unknown ids are absent. */
+export async function getPlansByIds(db: Storage, planIds: readonly number[]): Promise<PlanRow[]> {
+  const ids = [...new Set(planIds)];
+  if (ids.length === 0) return [];
+  const rows = await db.all<PlanRow>(
+    `SELECT plans.*, COALESCE(plan_subscriber_counts.active_subscribers, 0) AS "activeSubscribers"
+       FROM plans
+       LEFT JOIN plan_subscriber_counts ON plan_subscriber_counts.plan_id = plans.id
+      WHERE plans.id IN (${ids.map(() => "?").join(", ")})`,
+    ids,
+  );
+  return withCommittedMrr(db, rows);
+}
+
+/**
+ * The distinct token ids plans are priced in, in ascending order, starting
+ * after `after`. One extra row tells whether a further page exists.
+ */
+export async function listPlanTokens(
+  db: Storage,
+  filter: { after?: string | undefined; limit: number },
+): Promise<{ tokens: string[]; next: string | null }> {
+  const rows = await db.all<{ token: string }>(
+    `SELECT DISTINCT token FROM plans WHERE token > ? ORDER BY token LIMIT ?`,
+    [filter.after ?? "", filter.limit + 1],
+  );
+  const tokens = rows.slice(0, filter.limit).map((row) => row.token);
+  return { tokens, next: rows.length > filter.limit ? tokens[tokens.length - 1]! : null };
+}
+
 /** A merchant's self-declared profile, or undefined when it never set one. */
 export async function getMerchantProfile(
   db: Storage,

@@ -26,6 +26,7 @@ import {
 import { sendApiError } from "./errors.ts";
 import {
   addressSchema,
+  batchIdSchema,
   chargeCursorSchema,
   cursorSchema,
   dateBoundSchema,
@@ -50,18 +51,6 @@ const MAX_IDS = 100;
 
 /** Upper bound on ids in one `POST /mandates/batch` request. */
 const MAX_BATCH_IDS = 50;
-
-/** A mandate id in a batch body: a positive integer string or number. */
-const batchIdSchema = z
-  .union([
-    z.string().regex(/^\d+$/, "must be a positive integer"),
-    z.number().int("must be a positive integer"),
-  ])
-  .transform(Number)
-  .refine(
-    (value) => Number.isSafeInteger(value) && value > 0,
-    "must be a positive integer",
-  );
 
 const INVALID_CURSOR = "must be a cursor returned by the API";
 
