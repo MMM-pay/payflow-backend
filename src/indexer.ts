@@ -131,6 +131,14 @@ function lifecycleStatus(row: LifecycleRow): { status: string; endedBy: string |
 
 /** RPC caps a single getEvents window; stay well inside it. */
 const LEDGER_WINDOW_MAX = 8_000;
+/**
+ * Recent indexed ledgers whose hashes are kept for reorg detection (#236).
+ * The window bounds both the stored rows and the conservative rollback when
+ * the RPC cannot provide the old chain's hashes for an exact fork point.
+ */
+export const REORG_WINDOW_LEDGERS = 64;
+/** Ledgers requested per `getLedgers` page when tracking hashes. */
+const LEDGER_HASH_PAGE = 200;
 /** Ledgers per batch when `INDEXER_BATCH_SIZE` is not set. */
 const DEFAULT_BATCH_SIZE = LEDGER_WINDOW_MAX;
 const PAGE_LIMIT = 200;
@@ -155,8 +163,54 @@ function eventIdOf(raw: rpc.Api.EventResponse): string {
   );
 }
 
+/** Render a hash value (hex string, bytes, or XDR Hash) as a hex string. */
+function hashToHex(value: unknown): string | undefined {
+  if (typeof value === "string") return value === "" ? undefined : value;
+  if (value instanceof Uint8Array) return Buffer.from(value).toString("hex");
+  if (Array.isArray(value)) return Buffer.from(value as number[]).toString("hex");
+  if (value !== null && typeof value === "object") {
+    const candidate = value as { toXDR?: (encoding?: string) => unknown };
+    if (typeof candidate.toXDR === "function") {
+      try {
+        const encoded = candidate.toXDR("hex");
+        if (typeof encoded === "string" && encoded !== "") return encoded;
+        if (encoded instanceof Uint8Array) return Buffer.from(encoded).toString("hex");
+      } catch {
+        // Fall through to the generic string conversion below.
+      }
+    }
+    try {
+      const rendered = String(value);
+      if (rendered !== "" && rendered !== "[object Object]") return rendered;
+    } catch {
+      // Ignore values whose string conversion fails.
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Ledger hashes carried by `getLatestLedger`: `id` is the hash of the latest
+ * ledger and `headerXdr.previousLedgerHash` (when present) is the hash of the
+ * ledger just below it. Either may be absent in a minimal RPC response.
+ */
+function latestLedgerHashes(response: unknown): { latest?: string; previous?: string } {
+  const res = response as {
+    id?: unknown;
+    sequence?: unknown;
+    headerXdr?: { previousLedgerHash?: unknown } | null;
+  };
+  const latest = typeof res.id === "string" && res.id !== "" ? res.id : hashToHex(res.id);
+  const previous = hashToHex(res.headerXdr?.previousLedgerHash);
+  return {
+    ...(latest === undefined ? {} : { latest }),
+    ...(previous === undefined ? {} : { previous }),
+  };
+}
+
 /** The RPC calls the indexer makes. Narrow so tests can supply a fake. */
-export type IndexerRpc = Pick<rpc.Server, "getLatestLedger" | "getHealth" | "getEvents">;
+export type IndexerRpc = Pick<rpc.Server, "getLatestLedger" | "getHealth" | "getEvents"> &
+  Partial<Pick<rpc.Server, "getLedgers">>;
 
 /** A full-history archive able to re-serve a ledger range the RPC no longer
  * keeps. Only `getEvents` is needed (see `lib/stellar.ts`). */
@@ -226,6 +280,11 @@ export interface IndexerStatus {
    */
   corrections?: number;
   /**
+   * Events whose projection threw and was moved to the dead-letter table
+   * since process start. Reported on `/health`.
+   */
+  deadLetteredEvents?: number;
+  /**
    * How many days raw events are kept before they are pruned. Zero means
    * events are kept indefinitely. Set by the operator via
    * `RAW_EVENT_RETENTION_DAYS` (or `DATA_RETENTION_DAYS` as a fallback).
@@ -238,6 +297,15 @@ export interface IndexerStatus {
    * `events` table completed. Null until the first prune pass has run.
    */
   lastPrunedAt?: number | null;
+  /**
+   * Ledger reorganisations detected and reconciled since process start (#236).
+   * A growing count means the RPC's chain history changed beneath the
+   * projection; the indexer rebuilt from the fork ledger and re-read the
+   * affected ledgers.
+   */
+  reorgs?: number;
+  /** Last ledger kept as canonical when a reorg was reconciled, or null. */
+  lastReorgLedger?: number | null;
 }
 
 export class Indexer {
@@ -258,8 +326,11 @@ export class Indexer {
     paused: false,
     eventsLedger: 0,
     eventsLag: 0,
+    deadLetteredEvents: 0,
     rawEventRetentionDays: undefined,
     lastPrunedAt: null,
+    reorgs: 0,
+    lastReorgLedger: null,
   };
   /** Events since process start that failed spec validation. */
   get mismatchedEvents(): number {
@@ -360,6 +431,8 @@ export class Indexer {
 
   /** The archive used to backfill a gap, if ARCHIVE_URL was configured. */
   private readonly archive: Archive | undefined;
+  /** Oldest ledger the RPC last reported serving; bounds hash tracking. */
+  private oldestLedgerSeen = 0;
 
   /**
    * Where the current progress interval started: the cursor, the wall-clock
@@ -512,6 +585,7 @@ export class Indexer {
   private async firstLedger(saved: number): Promise<number> {
     const health = await this.server.getHealth();
     const oldest = health.oldestLedger;
+    if (oldest > 0) this.oldestLedgerSeen = oldest;
     const startSetting = "startLedger" in this.config ? this.config.startLedger : this.config.INDEXER_START_LEDGER;
     const wanted = saved > 0 ? saved : startSetting;
     if (wanted > 0 && wanted >= oldest) return wanted;
@@ -556,6 +630,244 @@ export class Indexer {
     );
   }
 
+  /** Where indexing starts when the database has no saved cursor. */
+  private get configuredStartLedger(): number {
+    return "startLedger" in this.config ? this.config.startLedger : this.config.INDEXER_START_LEDGER;
+  }
+
+  /** The oldest ledger the RPC serves, cached after the first read. */
+  private async knownOldestLedger(): Promise<number> {
+    if (this.oldestLedgerSeen > 0) return this.oldestLedgerSeen;
+    try {
+      const health = await this.server.getHealth();
+      const oldest = Number(health.oldestLedger);
+      if (Number.isFinite(oldest) && oldest > 0) {
+        this.oldestLedgerSeen = oldest;
+        return oldest;
+      }
+    } catch {
+      // Fall through: an unknown oldest ledger only widens the conservative
+      // floor used when an exact fork point is unavailable.
+    }
+    return 1;
+  }
+
+  /** Store one indexed ledger's hash for reorg detection (#236). */
+  private async saveLedgerHash(
+    ledger: number,
+    hash: string,
+    storage: Storage = this.db,
+  ): Promise<void> {
+    await storage.run(
+      `INSERT INTO ledger_hashes (ledger, hash) VALUES (?, ?)
+       ON CONFLICT(ledger) DO UPDATE SET hash = excluded.hash`,
+      [ledger, hash],
+    );
+  }
+
+  /**
+   * Read ledger hashes in [start, end) from `getLedgers`. Returns an empty map
+   * when the RPC has no `getLedgers` method or the range is empty. Pagination
+   * uses the response cursor; a page reaching `end` or an empty page ends the
+   * read, so overlapping pages cannot loop.
+   */
+  private async fetchLedgerHashes(
+    start: number,
+    end: number,
+  ): Promise<Map<number, string>> {
+    const hashes = new Map<number, string>();
+    const getLedgers = this.server.getLedgers;
+    if (!getLedgers || end <= start) return hashes;
+    let cursor: string | undefined;
+    for (let guard = 0; guard < 10_000; guard += 1) {
+      const request = cursor
+        ? { pagination: { cursor, limit: LEDGER_HASH_PAGE } }
+        : { startLedger: start, pagination: { limit: Math.min(LEDGER_HASH_PAGE, end - start) } };
+      const response = (await getLedgers.call(this.server, request as rpc.Api.GetLedgersRequest)) as unknown as {
+        ledgers?: Array<{ sequence?: number | string; hash?: string }>;
+        cursor?: unknown;
+      };
+      const ledgers = response.ledgers ?? [];
+      for (const entry of ledgers) {
+        const sequence = Number(entry.sequence);
+        if (
+          Number.isFinite(sequence) &&
+          sequence >= start &&
+          sequence < end &&
+          typeof entry.hash === "string" &&
+          entry.hash !== ""
+        ) {
+          hashes.set(sequence, entry.hash);
+        }
+      }
+      const last = ledgers[ledgers.length - 1];
+      const lastSequence = last ? Number(last.sequence) : Number.NaN;
+      const nextCursor = response.cursor;
+      if (
+        ledgers.length === 0 ||
+        !Number.isFinite(lastSequence) ||
+        lastSequence >= end - 1 ||
+        typeof nextCursor !== "string" ||
+        nextCursor === "" ||
+        nextCursor === cursor
+      ) {
+        break;
+      }
+      cursor = nextCursor;
+    }
+    return hashes;
+  }
+
+  /**
+   * Keep the hashes of the most recent indexed ledgers. Called at the end of
+   * a pass (and while caught up), so the next pass can compare them with the
+   * RPC's current chain. A failure here only logs: reorg detection retries on
+   * the next pass and never breaks indexing.
+   */
+  private async recordRecentLedgerHashes(cursor: number): Promise<void> {
+    if (!this.server.getLedgers || cursor <= 1) return;
+    try {
+      const oldest = await this.knownOldestLedger();
+      const end = cursor;
+      const start = Math.max(oldest, end - REORG_WINDOW_LEDGERS);
+      if (start >= end) return;
+      const hashes = await this.fetchLedgerHashes(start, end);
+      if (hashes.size === 0) return;
+      await this.db.transaction(async (storage) => {
+        for (const [ledger, hash] of hashes) {
+          await this.saveLedgerHash(ledger, hash, storage);
+        }
+        await storage.run("DELETE FROM ledger_hashes WHERE ledger < ?", [
+          end - REORG_WINDOW_LEDGERS,
+        ]);
+      });
+    } catch (err) {
+      logger.warn(
+        { err: err instanceof Error ? err.message : String(err) },
+        "could not record recent ledger hashes; reorg detection will retry",
+      );
+    }
+  }
+
+  /**
+   * Compare stored recent ledger hashes with the RPC's current chain. Returns
+   * the last ledger still canonical before the first mismatch (the fork point),
+   * or null when no stored hash diverged. When the exact predecessor hash is
+   * unavailable, the rollback is conservative: it rewinds one tracking window
+   * below the first mismatch, then re-indexes forward from the RPC, which is
+   * always safe because applies are idempotent.
+   */
+  private async detectReorg(
+    latestRes: rpc.Api.GetLatestLedgerResponse,
+    latest: number,
+    savedCursor: number,
+  ): Promise<number | null> {
+    const stored = await this.db.all<{ ledger: number | string; hash: string }>(
+      "SELECT ledger, hash FROM ledger_hashes ORDER BY ledger ASC",
+    );
+    if (stored.length === 0) return null;
+    const oldest = await this.knownOldestLedger();
+    const chain = new Map<number, string>();
+    const { latest: latestHash, previous: previousHash } = latestLedgerHashes(latestRes);
+    if (latestHash) chain.set(latest, latestHash);
+    if (previousHash && latest > 1) chain.set(latest - 1, previousHash);
+    if (this.server.getLedgers) {
+      const first = Number(stored[0]!.ledger);
+      const last = Number(stored[stored.length - 1]!.ledger);
+      const start = Math.max(oldest, first);
+      const end = Math.min(latest, last) + 1;
+      if (start < end && end > oldest) {
+        try {
+          const fetched = await this.fetchLedgerHashes(start, end);
+          for (const [ledger, hash] of fetched) chain.set(ledger, hash);
+        } catch (err) {
+          logger.warn(
+            { err: err instanceof Error ? err.message : String(err) },
+            "could not read ledger hashes for reorg check; continuing with available hashes",
+          );
+        }
+      }
+    }
+    let firstDivergent: number | null = null;
+    let lastMatched: number | null = null;
+    for (const row of stored) {
+      const sequence = Number(row.ledger);
+      const current = chain.get(sequence);
+      if (current !== undefined) {
+        if (row.hash !== current) {
+          firstDivergent = sequence;
+          break;
+        }
+        lastMatched = sequence;
+        continue;
+      }
+      // A stored ledger above the chain head no longer exists on this chain.
+      if (sequence > latest) {
+        firstDivergent = sequence;
+        break;
+      }
+      // Below the retention window (or unreadable without getLedgers): skip.
+    }
+    if (firstDivergent === null) return null;
+    let fork: number;
+    if (lastMatched !== null && lastMatched < firstDivergent) {
+      fork = lastMatched;
+    } else {
+      fork = firstDivergent - 1 - REORG_WINDOW_LEDGERS;
+    }
+    const floor = Math.max(
+      0,
+      oldest - 1,
+      this.configuredStartLedger > 0 ? this.configuredStartLedger - 1 : 0,
+    );
+    if (fork < floor) fork = floor;
+    if (fork > latest) fork = latest;
+    logger.warn(
+      {
+        forkLedger: fork,
+        firstDivergent,
+        lastMatched,
+        storedFrom: Number(stored[0]!.ledger),
+        storedTo: Number(stored[stored.length - 1]!.ledger),
+        latest,
+        savedCursor,
+      },
+      "ledger reorganisation detected",
+    );
+    return fork;
+  }
+
+  /**
+   * Reconcile the projection after a reorg: drop raw events from orphaned
+   * ledgers, rebuild the projection from the remaining canonical events, and
+   * rewind the cursor to the ledger after the fork so the next read re-indexes
+   * the new chain branch.
+   */
+  private async reconcileReorg(fork: number): Promise<void> {
+    const orphaned = await this.db.get<{ n: number | string }>(
+      "SELECT COUNT(*) AS n FROM events WHERE ledger > ?",
+      [fork],
+    );
+    await this.db.run("DELETE FROM events WHERE ledger > ?", [fork]);
+    await this.db.run("DELETE FROM ledger_hashes WHERE ledger > ?", [fork]);
+    const rebuilt = await this.rebuildProjections();
+    await this.checkpoint(fork + 1);
+    this.status.cursor = fork + 1;
+    this.status.reorgs = (this.status.reorgs ?? 0) + 1;
+    this.status.lastReorgLedger = fork;
+    await this.merchantCache.clear();
+    metrics.increment("indexer_reorgs", 1, { network: this.networkLabel });
+    logger.warn(
+      {
+        forkLedger: fork,
+        cursor: fork + 1,
+        orphanedEvents: Number(orphaned?.n ?? 0),
+        rebuiltEvents: rebuilt,
+      },
+      "projection reconciled after ledger reorganisation",
+    );
+  }
+
   /**
    * Re-apply every contract event in [start, end) from the full-history
    * archive, then advance the cursor to `end`. Writes are idempotent, so a
@@ -580,8 +892,15 @@ export class Indexer {
         }
         const pending = await this.retain(raw);
         if (!pending) continue;
-        const decoded = decodeEvent(raw);
-        if (decoded && (await this.apply(decoded)) !== "mismatched") applied += 1;
+        try {
+          const decoded = decodeEvent(raw);
+          if (decoded) {
+            if ((await this.apply(decoded)) !== "mismatched") applied += 1;
+          }
+        } catch (err) {
+          await this.recordDeadLetter(raw, null, err);
+          this.status.deadLetteredEvents = (this.status.deadLetteredEvents ?? 0) + 1;
+        }
         await this.markProjected([eventIdOf(raw)]);
       }
       if (pastEnd || (page.events ?? []).length === 0 || !page.cursor) break;
@@ -692,21 +1011,51 @@ export class Indexer {
     const latestRes = await this.server.getLatestLedger();
     const latest = latestRes.sequence;
     const latestCloseTime = parseCloseTime((latestRes as { closeTime?: unknown }).closeTime);
-    const savedCursor = await this.db.get<{ last_ledger: number }>(
+    const savedRow = await this.db.get<{ last_ledger: number }>(
       "SELECT last_ledger FROM cursor WHERE id = 1",
     );
-    const start = await this.firstLedger(savedCursor?.last_ledger ?? 0);
+    let savedCursor = savedRow?.last_ledger ?? 0;
+    // A reorg can invalidate already-projected ledgers. Compare the stored
+    // recent ledger hashes with the RPC's current chain before reading new
+    // ledgers, reconcile the projection from the fork point, and continue from
+    // the rewritten branch in this same pass (#236).
+    if (savedCursor > 0) {
+      const fork = await this.detectReorg(latestRes, latest, savedCursor);
+      if (fork !== null) {
+        await this.reconcileReorg(fork);
+        savedCursor = fork + 1;
+      }
+    }
+    // When the RPC cannot list ledger hashes (`getLedgers`), keep the latest
+    // ledger id from `getLatestLedger` while caught up; this still detects a
+    // halted head whose hash changes or a chain head that moved backwards.
+    const topHash = latestLedgerHashes(latestRes).latest;
+    if (topHash && latest > 0 && (savedCursor === 0 || latest <= savedCursor + 1)) {
+      try {
+        await this.saveLedgerHash(latest, topHash);
+        await this.db.run("DELETE FROM ledger_hashes WHERE ledger < ?", [
+          Math.max(0, latest - REORG_WINDOW_LEDGERS),
+        ]);
+      } catch (err) {
+        logger.warn(
+          { err: err instanceof Error ? err.message : String(err) },
+          "could not record latest ledger hash; reorg detection will retry",
+        );
+      }
+    }
+    const start = await this.firstLedger(savedCursor);
     // Record the chosen starting point before fetching. If the first RPC
     // request fails and the node's retention window moves before the retry,
     // firstLedger can now detect the gap instead of silently choosing a newer
     // oldest ledger.
-    if (start > 0 && savedCursor?.last_ledger !== start) await this.checkpoint(start);
+    if (start > 0 && savedCursor !== start) await this.checkpoint(start);
 
     this.status.latest = latest;
     if (start >= latest) {
       this.status.cursor = start;
       this.updateFreshness(latestCloseTime, null, start, latest);
       await this.refreshEventsLedger();
+      await this.recordRecentLedgerHashes(start);
       await this.publishMetrics(0);
       return { applied: 0, mismatched: 0, cursor: start, latest };
     }
@@ -762,6 +1111,7 @@ export class Indexer {
       const windowResult = await this.db.transaction(async (storage) => {
         let wApplied = 0;
         let wMismatched = 0;
+        let wDeadLettered = 0;
         let wLastSeenCloseTime: number | null = null;
         const notifications: DecodedEvent[] = [];
         const seenEventIds = new Set<string>();
@@ -775,26 +1125,41 @@ export class Indexer {
             if (!pendingEvents.has(eventId)) continue;
             const closeTime = parseCloseTime((raw as { ledgerClosedAt?: unknown }).ledgerClosedAt);
             if (closeTime !== null) wLastSeenCloseTime = closeTime;
-            const decoded = decodeEvent(raw);
-            if (!decoded) continue;
-            if ((await this.apply(decoded, storage, notifications)) !== "mismatched") wApplied += 1;
-            else wMismatched += 1;
+            let decoded: DecodedEvent | null = null;
+            try {
+              decoded = decodeEvent(raw);
+              if (!decoded) continue;
+              if ((await this.apply(decoded, storage, notifications)) !== "mismatched") wApplied += 1;
+              else wMismatched += 1;
+            } catch (err) {
+              await this.recordDeadLetter(raw, decoded, err, storage);
+              wDeadLettered += 1;
+            }
           }
           await this.markProjected([...pendingEvents], storage);
         }
 
         await this.checkpoint(nextCursor, storage);
-        return { applied: wApplied, mismatched: wMismatched, lastSeenCloseTime: wLastSeenCloseTime, notifications };
+        return {
+          applied: wApplied,
+          mismatched: wMismatched,
+          deadLettered: wDeadLettered,
+          lastSeenCloseTime: wLastSeenCloseTime,
+          notifications,
+        };
       });
 
       applied += windowResult.applied;
       mismatched += windowResult.mismatched;
+      this.status.deadLetteredEvents =
+        (this.status.deadLetteredEvents ?? 0) + windowResult.deadLettered;
       if (windowResult.lastSeenCloseTime !== null) lastSeenCloseTime = windowResult.lastSeenCloseTime;
       for (const n of windowResult.notifications) this.events.emit("applied", n);
       cursor = nextCursor;
     }
 
     this.status.cursor = cursor;
+    await this.recordRecentLedgerHashes(cursor);
     this.updateFreshness(latestCloseTime, lastSeenCloseTime, cursor, latest);
     await this.refreshEventsLedger();
     // Windows applied before a failed fetch are real progress, so they count.
@@ -880,6 +1245,55 @@ export class Indexer {
     return pendingEvents;
   }
 
+  /**
+   * Move an event whose projection threw into the dead-letter table so the
+   * indexer can keep going instead of crashing the loop on the same event.
+   * The row keeps the original XDR payload and the error, and a replay updates
+   * the error and attempt count rather than duplicating it.
+   */
+  private async recordDeadLetter(
+    raw: rpc.Api.EventResponse,
+    decoded: DecodedEvent | null,
+    error: unknown,
+    storage: Storage = this.db,
+  ): Promise<void> {
+    const eventId = eventIdOf(raw);
+    const message = error instanceof Error ? error.message : String(error);
+    const failedAt = Math.floor(Date.now() / 1000);
+    logger.error(
+      { eventId, ledger: raw.ledger, txHash: raw.txHash, name: decoded?.name ?? null, err: error },
+      "event failed to project; dead-lettered",
+    );
+    try {
+      await storage.run(
+        `INSERT INTO dead_letter_events
+           (event_id, contract_id, ledger, tx_hash, event_index, topics, data, close_time, name, error, failed_at, attempts)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+         ON CONFLICT(event_id) DO UPDATE SET
+           error = excluded.error,
+           failed_at = excluded.failed_at,
+           name = excluded.name,
+           attempts = dead_letter_events.attempts + 1`,
+        [
+          eventId,
+          raw.contractId?.toString() ?? "",
+          raw.ledger,
+          raw.txHash,
+          raw.id ?? "",
+          JSON.stringify(raw.topic.map((topic) => topic.toXDR("base64"))),
+          raw.value.toXDR("base64"),
+          parseCloseTime((raw as { ledgerClosedAt?: unknown }).ledgerClosedAt),
+          decoded?.name ?? null,
+          message,
+          failedAt,
+        ],
+      );
+    } catch (deadLetterError) {
+      // A dead-letter write must not bring the indexer loop down either.
+      logger.error({ err: deadLetterError, eventId }, "failed to record dead-letter event");
+    }
+  }
+
   private async markProjected(eventIds: readonly string[], storage: Storage = this.db): Promise<void> {
     for (let i = 0; i < eventIds.length; i += RETAIN_CHUNK) {
       const chunk = eventIds.slice(i, i + RETAIN_CHUNK);
@@ -928,8 +1342,13 @@ export class Indexer {
           value: xdr.ScVal.fromXDR(row.data, "base64"),
           ledgerClosedAt: row.close_time === null ? undefined : new Date(row.close_time * 1000).toISOString(),
         } as unknown as rpc.Api.EventResponse;
-        const decoded = decodeEvent(raw);
-        if (decoded && (await this.apply(decoded, storage)) === "applied") applied += 1;
+        try {
+          const decoded = decodeEvent(raw);
+          if (decoded && (await this.apply(decoded, storage)) === "applied") applied += 1;
+        } catch (err) {
+          await this.recordDeadLetter(raw, null, err, storage);
+          this.status.deadLetteredEvents = (this.status.deadLetteredEvents ?? 0) + 1;
+        }
       }
       return applied;
     });

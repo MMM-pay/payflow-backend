@@ -12,6 +12,7 @@ import {
   scValToNative,
   xdr,
 } from "@stellar/stellar-sdk";
+import type { FeeBumpTransaction, Transaction } from "@stellar/stellar-sdk";
 import { keeperBackoffProblem, type Config } from "./config.ts";
 import { childLogger, maskAccount } from "./lib/logger.ts";
 import { withSpan } from "./lib/telemetry.ts";
@@ -1367,6 +1368,7 @@ export class Keeper {
    * the existing per-mandate failure and backoff behavior.
    */
   private async distributableChannels(): Promise<Channel[]> {
+    if (!(await this.feeAccountUsable())) return [];
     const checked = await Promise.all(
       this.channels.map(async (channel) => {
         const health = await this.canSign(channel);
@@ -1398,13 +1400,16 @@ export class Keeper {
     for (;;) {
       const key = channel.keys[channel.active]!;
       try {
-        const balance = await this.channelBalance(key);
+        const balance = await this.channelBalance(key.publicKey());
         const minimum = xlmToStroops(this.config.KEEPER_CHANNEL_MIN_XLM ?? "1");
         if (balance?.kind === "missing") {
           if (this.rotateToStandby(channel)) continue;
           return "unusable";
         }
         if (balance?.kind === "available" && balance.stroops < minimum) {
+          // With a dedicated fee account the signing key pays no fees: its
+          // XLM balance is irrelevant as long as the account exists.
+          if (this.config.KEEPER_FEE_ACCOUNT) return "usable";
           metrics.increment("keeper_low_fee_balance", 1, { channel: key.publicKey() });
           logger.warn(
             {
@@ -1429,8 +1434,36 @@ export class Keeper {
     }
   }
 
+  /** Whether the configured fee account exists and can pay fees this pass. */
+  private async feeAccountUsable(): Promise<boolean> {
+    const feeAccount = this.config.KEEPER_FEE_ACCOUNT;
+    if (!feeAccount) return true;
+    const balance = await this.channelBalance(feeAccount);
+    const minimum = xlmToStroops(this.config.KEEPER_CHANNEL_MIN_XLM ?? "1");
+    if (balance?.kind === "missing") {
+      logger.warn(
+        { feeAccount },
+        "keeper fee account does not exist; skipping settlement for this pass",
+      );
+      return false;
+    }
+    if (balance?.kind === "available" && balance.stroops < minimum) {
+      metrics.increment("keeper_low_fee_balance", 1, { channel: feeAccount });
+      logger.warn(
+        {
+          feeAccount,
+          balanceStroops: balance.stroops.toString(),
+          minimumXlm: this.config.KEEPER_CHANNEL_MIN_XLM ?? "1",
+        },
+        "keeper fee account XLM balance is below the minimum",
+      );
+      return false;
+    }
+    return true;
+  }
+
   /** Native XLM balance in stroops, or null when the RPC cannot read it. */
-  private async channelBalance(key: Keypair): Promise<ChannelBalance | null> {
+  private async channelBalance(publicKey: string): Promise<ChannelBalance | null> {
     if (!this.server.getLedgerEntries) {
       if (!this.warnedMissingBalanceReader) {
         this.warnedMissingBalanceReader = true;
@@ -1444,7 +1477,7 @@ export class Keeper {
       const ledgerKey = xdr.LedgerKey.account(
         new xdr.LedgerKeyAccount({
           accountId: xdr.PublicKey.publicKeyTypeEd25519(
-            StrKey.decodeEd25519PublicKey(key.publicKey()),
+            StrKey.decodeEd25519PublicKey(publicKey),
           ),
         }),
       );
@@ -1457,7 +1490,7 @@ export class Keeper {
     } catch (err) {
       logger.warn(
         {
-          channel: key.publicKey(),
+          channel: publicKey,
           error: this.scrubError(err instanceof Error ? err.message : String(err)),
         },
         "keeper channel XLM balance unavailable; keeping channel for this pass",
@@ -1799,9 +1832,9 @@ export class Keeper {
       );
       return { mandateId, status: "simulated" };
     }
-    prepared.sign(key);
+    const ready = this.withFeeAccount(prepared, fee, key);
 
-    const sent = await this.server.sendTransaction(prepared);
+    const sent = await this.server.sendTransaction(ready);
     if (sent.status === "TRY_AGAIN_LATER") {
       return { mandateId, status: "failed", error: sent.status, errorCode: sent.status };
     }
@@ -1835,6 +1868,32 @@ export class Keeper {
       error: confirmed.status,
       errorCode: confirmed.status,
     };
+  }
+
+  /**
+   * Sign the prepared transaction with `key`, wrapping it in a fee-bump whose
+   * fee source is `KEEPER_FEE_ACCOUNT` when one is configured (#449). The
+   * signing key signs the inner transaction and the fee-bump envelope (the
+   * operator authorizes it as a signer on the fee account); the fee account
+   * only pays the fee. Without a fee account the plain signed transaction is
+   * returned, exactly as before.
+   */
+  private withFeeAccount(
+    prepared: Transaction,
+    fee: bigint,
+    key: Keypair,
+  ): Transaction | FeeBumpTransaction {
+    prepared.sign(key);
+    const feeAccount = this.config.KEEPER_FEE_ACCOUNT;
+    if (!feeAccount) return prepared;
+    const bumped = TransactionBuilder.buildFeeBumpTransaction(
+      feeAccount,
+      fee.toString(),
+      prepared,
+      this.config.NETWORK_PASSPHRASE,
+    );
+    bumped.sign(key);
+    return bumped;
   }
 
   /**
@@ -1937,9 +1996,9 @@ export class Keeper {
     // A refusal here throws: no `charge_many` on the contract, a resource
     // limit, or a transient RPC failure — `settleBatch` classifies it.
     const prepared = await this.server.prepareTransaction(tx);
-    prepared.sign(key);
+    const ready = this.withFeeAccount(prepared, fee, key);
 
-    const sent = await this.server.sendTransaction(prepared);
+    const sent = await this.server.sendTransaction(ready);
     if (sent.status === "TRY_AGAIN_LATER") return { kind: "congestion" };
     if (sent.status === "ERROR" && resultCode(sent.errorResult) === "txBadSeq") return { kind: "badSeq" };
     if (sent.status === "ERROR") {

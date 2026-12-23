@@ -17,6 +17,7 @@ import type {
   AuthTokenResponse,
   ChargeAttemptPage,
   ChargePage,
+  DeadLetterPage,
   ChurnBucketSize,
   DuePage,
   ForecastResponse,
@@ -64,6 +65,7 @@ export type {
   ChargePage,
   ChargeRow,
   ChurnBucket,
+  DeadLetterPage,
   ChurnBucketSize,
   DueMandateRow,
   DuePage,
@@ -352,6 +354,11 @@ export class PayflowClient {
 
   due(query: PageQuery = {}): Promise<DuePage> {
     return this.get<DuePage>(`${API_PATH}/due`, query);
+  }
+
+  /** Events whose projection failed, kept in the dead-letter table for inspection. */
+  deadLetters(query: PageQuery & { cursor?: string } = {}): Promise<DeadLetterPage> {
+    return this.get<DeadLetterPage>(`${API_PATH}/dead-letters`, query);
   }
 
   merchantSummary(address: string): Promise<MerchantSummary> {
