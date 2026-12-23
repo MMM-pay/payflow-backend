@@ -60,9 +60,20 @@ carry `deprecated: true` in the OpenAPI document.
 
 The v2 namespace is available alongside v1. To opt in, replace the
 `/api/v1` prefix with `/api/v2`; for example, `/api/v1/plans` becomes
-`/api/v2/plans`. The routes currently return the same response shapes, so
-existing integrations can migrate before any v2-only breaking changes are
-introduced. The unversioned `/api` paths remain aliases of v1.
+`/api/v2/plans`. The unversioned `/api` paths remain aliases of v1.
+
+One thing changes: **every timestamp is an RFC 3339 string in UTC**
+(`2026-10-01T00:00:00.000Z`) instead of a unix integer (#232). Before you
+switch:
+
+- Parse the timestamp fields as strings. In v1 most are unix seconds, and
+  `created_at` is unix milliseconds; in v2 they all have one format.
+- Expect `null` where v1 says `0` for "never", such as `last_charge` on a
+  mandate that was never charged.
+- Requests are unchanged: `from` and `to` still take unix seconds.
+
+[docs/API_CONVENTIONS.md](docs/API_CONVENTIONS.md#timestamps) has the full
+convention.
 
 Use `/api/v2/openapi.yaml` (also available at `/v2/openapi.yaml`) to generate
 or validate a v2 client. Review this guide and the v2 OpenAPI document when
@@ -75,6 +86,13 @@ release that ships them numbers them here.
 
 ### Added
 
+- `next_due_at` on every mandate — when the next charge falls due, as an RFC
+  3339 string in every API version; null when the mandate is not `Active` or
+  has used up `max_charges` (#226).
+- `GET /api/subscribers/:address/dashboard` — active mandates, the next charge
+  of each and the last indexed vault balances in one call (#222).
+- `pausedMandates`, `cancelledMandates`, `completedMandates` and
+  `chargedByToken` on `GET /api/stats` (#228).
 - `committedMrr` on every plan (`GET /api/plans`, `GET /api/plans/:id`, and
   `GET /api/plans/:id/stats`) — committed monthly recurring revenue computed
   from the plan's active mandates and normalised to a 30-day month, as a
@@ -125,8 +143,7 @@ release that ships them numbers them here.
   goes into `/api/v2` rather than altering `/api/v1`.
 - `/api/v2/...` — the v2 namespace is served alongside v1 from the same
   handlers, with response contracts selected by version-specific serializers.
-  It currently returns the same shapes as v1; future breaking changes can be
-  made in v2 without changing v1 or the `/api` alias.
+  It returns the same fields as v1, with timestamps in RFC 3339.
 - `GET /api/v1/merchants/:address/analytics` (also under `/api/v2`) — median
   and p90 mandate tenure, subscriber lifetime value p50 and p90, and the
   30-day cancellation ratio. Values are computed from the current projection
@@ -229,6 +246,9 @@ release that ships them numbers them here.
 
 ### Changed
 
+- **`/api/v2` returns every timestamp as an RFC 3339 string (#232).** `/api/v1`
+  and the `/api` alias are unchanged. See
+  [Migrating from v1 to v2](#migrating-from-v1-to-v2).
 - **`failures` on `GET /api/mandates/:id/attempts` counts only the mandate's
   own failures (#248).** An attempt that failed for a reason outside the
   mandate (the RPC or network, a stale sequence number, a refused keeper

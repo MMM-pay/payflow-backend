@@ -569,10 +569,10 @@ pass history, and only public keys are ever logged.
 
 ## API
 
-The API is served under `/api/v1` and `/api/v2`; both currently return the same
-response shapes from shared handlers. `/api` remains an alias for v1, so
-existing clients keep working while future breaking changes can be isolated
-to v2. The v2 OpenAPI document is at `/api/v2/openapi.yaml` (also
+The API is served under `/api/v1` and `/api/v2` from shared handlers. v2 returns
+every timestamp as an RFC 3339 string, v1 keeps its unix integers, and nothing
+else differs (see [API conventions](docs/API_CONVENTIONS.md#timestamps)).
+`/api` remains an alias for v1, so existing clients keep working. The v2 OpenAPI document is at `/api/v2/openapi.yaml` (also
 `/v2/openapi.yaml`). All amounts are strings in the token's smallest unit
 (stroops for XLM) to avoid JavaScript float precision loss.
 
@@ -631,10 +631,11 @@ unversioned `/api/<network>/...` paths remain as aliases.
 | `GET` | `/api/merchants/:address/revenue?bucket=day&from=&to=` | Revenue over time: gross, fee and net per bucket |
 | `GET` | `/api/merchants/:address/forecast?days=30` | Projected charges over the next N days, net of fees |
 | `GET` | `/api/subscribers/:address/summary` | Mandates and total paid |
+| `GET` | `/api/subscribers/:address/dashboard` | A wallet home screen in one call: active mandates, the next charge of each (`dueAt`, `overdue`, `funded`) and the last indexed vault balances |
 | `GET` | `/api/subscribers/:address/charges.csv?from=&to=` | CSV of the subscriber's payments: date, merchant, plan, amount, fee and tx hash |
 | `GET` | `/api/subscribers/:address/upcoming?days=30` | Charges due over the next N days, with projected times |
 | `DELETE` | `/api/subscribers/:address/data` | Soft-delete the subscriber's personal data from the projection (right to erasure; SEP-10 JWT required) |
-| `GET` | `/api/stats` | Protocol totals, charge volume, fees and last indexed ledger |
+| `GET` | `/api/stats` | Protocol totals for a status page: mandates by status (active, paused, cancelled, completed), total charged per token, charge volume, fees and last indexed ledger |
 
 Merchant webhook preferences default to all supported events:
 `charged`, `charge.failing` and `charge.recovered`. `PUT
@@ -645,6 +646,10 @@ GET message is
 `payflow-notification-preferences:get:v1:<merchant>:<timestamp>`; the signed
 PUT message is
 `payflow-notification-preferences:set:v1:<merchant>:<sorted comma-separated events>:<timestamp>`.
+
+Every mandate carries `next_due_at`, the RFC 3339 time its next charge falls
+due. It is in the past when the charge is overdue, and null when no charge is
+due any more: the mandate is not `Active`, or it has used up `max_charges`.
 
 `/api/mandates` also accepts `ids`, a comma-separated batch of up to 100
 mandate ids (`?ids=1,2,3`). Ids that do not exist are omitted; more than 100
