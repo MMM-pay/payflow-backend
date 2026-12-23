@@ -182,6 +182,7 @@ describe("GET /metrics", () => {
       "payflow_indexer_cursor",
       "payflow_indexer_latest_ledger",
       "payflow_indexer_lag",
+      "payflow_indexer_rpc_failovers_total",
       "payflow_active_mandates",
       "payflow_active_merchants",
       "payflow_mrr",
@@ -190,6 +191,7 @@ describe("GET /metrics", () => {
       "payflow_charges_settled_total",
       "payflow_charges_failed_total",
       "payflow_keeper_passes_total",
+      "payflow_keeper_preflight_skips_total",
     ]) {
       assert.ok(body.includes(name), `${name} is published`);
     }

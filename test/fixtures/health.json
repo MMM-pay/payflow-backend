@@ -15,7 +15,9 @@
     "eventsLedger": 0,
     "eventsLag": 0,
     "rawEventRetentionDays": null,
-    "lastPrunedAt": null
+    "lastPrunedAt": null,
+    "reorgs": 0,
+    "lastReorgLedger": null
   },
   "rpc": null,
   "contracts": {
@@ -42,7 +44,9 @@
         "eventsLedger": 0,
         "eventsLag": 0,
         "rawEventRetentionDays": null,
-        "lastPrunedAt": null
+        "lastPrunedAt": null,
+        "reorgs": 0,
+        "lastReorgLedger": null
       },
       "rpc": null,
       "contracts": {

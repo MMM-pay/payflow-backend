@@ -209,12 +209,12 @@ describe("reindex", () => {
     await reindex(net(path, 100), fakeRpc(events, 200));
     const rebuilt = openDatabase(path);
     assert.deepEqual(snapshot(rebuilt), expected);
+    rebuilt.close();
 
     await reindex(net(path, 100), fakeRpc(events, 200));
     const rebuiltAgain = openDatabase(path);
     assert.deepEqual(snapshot(rebuiltAgain), expected, "repeated full reindex remains deterministic");
 
     rebuiltAgain.close();
-    rebuilt.close();
   });
 });

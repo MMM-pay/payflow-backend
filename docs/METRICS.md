@@ -63,6 +63,27 @@ stalled indexer or an RPC node that stopped advancing.
 
 ---
 
+### `payflow_indexer_reorgs_total` · counter
+
+Ledger reorganisations the indexer detected and reconciled since the process
+started. A reorg changes the hash of an already-indexed ledger; the indexer
+drops raw events above the fork ledger, rebuilds the projection from the
+remaining canonical events, and re-indexes the rewritten branch. Label:
+`network`.
+
+**Suggested alert:** Any increase is worth reviewing if the RPC provider is
+not expected to reorganise history.
+
+---
+
+### `payflow_indexer_rpc_failovers_total` · counter
+
+Times an active Soroban RPC endpoint switches after a failed call or a health
+probe finds a fresher endpoint. A rising rate can indicate provider instability
+or a lagging RPC node.
+
+---
+
 ### `payflow_active_mandates` · gauge
 
 The number of mandates whose `status` is `Active` in the projection. Labelled
@@ -203,6 +224,21 @@ signing account's public key).
 increase(payflow_keeper_low_fee_balance_total[5m]) > 0
 ```
 Any observation means the keeper may start failing to submit transactions.
+
+---
+
+### `payflow_keeper_preflight_skips_total` · counter
+
+Mandates the keeper skipped before submission because the subscriber's vault
+balance was below the charge amount (`preflight_skip`). No transaction was built
+or submitted for these mandates. No labels.
+
+**Suggested alert:**
+```
+increase(payflow_keeper_preflight_skips_total[1h]) > 0
+```
+A shortfall means a subscriber's vault needs a top-up; repeated skips back the
+mandate off and can trigger `charge.failing`.
 
 ---
 

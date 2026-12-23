@@ -498,9 +498,11 @@ describe("every documented route", () => {
       const expected =
         path.startsWith("/admin")
           ? { status: 401, code: "unauthorized" }
-          : item.delete !== undefined
-            ? { status: 400, code: "invalid_request" }
-            : { status: 404, code: "not_found" };
+          : path.endsWith("/subscribers/{address}/data")
+            ? { status: 401, code: "unauthorized" }
+            : item.delete !== undefined
+              ? { status: 400, code: "invalid_request" }
+              : { status: 404, code: "not_found" };
       await assertErrorEnvelope(res, expected, `DELETE ${path}`);
     }
   });

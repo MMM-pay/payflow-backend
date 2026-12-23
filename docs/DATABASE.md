@@ -17,9 +17,9 @@ does to it.
 
 | Kind | Tables | Source of truth | On `npm run rebuild:projections` |
 | --- | --- | --- | --- |
-| **Raw log** | `events`, `cursor` | The chain, via Soroban RPC | Kept; it is the input |
+| **Raw log** | `events`, `cursor`, `ledger_hashes` | The chain, via Soroban RPC | Kept; it is the input |
 | **Projection** | `plans`, `mandates`, `plan_active_subscribers`, `plan_subscriber_counts`, `charges`, `vault_events`, `fee_history`, `mandate_events`, `mandate_timeline`, `merchant_profiles`, `contract_upgrades` | Derived from `events` | Emptied and replayed from `events` |
-| **Operational** | `webhooks`, `webhook_deliveries`, `webhook_event_receipts`, `webhook_attempts`, `merchant_notification_preferences`, `charge_attempts`, `keeper_claims`, `audit_logs`, `past_due_mandates` | Written by the API, keeper or webhook dispatcher | Kept |
+| **Operational** | `webhooks`, `webhook_deliveries`, `webhook_event_receipts`, `webhook_attempts`, `merchant_notification_preferences`, `charge_attempts`, `keeper_claims`, `audit_logs`, `past_due_mandates`, `subscriber_erasures` | Written by the API, keeper or webhook dispatcher | Kept |
 
 A projection can always be thrown away and rebuilt from the raw log, so it is
 never authoritative for money (see [SECURITY.md](../SECURITY.md)). Operational
@@ -109,6 +109,14 @@ Indexed on `(ledger, event_id)` for replay order and
 ### `cursor`
 
 A single row (`id = 1`) holding `last_ledger`, the last ledger fully applied.
+
+### `ledger_hashes`
+
+Recent indexed ledger hashes used to detect a chain reorganisation (`ledger`
+primary key, `hash`). The indexer keeps the most recent tracking window (64
+ledgers by default); when a stored hash no longer matches the RPC's `getLedgers`
+or `getLatestLedger` hash, it drops raw events above the fork ledger, rebuilds
+the projection and re-indexes the new branch from the fork.
 The indexer resumes from here after a restart.
 
 ## Projections
@@ -325,6 +333,16 @@ Meant to track mandates that passed their due date without a charge
 (`first_past_due_at`, `last_checked_at`, `still_past_due`).
 `GET /admin/past-due` reads the rows where `still_past_due = 1`, but nothing
 writes to the table yet, so that endpoint currently returns an empty list.
+
+### `subscriber_erasures`
+
+The right-to-erasure ledger (#459): `subscriber` and the first `erased_at`
+(unix seconds). Kept across projection rebuilds so a replay cannot resurrect
+erased rows. Rows in the subscriber-related projection tables carry an
+`erased_at` column and are soft-deleted rather than physically removed, so
+aggregate revenue, counts and merchant accounting stay accurate while
+subscriber-facing reads filter them out. Erased rows remain in the raw
+`events` archive and on chain, which this service does not modify.
 
 ## Changing the schema
 
