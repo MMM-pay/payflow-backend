@@ -643,7 +643,9 @@ export function createApp(
     queryOnly(),
     (_req, res) => {
       res.setHeader("Cache-Control", "public, max-age=60");
-      res.json(openApiDocument);
+      // Not `res.json`: the version serializers rewrite response bodies, and
+      // the document's own examples must reach every version untouched.
+      res.type("application/json").send(JSON.stringify(openApiDocument));
     },
   );
   app.get(

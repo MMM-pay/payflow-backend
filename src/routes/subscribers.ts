@@ -2,10 +2,12 @@ import { Router } from "express";
 import type { Storage } from "../lib/store/types.ts";
 import {
   eraseSubscriberData,
+  getSubscriberDashboard,
   getSubscriberExport,
   getSubscriberSummary,
   listSubscriberChargesAfter,
   listSubscriberUpcomingMandates,
+  planTokensByIds,
   type ChargeKey,
 } from "../lib/queries.ts";
 import {
@@ -16,8 +18,10 @@ import {
   unixSecondsSchema,
   validate,
 } from "./validate.ts";
+import { tokenFields } from "./helpers.ts";
 import { tokenUnits } from "./merchants.ts";
-import type { UpcomingCharge, UpcomingChargesResponse } from "./types.ts";
+import type { TokenMetadataService } from "../lib/tokens.ts";
+import type { SubscriberDashboard, UpcomingCharge, UpcomingChargesResponse } from "./types.ts";
 import { sendApiError } from "./errors.ts";
 import { sessionOf, type Sep10Auth } from "./auth.ts";
 
@@ -35,8 +39,12 @@ function daysOf(raw: unknown, fallback = DEFAULT_FORECAST_DAYS): number {
   return Math.min(Math.trunc(n), MAX_FORECAST_DAYS);
 }
 
-/** `GET /subscribers/:address/summary`, `GET /subscribers/:address/upcoming`, and `GET /subscribers/:address/export`. */
-export function subscribersRouter(db: Storage, auth?: Sep10Auth): Router {
+/** Every route under `/subscribers/:address`. */
+export function subscribersRouter(
+  db: Storage,
+  tokens: TokenMetadataService,
+  auth?: Sep10Auth,
+): Router {
   const r = Router();
 
   r.get("/subscribers/:address/summary", queryOnly(), async (req, res) => {
@@ -44,6 +52,46 @@ export function subscribersRouter(db: Storage, auth?: Sep10Auth): Router {
     if (!address.ok) return;
 
     const body = await getSubscriberSummary(db, address.value);
+    res.json(body);
+  });
+
+  /**
+   * `GET /subscribers/:address/dashboard` (#222): active mandates, the next
+   * charge of each and the vault balances, so a wallet home screen needs one
+   * call instead of three. Public like the reads it combines; an address the
+   * projection has never seen gets empty lists, not a 404.
+   */
+  r.get("/subscribers/:address/dashboard", queryOnly(), async (req, res) => {
+    const address = validate(req, res, "address", addressSchema, req.params.address);
+    if (!address.ok) return;
+
+    const dashboard = await getSubscriberDashboard(
+      db,
+      address.value,
+      Math.floor(Date.now() / 1000),
+    );
+    const planTokens = await planTokensByIds(db, dashboard.activeMandates.map((row) => row.plan_id));
+    const body: SubscriberDashboard = {
+      ...dashboard,
+      activeMandates: await Promise.all(
+        dashboard.activeMandates.map(async (mandate) => ({
+          ...mandate,
+          ...(await tokenFields(tokens, planTokens.get(mandate.plan_id))),
+        })),
+      ),
+      nextCharges: await Promise.all(
+        dashboard.nextCharges.map(async (charge) => ({
+          ...charge,
+          ...(await tokenFields(tokens, charge.token)),
+        })),
+      ),
+      vaultBalances: await Promise.all(
+        dashboard.vaultBalances.map(async (balance) => ({
+          ...balance,
+          ...(await tokenFields(tokens, balance.token)),
+        })),
+      ),
+    };
     res.json(body);
   });
 

@@ -7,6 +7,16 @@ All notable changes to payflow-backend. The format follows
 ## [Unreleased]
 
 ### Added
+- **RFC 3339 timestamps in `/api/v2` (#232).** The v2 serializer writes every
+  integer timestamp as an RFC 3339 UTC string, and the OpenAPI document
+  describes v2 with its own `…V2` schemas. Both are built from the list in
+  `src/lib/timestamps.ts`. v1 responses are unchanged.
+- **Next due time on mandates (#226).** Every mandate response carries
+  `next_due_at`.
+- **Subscriber dashboard (#222).** `GET /api/subscribers/:address/dashboard`
+  returns active mandates, next charges and vault balances in one call.
+- **Mandate counts by status on `/api/stats` (#228)**, with the total charged
+  per token.
 - **Tests: `Retry-After` follows the rate-limit window (#475).** The header is
   checked against a 5 s and a 90 s window and must agree with `RateLimit`.
 - **Docker Compose runs the full stack (#476).** `docker-compose.yml` starts

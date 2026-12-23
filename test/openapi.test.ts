@@ -232,6 +232,19 @@ describe("the OpenAPI document", () => {
     assert.equal(schema?.properties?.conversion_rate?.type, "number");
   });
 
+  test("documents v2 timestamps as RFC 3339 strings and v1's as integers (#232)", async () => {
+    const spec = await getSpec();
+    const mandateOf = (version: string): string | undefined =>
+      spec.paths[`/api/${version}/mandates/{id}`]?.get?.responses["200"]?.content?.["application/json"]?.schema.$ref;
+    assert.equal(mandateOf("v1"), "#/components/schemas/Mandate");
+    assert.equal(mandateOf("v2"), "#/components/schemas/MandateV2");
+    const field = (name: string): SchemaObject | undefined =>
+      spec.components?.schemas?.[name]?.allOf?.[1]?.properties?.next_charge;
+    assert.equal(field("Mandate")?.type, "integer");
+    assert.deepEqual(field("MandateV2")?.type, ["string", "null"]);
+    assert.equal(field("MandateV2")?.format, "date-time");
+  });
+
   test("covers every route Express serves", async () => {
     const spec = await getSpec();
     const routes = appRoutes(app);
