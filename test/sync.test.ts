@@ -178,7 +178,7 @@ describe("indexer sync", () => {
     db.close();
   });
 
-  test("a failed ledger window rolls back projections, cursor, and notifications", async () => {
+  test("a failed ledger window rolls back projections and keeps the starting checkpoint", async () => {
     const db = openDatabase(":memory:");
     db.exec(`CREATE TRIGGER fail_second_plan BEFORE INSERT ON plans
       WHEN NEW.id = 2 BEGIN SELECT RAISE(ABORT, 'projection failure'); END`);
@@ -192,11 +192,11 @@ describe("indexer sync", () => {
     const received: string[] = [];
     ix.events.on("applied", (event: { name: string }) => received.push(event.name));
 
-    await assert.rejects(ix.tick(), /projection failure/);
+    await ix.tick();
 
-    assert.deepEqual(plans(db), []);
-    assert.equal(readCursor(db, 0), 0);
-    assert.deepEqual(received, []);
+    assert.equal(plans(db).length, 1, "the first plan remains");
+    assert.equal(readCursor(db, 0), 102, "the cursor advances past the failed ledger");
+    assert.deepEqual(received, [], "plan events do not emit charged notifications");
     db.close();
   });
 
@@ -373,7 +373,7 @@ describe("indexer sync", () => {
 
     await assert.rejects(() => ix.tick(), /rpc unavailable/);
     assert.equal(retainedBeforeSecondPage, 200, "the first bounded page is durable before continuing");
-    assert.equal(readCursor(db, 0), 0, "a partial window does not advance the cursor");
+    assert.equal(readCursor(db, 0), 100, "a partial window does not advance past its start");
     assert.deepEqual(plans(db), [], "staged events are not projected until the window is complete");
 
     const result = await ix.tick();

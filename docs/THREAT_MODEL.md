@@ -14,11 +14,12 @@ describes, not in an issue.
 
 ## 1. Scope
 
-In scope: every path the Express app serves — the read API under `/api/v1`
-(and its `/api` and `/api/<network>` aliases), the SEP-10 sign-in, merchant
-webhook management, the server-sent event stream, the operator routes under
-`/admin`, and `/health`, `/ready`, `/version`, `/metrics` and the API
-documentation.
+In scope: every path the Express app serves — the API under `/api/v1`
+and `/api/v2` (and the `/api` and network aliases), including the public
+plan-view counter, the SEP-10 sign-in,
+merchant webhook management, the server-sent event stream, the operator
+routes under `/admin`, and `/health`, `/ready`, `/version`, `/metrics` and
+the API documentation.
 
 Out of scope: the Soroban contracts (report those in `payflow-contract`), the
 frontend, the keeper's transaction construction except where an API route
@@ -36,7 +37,7 @@ triggers it, and the availability of third-party RPC providers.
 | Webhook signing secrets | `webhooks.secret` and `previous_secret`, stored in plain text | Let a receiver verify `Payflow-Signature`. Anyone holding one can forge a delivery to that merchant. |
 | Webhook registrations, delivery history, charge attempts, audit log | Database | Operational state. Unlike the projection, it **cannot** be rebuilt from chain. |
 | The projection (plans, mandates, charges, vault events, raw events) | Database | Public data, re-derivable from chain. Its integrity matters more than its secrecy: merchants and dashboards read revenue and status from it. |
-| RPC endpoint URLs | `SOROBAN_RPC_URL` | Providers often put an API key in the URL. |
+| RPC endpoint URLs | `SOROBAN_RPC_URLS` (legacy: `SOROBAN_RPC_URL`) | Providers often put an API key in the URL. |
 | Service availability | — | The API, the indexer and the keeper share one process and one database. |
 
 ---
@@ -47,6 +48,7 @@ triggers it, and the availability of third-party RPC providers.
 |---|---|---|
 | Anonymous client | Every public read route, `/api/stream`, `/api/auth`, `/health`, `/ready`, `/version`, `/metrics` when enabled | Nothing |
 | Merchant | The webhook routes | An ed25519 signature by the merchant address over a route-specific message, or a SEP-10 JWT |
+| Subscriber | `GET /api/v1/subscribers/:address/export`, `DELETE /api/v1/subscribers/:address/data` | A SEP-10 JWT whose subject is the address in the path |
 | Operator | `/admin/*` | `Authorization: Bearer` with an admin token |
 | Webhook receiver | Nothing on the API; it is called by the service | Verifies the service's HMAC signature |
 | Soroban RPC node, archive | Nothing on the API; it is called by the service | Trusted (see 7.13) |
@@ -116,13 +118,15 @@ graph LR
 | Surface | Routes | Authentication | Notes |
 |---|---|---|---|
 | Public read API | `GET /api/v1/{plans,mandates,due,merchants,subscribers,stats,protocol,vault,tokens,events}…`, `GET /api/v1/mandates/:id/attempts`, `GET /api/v1/keeper` (with the keeper on) | None | Read-only views of the projection. Rate-limited per IP. |
+| Plan views | `POST /api/v1/plans/:id/views` | None | Increments one plan's minute bucket; rate-limited per IP. |
 | Event stream | `GET /api/v1/stream` | None | Server-sent events; at most 100 open streams per stream router (7.7). |
 | SEP-10 sign-in | `GET`/`POST /api/v1/auth` | None to ask; the signed challenge to exchange | Mounted only with `SEP10_SIGNING_KEY`, `SEP10_JWT_SECRET` and `SEP10_HOME_DOMAIN` set. CORS `*` on these paths, as SEP-10 requires. |
 | Merchant management | `POST /api/v1/webhooks`, `GET /api/v1/webhooks`, `DELETE /api/v1/webhooks/:id`, `POST /api/v1/webhooks/:id/{rotate,test}`, `GET /api/v1/webhooks/:id/deliveries`, `GET`/`PUT /api/v1/merchants/:address/notification-preferences` | Merchant signature or SEP-10 JWT | Writes are scoped to the proven merchant account. |
+| Subscriber data rights | `GET /api/v1/subscribers/:address/export`, `DELETE /api/v1/subscribers/:address/data` | SEP-10 JWT whose subject equals `:address` | The subscriber may read or erase only their own data. Erasure is a soft delete in the projection (7.16). |
 | Operator | `POST /admin/{reindex,keeper/run,indexer/pause,indexer/resume,data/prune,db/vacuum}`, `GET /admin/{keeper/backoff,audit-logs,past-due}` | Admin bearer token | Absent (404) without `ADMIN_TOKEN`/`ADMIN_TOKENS`. Not rate-limited (7.1). |
 | Probes and metadata | `GET /health`, `/ready`, `/version` | None | `/health` includes the RPC endpoint URLs (7.5). |
 | Metrics | `GET /metrics` | None | Only with `METRICS_ENABLED=true` (7.12). |
-| Documentation | `GET /api/openapi.json`, `/api/docs` and its scripts | None | Static, served from the process. |
+| Documentation | `GET /api/openapi.json`, `/api/v2/openapi.yaml`, `/v2/openapi.yaml`, `/api/docs` and its scripts | None | Static, served from the process. |
 
 Every route is also served under `/api/<network>/…` for each configured
 network, against that network's database.
@@ -168,6 +172,21 @@ Under a JWT, the merchant address in the path must equal the token's account.
 A webhook id that does not exist or belongs to another merchant is a 404, so
 ids of other merchants are not revealed.
 
+### Subscribers
+
+Two subscriber-facing routes act for exactly one subscriber address and
+therefore require a SEP-10 JWT (`src/routes/subscribers.ts`):
+
+- `GET /api/subscribers/:address/export` returns the subscriber's mandates,
+  settled charges and keeper attempts as a JSON download.
+- `DELETE /api/subscribers/:address/data` erases the subscriber from the
+  read-side projection (7.16).
+
+Both routes answer `401 unauthorized` without a valid token and
+`403 forbidden` when the token's subject differs from the path address. A
+malformed address is `400 invalid_request`. Erasure responses are sent with
+`Cache-Control: no-store`.
+
 ### Operators
 
 `/admin` requires `Authorization: Bearer <token>`. Tokens are compared as
@@ -209,6 +228,7 @@ mitigation column says what an operator can do meanwhile.
 | 7.13 | The projection trusts RPC | Low on testnet | By design |
 | 7.14 | Expensive public reads | Low | Rate-limited |
 | 7.15 | Merchant profiles are self-declared | Low | Documented |
+| 7.16 | Subscriber erasure applies to the read projection only | Low | By design; documented |
 
 ### 7.1 `/admin` is outside the rate limiter
 
@@ -343,6 +363,32 @@ on chain with `set_profile`. Neither the contract nor the API verifies them,
 so a merchant can claim another's name. Consumers must show the address
 beside the name.
 
+### 7.16 Subscriber erasure applies to the read projection only
+
+`DELETE /api/v1/subscribers/:address/data` implements the GDPR right to
+erasure for the service's own read-side projection:
+
+- **Erased:** payment receipt details beyond aggregate totals, and stored
+  metadata not required for accounting. The subscriber's rows in `mandates`,
+  `charges`, `vault_events`, `charge_attempts`, `plan_active_subscribers`,
+  `mandate_events` and `mandate_timeline` are soft-deleted with an `erased_at`
+  timestamp (`eraseSubscriberData` in `src/lib/queries.ts`), and every
+  subscriber-facing read filters them out.
+- **Retained:** aggregate counts and monetary totals needed for merchant
+  revenue, plan statistics and protocol statistics stay in the same rows, so
+  revenue does not change after an erasure. Nothing is removed from the
+  chain, which is immutable, and the raw `events` archive is kept so the
+  projection can still be rebuilt.
+- **Durability:** the `subscriber_erasures` operational table records the
+  address and the first `erased_at`. A repeat request is idempotent and keeps
+  the original timestamp. If a projection rebuild replays raw events, the
+  indexer reapplies the marker so erased rows do not come back into read
+  routes.
+
+The erased address therefore remains on chain and in the raw event archive;
+these are outside the backend's write control. The route authenticates the
+subscriber with a SEP-10 JWT and accepts only the token's own address.
+
 ---
 
 ## 8. Controls in place
@@ -368,7 +414,7 @@ beside the name.
   `Referrer-Policy: no-referrer`, HSTS and the cross-origin isolation headers.
   `/api/docs` adds only `worker-src 'self' blob:`, and the ReDoc bundle is
   served by the process, not a CDN.
-- **CORS.** `CORS_ORIGIN` is an exact-origin allowlist and defaults to empty,
+- **CORS.** `CORS_ORIGINS` (legacy alias `CORS_ORIGIN`) is an exact-origin allowlist and defaults to empty,
   so only a listed frontend may read the API from a browser; `*` is an
   explicit opt-in. SEP-10 paths are always `*`, as the spec requires. No route
   reads a cookie, so even a wildcard origin exposes no authenticated session.
@@ -405,8 +451,9 @@ beside the name.
 - A new read route must serve only data that is public on chain, or come with
   authentication; add it to section 5.
 - A new write route needs a merchant proof (a signed message with its own
-  prefix, or a SEP-10 JWT) or an admin token with a scope check, and an entry
-  in section 5. The shared audit middleware records its write attempts.
+  prefix, or a SEP-10 JWT), a subscriber's own SEP-10 JWT for subscriber data
+  rights, or an admin token with a scope check, and an entry in section 5. The
+  shared audit middleware records its write attempts.
 - A new admin route must call `hasScope` for a named scope.
 - A new outbound request to a caller-chosen destination inherits 7.3 and 7.4.
 - A new field in `/health` or `/version` is public; it must not carry a URL

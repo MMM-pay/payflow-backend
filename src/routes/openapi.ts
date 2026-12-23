@@ -20,6 +20,9 @@
  * it to answer.
  */
 
+import { API_CHANGELOG_URL, deprecationForPath } from "../lib/deprecations.ts";
+import { isTimestampField, NULLABLE_TIMESTAMP_FIELDS } from "../lib/timestamps.ts";
+
 /** A JSON schema, only as far as this document uses one. */
 export interface SchemaObject {
   type?: string | string[];
@@ -57,12 +60,13 @@ export interface ParameterObject {
   required?: boolean;
   description?: string;
   schema: SchemaObject;
+  example?: unknown;
 }
 
 /** One response of an operation. */
 export interface ResponseObject {
   description: string;
-  content?: Record<string, { schema: SchemaObject }>;
+  content?: Record<string, { schema: SchemaObject; example?: unknown }>;
   headers?: Record<string, { description?: string; schema: SchemaObject }>;
 }
 
@@ -72,12 +76,14 @@ export interface OperationObject {
   summary: string;
   description?: string;
   operationId: string;
+  /** True for an operation deprecated under the API changelog's policy. */
+  deprecated?: boolean;
   parameters?: ParameterObject[];
   /** The security schemes the operation needs; empty means it is open. */
   security?: { [scheme: string]: string[] }[];
   requestBody?: {
     required?: boolean;
-    content: Record<string, { schema: SchemaObject }>;
+    content: Record<string, { schema: SchemaObject; example?: unknown }>;
   };
   responses: Record<string, ResponseObject>;
 }
@@ -110,8 +116,40 @@ const API_VERSION = "0.2.0";
 
 /** The canonical, versioned root of the read API. */
 const API_V1 = "/api/v1";
+const API_V2 = "/api/v2";
 /** The unversioned root, an alias of `API_V1` for existing clients. */
 const API_ALIAS = "/api";
+
+/** Mark deprecated paths and document their standard response headers. */
+function markDeprecatedPaths(paths: Record<string, PathItemObject>): void {
+  for (const [path, item] of Object.entries(paths)) {
+    const notice = deprecationForPath(path);
+    if (!notice) continue;
+    for (const operation of Object.values(item)) {
+      if (!operation || typeof operation !== "object") continue;
+      operation.deprecated = true;
+      const note = `Deprecated: the unversioned /api alias is replaced by ${notice.replacement} (sunset ${notice.sunset}). Responses carry Deprecation, Sunset and Link headers.`;
+      operation.description = operation.description ? `${operation.description} ${note}` : note;
+      for (const response of Object.values(operation.responses)) {
+        response.headers = {
+          Deprecation: {
+            description: "Unix seconds of the release that announced the deprecation, as @<unix seconds> (RFC 9745).",
+            schema: { type: "string" },
+          },
+          Sunset: {
+            description: "HTTP date after which the deprecated route may be removed.",
+            schema: { type: "string" },
+          },
+          Link: {
+            description: "Link to API_CHANGELOG.md with rel=deprecation.",
+            schema: { type: "string" },
+          },
+          ...(response.headers ?? {}),
+        };
+      }
+    }
+  }
+}
 
 /**
  * The human-readable API reference, served at `/api/docs`.
@@ -147,15 +185,6 @@ export const DOCS_INIT_SCRIPT = `import { init } from "/api/docs/redoc.standalon
 init("/api/openapi.json", {}, document.getElementById("redoc-container"));
 `;
 
-/**
- * The API changelog, which also carries the deprecation policy.
- *
- * It is linked from the document's `externalDocs` so a generated client keeps
- * a pointer to it: a caller can see what changed between the version it was
- * built against and the one it calls, and how long a deprecated field or
- * route keeps working.
- */
-const API_CHANGELOG_URL = "https://github.com/MMM-pay/payflow-backend/blob/main/API_CHANGELOG.md";
 
 /** How the document is mounted and what it may mention. */
 export interface OpenApiOptions {
@@ -174,6 +203,12 @@ const ADDRESS_DESCRIPTION =
 
 /** `$ref` to the shared amount schema. */
 const amount = (): SchemaObject => ({ $ref: "#/components/schemas/AmountString" });
+
+/** The deprecation policy and headers, for the info description. */
+const DEPRECATION_DESCRIPTION =
+  "Responses from a deprecated route carry `Deprecation: @<unix seconds>`, " +
+  "`Sunset: <HTTP date>` and `Link: <API_CHANGELOG.md>; rel=\"deprecation\"` headers, " +
+  "and the deprecated operations carry `deprecated: true` in this document.";
 
 /** A decimal string in the token's smallest unit. */
 const amountSchema = (): SchemaObject => ({
@@ -373,13 +408,33 @@ const unauthorizedProof = (): ResponseObject =>
 /**
  * The paths of the read API, mounted under `root`.
  *
- * `root` is `/api/v1` for the default network and `/api/v1/<name>` for every
- * extra network the instance serves. The unversioned `/api` paths are built
- * from the same function, so the two surfaces cannot drift apart.
+ * `root` is a versioned or unversioned API root for the default network and
+ * that root plus `/<name>` for every extra network the instance serves.
  */
 function apiPaths(root: string): Record<string, PathItemObject> {
   const p = (path: string): string => `${root}${path}`;
   return {
+    [p("/dead-letters")]: {
+      get: {
+        tags: ["service"],
+        summary: "Dead-lettered projection events",
+        description:
+          "Contract events whose projection threw an error, newest failure first. Each entry keeps the original XDR event and the error message so an operator can inspect and repair it. The indexer moves such an event to this table and advances the cursor instead of crashing the loop.",
+        operationId: `listDeadLetters${operationSuffix(root)}`,
+        parameters: [limitParameter(), cursorParameter()],
+        responses: {
+          "200": {
+            description: "The dead-lettered events.",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/DeadLetterPage" },
+              },
+            },
+          },
+          "400": invalidRequest(),
+        },
+      },
+    },
     [p("/plans")]: {
       get: {
         tags: ["plans"],
@@ -389,6 +444,21 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         operationId: `listPlans${operationSuffix(root)}`,
         parameters: [
           merchantParameter(),
+          {
+            name: "q",
+            in: "query",
+            required: false,
+            description: "Case-insensitive substring match on the plan name.",
+            schema: { type: "string", maxLength: 256 },
+          },
+          {
+            name: "name_prefix",
+            in: "query",
+            required: false,
+            description:
+              "Case-insensitive plan-name prefix for discovery search, served by the normalized-name index. Unlike `q`, it matches only from the start of the name.",
+            schema: { type: "string", maxLength: 256 },
+          },
           {
             name: "active",
             in: "query",
@@ -480,12 +550,67 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         },
       },
     },
+    [p("/plans/{id}/funnel")]: {
+      get: {
+        tags: ["plans"],
+        summary: "A plan's page-view conversion funnel",
+        description:
+          "Page views and indexed mandate starts in a half-open time window. `from` and `to` are Unix seconds; absent bounds default to the previous 30 days. Views are counted from minute buckets whose bucket start falls within the window. `conversion_rate` is `subscribes / views`, or 0 when there are no views.",
+        operationId: `getPlanFunnel${operationSuffix(root)}`,
+        parameters: [
+          idParameter(),
+          {
+            name: "from",
+            in: "query",
+            required: false,
+            description: "Start of the window, inclusive, in Unix seconds. Defaults to 30 days before `to` (or now).",
+            schema: { type: "integer", minimum: 0 },
+          },
+          {
+            name: "to",
+            in: "query",
+            required: false,
+            description: "End of the window, exclusive, in Unix seconds. Defaults to now.",
+            schema: { type: "integer", minimum: 0 },
+          },
+        ],
+        responses: {
+          "200": {
+            description: "The plan's page-view funnel.",
+            content: {
+              "application/json": { schema: { $ref: "#/components/schemas/PlanFunnel" } },
+            },
+          },
+          "400": invalidRequest(),
+          "404": notFound("plan_not_found", "plan"),
+          "410": errorResponse('The plan was deactivated and is gone (error.code = "plan_gone").'),
+        },
+      },
+    },
+    [p("/plans/{id}/views")]: {
+      post: {
+        tags: ["plans"],
+        summary: "Record a plan page view",
+        description:
+          "Increment this plan's page-view count in the current Unix-minute bucket. Public endpoint for the plan page; rate-limited per IP.",
+        operationId: `recordPlanView${operationSuffix(root)}`,
+        parameters: [idParameter()],
+        responses: {
+          "204": { description: "The view was recorded." },
+          "400": invalidRequest(),
+          "404": notFound("plan_not_found", "plan"),
+          "410": errorResponse('The plan was deactivated and is gone (error.code = "plan_gone").'),
+        },
+      },
+    },
     [p("/mandates")]: {
       get: {
         tags: ["mandates"],
         summary: "List mandates",
         description:
-          "Mandates, newest first. The filters can be combined; an empty value means \"no filter\".",
+          "Mandates, newest first. The filters can be combined; an empty value means \"no filter\". " +
+          "`subscriber` is served by an index. To list one subscriber's mandates with a merchant, " +
+          "pass both `subscriber` and `merchant`.",
         operationId: `listMandates${operationSuffix(root)}`,
         parameters: [
           {
@@ -530,6 +655,36 @@ function apiPaths(root: string): Record<string, PathItemObject> {
           },
           "400": errorResponse(
             'A malformed id list (error.code = "invalid_ids") or an invalid parameter (error.code = "invalid_request").',
+          ),
+        },
+      },
+    },
+    [p("/mandates/batch")]: {
+      post: {
+        tags: ["mandates"],
+        summary: "Batch mandate lookup",
+        description:
+          "Look up up to 50 mandates by id in one request, avoiding N+1 round trips. The body is `{ \"ids\": [\"1\", \"2\"] }`. Ids that exist are returned in `mandates`, keyed by their decimal id; ids that do not exist get an entry in `errors`, keyed by the same id. More than 50 ids is refused with `400` and `error.code = \"too_many_ids\"`; a malformed body or id is `400` with `error.code = \"invalid_ids\"`. Public read endpoint: no authentication is required.",
+        operationId: `batchMandates${operationSuffix(root)}`,
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: { $ref: "#/components/schemas/BatchMandateRequest" },
+            },
+          },
+        },
+        responses: {
+          "200": {
+            description: "The found mandates and the per-id errors.",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/BatchMandatesResponse" },
+              },
+            },
+          },
+          "400": errorResponse(
+            'More than 50 ids (error.code = "too_many_ids"), or a malformed body or id (error.code = "invalid_ids").',
           ),
         },
       },
@@ -598,11 +753,12 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         tags: ["mandates"],
         summary: "A mandate's settlement history",
         description:
-          "The charges settled for this mandate, newest first. `from` and `to` filter by the charge's ledger close time and are both inclusive; `to` covers the whole second. Each accepts unix seconds or an ISO 8601 date/date-time. A date-only `2026-10-01` covers the whole UTC day, while `2026-10-01T12:00:00Z` is that exact instant. A `from` later than `to` is `400 invalid_request`.",
+          "The charges settled for this mandate, newest first, cursor-paginated: pass `nextCursor` back as `cursor` for the next page (null on the final page). Each charge carries its amount/fee breakdown: `gross_amount` is what the subscriber paid (`amount + fee`) and `net_amount` what the merchant kept (`amount`). `from` and `to` filter by the charge's ledger close time and are both inclusive; `to` covers the whole second. Each accepts unix seconds or an ISO 8601 date/date-time. A date-only `2026-10-01` covers the whole UTC day, while `2026-10-01T12:00:00Z` is that exact instant. A `from` later than `to` is `400 invalid_request`.",
         operationId: `listMandateCharges${operationSuffix(root)}`,
         parameters: [
           idParameter(),
           limitParameter(),
+          cursorParameter(),
           dateBoundParameter("from", "Start of the range, inclusive. Unbounded when absent."),
           dateBoundParameter("to", "End of the range, inclusive. Unbounded when absent."),
         ],
@@ -614,9 +770,13 @@ function apiPaths(root: string): Record<string, PathItemObject> {
                 schema: {
                   type: "object",
                   properties: {
-                    charges: { type: "array", items: { $ref: "#/components/schemas/Charge" } },
+                    charges: { type: "array", items: { $ref: "#/components/schemas/ChargeHistoryItem" } },
+                    nextCursor: {
+                      type: ["string", "null"],
+                      description: "Opaque cursor to fetch the next page; null when this is the final page.",
+                    },
                   },
-                  required: ["charges"],
+                  required: ["charges", "nextCursor"],
                 },
               },
             },
@@ -633,7 +793,7 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         description:
           "Every attempt the keeper made to charge this mandate in the last 90 days, newest first: when, how it ended, the error code, the transaction hash and the backoff that followed. `skipped` means the vault could not cover the charge, so nothing was submitted.",
         operationId: `listChargeAttempts${operationSuffix(root)}`,
-        parameters: [idParameter(), limitParameter()],
+        parameters: [idParameter(), limitParameter(), cursorParameter()],
         responses: {
           "200": {
             description: "The attempts.",
@@ -643,8 +803,12 @@ function apiPaths(root: string): Record<string, PathItemObject> {
                   type: "object",
                   properties: {
                     attempts: { type: "array", items: { $ref: "#/components/schemas/ChargeAttempt" } },
+                    nextCursor: {
+                      type: ["string", "null"],
+                      description: "Opaque cursor to fetch the next page; null when this is the final page.",
+                    },
                   },
-                  required: ["attempts"],
+                  required: ["attempts", "nextCursor"],
                 },
               },
             },
@@ -969,7 +1133,7 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         description:
           "Active mandates whose next charge has come due. `funded` says whether the last known vault balance covers the charge, so a caller can tell a mandate that is merely due from one the keeper would skip.",
         operationId: `listDueMandates${operationSuffix(root)}`,
-        parameters: [limitParameter()],
+        parameters: [limitParameter(), cursorParameter()],
         responses: {
           "200": {
             description: "The due mandates.",
@@ -980,8 +1144,12 @@ function apiPaths(root: string): Record<string, PathItemObject> {
                   properties: {
                     now: { type: "integer", description: "The instant the list was built, in unix seconds." },
                     due: { type: "array", items: { $ref: "#/components/schemas/DueMandate" } },
+                    nextCursor: {
+                      type: ["string", "null"],
+                      description: "Opaque cursor to fetch the next page; null when this is the final page.",
+                    },
                   },
-                  required: ["now", "due"],
+                  required: ["now", "due", "nextCursor"],
                 },
               },
             },
@@ -1003,6 +1171,27 @@ function apiPaths(root: string): Record<string, PathItemObject> {
             description: "The merchant's summary.",
             content: {
               "application/json": { schema: { $ref: "#/components/schemas/MerchantSummary" } },
+            },
+          },
+          "400": invalidRequest(),
+        },
+      },
+    },
+    [p("/merchants/{address}/analytics")]: {
+      get: {
+        tags: ["merchants"],
+        summary: "A merchant's mandate analytics",
+        description:
+          "Current projection analytics: median and p90 mandate tenure in days, median (p50) and nearest-rank p90 lifetime value per distinct subscriber, and cancellations during the previous 30 days divided by the current active mandate count. Values are computed from the projection for each request.",
+        operationId: `getMerchantAnalytics${operationSuffix(root)}`,
+        parameters: [addressParameter()],
+        responses: {
+          "200": {
+            description: "The merchant's analytics.",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/MerchantAnalytics" },
+              },
             },
           },
           "400": invalidRequest(),
@@ -1116,7 +1305,7 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         summary: "A merchant's subscribers",
         description: "The merchant's distinct subscribers, grouped by lifetime value.",
         operationId: `listMerchantSubscribers${operationSuffix(root)}`,
-        parameters: [addressParameter(), limitParameter()],
+        parameters: [addressParameter(), limitParameter(), cursorParameter()],
         responses: {
           "200": {
             description: "The subscribers.",
@@ -1135,9 +1324,20 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         tags: ["merchants"],
         summary: "A merchant's churn",
         description:
-          "How the mandate base moved over time: mandates started, cancelled by the subscriber, ended by the merchant and completed, plus the net, per calendar bucket.",
+          "How the mandate base moved over time: mandates started, cancelled by the subscriber, ended by the merchant and completed, plus the net, per calendar bucket. Also reports the subscriber cancellations in the trailing `days` window divided by mandates active at the start of that window (zero when none were active).",
         operationId: `getMerchantChurn${operationSuffix(root)}`,
-        parameters: [addressParameter(), bucketParameter(), limitParameter()],
+        parameters: [
+          addressParameter(),
+          bucketParameter(),
+          limitParameter(),
+          {
+            name: "days",
+            in: "query",
+            required: false,
+            description: "Trailing churn-rate window in days (default 30; maximum 3,650).",
+            schema: { type: "integer", minimum: 1, maximum: 3_650 },
+          },
+        ],
         responses: {
           "200": {
             description: "The churn report.",
@@ -1202,6 +1402,26 @@ function apiPaths(root: string): Record<string, PathItemObject> {
             },
           },
           "400": invalidRequest(),
+        },
+      },
+    },
+    [p("/merchants/{address}/revenue/tokens")]: {
+      get: {
+        tags: ["merchants"],
+        summary: "A merchant's revenue broken down by token",
+        description:
+          "Revenue split per settlement token for merchants running multi-token catalogues. Returns the total collected amount and MRR broken down by token, drawn from settled charges and active mandates.",
+        operationId: `getMerchantTokenRevenue${operationSuffix(root)}`,
+        parameters: [addressParameter()],
+        responses: {
+          "200": {
+            description: "The revenue breakdown by token.",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/TokenRevenue" },
+              },
+            },
+          },
         },
       },
     },
@@ -1318,6 +1538,25 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         },
       },
     },
+    [p("/subscribers/{address}/dashboard")]: {
+      get: {
+        tags: ["subscribers"],
+        summary: "A subscriber's wallet home screen",
+        description:
+          "Active mandates, the next charge of each and the last indexed vault balances, in one call. Public, like the reads it combines. An address with no indexed activity gets empty lists.",
+        operationId: `getSubscriberDashboard${operationSuffix(root)}`,
+        parameters: [addressParameter()],
+        responses: {
+          "200": {
+            description: "The subscriber's dashboard.",
+            content: {
+              "application/json": { schema: { $ref: "#/components/schemas/SubscriberDashboard" } },
+            },
+          },
+          "400": invalidRequest(),
+        },
+      },
+    },
     [p("/subscribers/{address}/upcoming")]: {
       get: {
         tags: ["subscribers"],
@@ -1352,6 +1591,28 @@ function apiPaths(root: string): Record<string, PathItemObject> {
               "The subscriber's full data export. The response carries `Content-Disposition: attachment; filename=\"payflow-export-{address}.json\"` so it saves directly in a browser.",
             content: {
               "application/json": { schema: { $ref: "#/components/schemas/SubscriberExport" } },
+            },
+          },
+          "400": invalidRequest(),
+          "401": { description: "No valid SEP-10 bearer token supplied." },
+          "403": { description: "The token's subject does not match the requested address." },
+        },
+      },
+    },
+    [p("/subscribers/{address}/data")]: {
+      delete: {
+        tags: ["subscribers"],
+        summary: "Erase a subscriber's personal data from the projection",
+        description:
+          "Right-to-erasure (#459). Soft-deletes the subscriber's rows in the read-side projection by stamping `erased_at`, so subscriber-facing read routes no longer expose them. Aggregate totals and counts used by merchant revenue, plan statistics and protocol statistics are retained, and nothing is changed on chain. Requires a valid SEP-10 JWT whose subject matches the `:address` path parameter. A repeat call is idempotent and keeps the original timestamp.",
+        operationId: `eraseSubscriberData${operationSuffix(root)}`,
+        parameters: [addressParameter()],
+        security: [{ bearerAuth: [] }],
+        responses: {
+          "200": {
+            description: "The erasure result, with the timestamp and soft-deleted row counts.",
+            content: {
+              "application/json": { schema: { $ref: "#/components/schemas/SubscriberErasure" } },
             },
           },
           "400": invalidRequest(),
@@ -1615,20 +1876,17 @@ function apiPaths(root: string): Record<string, PathItemObject> {
  * A suffix that keeps the operation ids unique across the networks and API
  * versions.
  *
- * The same route is served under `/api/v1/...` and `/api/...`, and under
- * `/api/v1/<network>/...` and `/api/<network>/...`; OpenAPI operation ids
- * must be unique within a document. The unversioned paths keep the ids they
- * had before versioning, and the versioned copies carry a `V1` suffix, so an
- * existing generated client does not have to be regenerated.
+ * OpenAPI operation ids must be unique across the v1, v2, alias and network
+ * copies of each route. The unversioned paths keep their original ids.
  */
 function operationSuffix(root: string): string {
   const rest = root.split("/").filter(Boolean);
   if (rest[0] === "api") rest.shift();
-  const versioned = rest[0] === "v1";
-  if (versioned) rest.shift();
+  const version = rest[0]?.match(/^v(\d+)$/)?.[1];
+  if (version) rest.shift();
   const name = rest[0] ?? "";
   const base = name === "" ? "" : `${name[0]!.toUpperCase()}${name.slice(1)}`;
-  return versioned ? `${base}V1` : base;
+  return version ? `${base}V${version}` : base;
 }
 
 /** The paths that do not belong to the read API. */
@@ -2389,6 +2647,11 @@ function componentSchemas(): Record<string, SchemaObject> {
               type: "integer",
               description: "Distinct subscribers with at least one active mandate on this plan.",
             },
+            committedMrr: {
+              ...amount(),
+              description:
+                "Committed monthly recurring revenue: active mandates on this plan normalised to a 30-day month (amount x 2592000 / period, summed).",
+            },
             open: { type: "boolean", description: "True while the plan accepts new subscribers (`active` is 1); false once it is closed." },
             ledger: { type: "integer" },
             merchantName: {
@@ -2397,9 +2660,49 @@ function componentSchemas(): Record<string, SchemaObject> {
                 "The merchant's self-declared display name (see `/merchants/{address}/profile`); not verified. Null when the merchant has not set a profile.",
             },
           },
-          required: ["id", "merchant", "name", "token", "amount", "period", "active", "activeSubscribers", "ledger"],
+          required: ["id", "merchant", "name", "token", "amount", "period", "active", "activeSubscribers", "committedMrr", "ledger"],
         },
       ],
+    },
+    DeadLetter: {
+      type: "object",
+      description: "One event whose projection failed, kept for inspection.",
+      properties: {
+        eventId: { type: "string", description: "Stable identity of the raw event." },
+        contract: { type: "string", description: "Contract that emitted the event." },
+        ledger: { type: "integer" },
+        txHash: { type: "string" },
+        index: { type: "string" },
+        name: { type: ["string", "null"], description: "Decoded event name when it decoded; null otherwise." },
+        topics: { type: "array", items: { type: "string" }, description: "Base64-encoded Soroban XDR topics." },
+        data: { type: "string", description: "Base64-encoded Soroban XDR data value." },
+        closeTime: { type: ["integer", "null"] },
+        error: { type: "string", description: "The projection error message." },
+        failedAt: { type: "integer", description: "Unix seconds when the failure was recorded." },
+        attempts: { type: "integer", description: "How many times the event has been dead-lettered." },
+      },
+      required: [
+        "eventId",
+        "contract",
+        "ledger",
+        "txHash",
+        "index",
+        "name",
+        "topics",
+        "data",
+        "closeTime",
+        "error",
+        "failedAt",
+        "attempts",
+      ],
+    },
+    DeadLetterPage: {
+      type: "object",
+      properties: {
+        deadLetters: { type: "array", items: { $ref: "#/components/schemas/DeadLetter" } },
+        nextCursor: { type: ["string", "null"], description: "Opaque cursor for the next page; null on the final page." },
+      },
+      required: ["deadLetters", "nextCursor"],
     },
     MerchantProfile: {
       type: "object",
@@ -2429,6 +2732,12 @@ function componentSchemas(): Record<string, SchemaObject> {
             amount: amount(),
             period: { type: "integer" },
             next_charge: { type: "integer", description: "When the mandate falls due, in unix seconds." },
+            next_due_at: {
+              type: ["string", "null"],
+              format: "date-time",
+              description:
+                "When the next charge falls due, as an RFC 3339 UTC timestamp in every API version. In the past when the charge is overdue. Null when no further charge is due: the mandate is not `Active`, or it has used up `max_charges`.",
+            },
             last_charge: { type: "integer" },
             charges_made: { type: "integer" },
             max_charges: { type: "integer", description: "0 means the mandate never expires." },
@@ -2445,6 +2754,7 @@ function componentSchemas(): Record<string, SchemaObject> {
             "amount",
             "period",
             "next_charge",
+            "next_due_at",
             "last_charge",
             "charges_made",
             "max_charges",
@@ -2455,6 +2765,47 @@ function componentSchemas(): Record<string, SchemaObject> {
           ],
         },
       ],
+    },
+    BatchMandateRequest: {
+      type: "object",
+      properties: {
+        ids: {
+          type: "array",
+          description: "Up to 50 mandate ids, each a positive integer string (or integer).",
+          maxItems: 50,
+          items: {
+            oneOf: [
+              { type: "string", pattern: "^[0-9]+$" },
+              { type: "integer", minimum: 1 },
+            ],
+          },
+        },
+      },
+      required: ["ids"],
+    },
+    BatchMandateError: {
+      type: "object",
+      properties: {
+        code: { type: "string", example: "mandate_not_found" },
+        message: { type: "string" },
+      },
+      required: ["code", "message"],
+    },
+    BatchMandatesResponse: {
+      type: "object",
+      properties: {
+        mandates: {
+          type: "object",
+          description: "Found mandates, keyed by their decimal id.",
+          additionalProperties: { $ref: "#/components/schemas/Mandate" },
+        },
+        errors: {
+          type: "object",
+          description: "Ids that do not exist, keyed by their decimal id.",
+          additionalProperties: { $ref: "#/components/schemas/BatchMandateError" },
+        },
+      },
+      required: ["mandates", "errors"],
     },
     Charge: {
       type: "object",
@@ -2484,6 +2835,19 @@ function componentSchemas(): Record<string, SchemaObject> {
         "next_charge",
         "ledger",
         "created_at",
+      ],
+    },
+    ChargeHistoryItem: {
+      allOf: [
+        { $ref: "#/components/schemas/Charge" },
+        {
+          type: "object",
+          properties: {
+            gross_amount: { ...amount(), description: "What the subscriber paid: amount + fee." },
+            net_amount: { ...amount(), description: "What the merchant kept: the charge amount." },
+          },
+          required: ["gross_amount", "net_amount"],
+        },
       ],
     },
     DueMandate: {
@@ -2532,6 +2896,11 @@ function componentSchemas(): Record<string, SchemaObject> {
         totalMandates: { type: "integer" },
         cancellations: { type: "integer" },
         totalCollected: amount(),
+        committedMrr: {
+          ...amount(),
+          description:
+            "Committed monthly recurring revenue of this plan's active mandates, normalised to a 30-day month.",
+        },
         totalCharges: { type: "integer" },
         averageChargesPerMandate: { type: "number" },
         averageLtv: {
@@ -2551,11 +2920,25 @@ function componentSchemas(): Record<string, SchemaObject> {
         "totalMandates",
         "cancellations",
         "totalCollected",
+        "committedMrr",
         "totalCharges",
         "averageChargesPerMandate",
         "averageLtv",
         "medianLtv",
       ],
+    },
+    PlanFunnel: {
+      type: "object",
+      properties: {
+        views: { type: "integer", minimum: 0 },
+        subscribes: { type: "integer", minimum: 0 },
+        conversion_rate: {
+          type: "number",
+          minimum: 0,
+          description: "Subscriptions divided by views; 0 when views is 0.",
+        },
+      },
+      required: ["views", "subscribes", "conversion_rate"],
     },
     ChargeAttempt: {
       type: "object",
@@ -2613,6 +2996,35 @@ function componentSchemas(): Record<string, SchemaObject> {
       },
       required: ["merchant", "activeMandates", "totalCollected", "chargeCount", "mrr", "arr", "tokens"],
     },
+    MerchantAnalytics: {
+      type: "object",
+      properties: {
+        merchant: { type: "string", description: ADDRESS_DESCRIPTION },
+        avg_mandate_tenure_days: {
+          type: "object",
+          description: "Median and p90 duration from mandate start to departure, or to the current query time if still active.",
+          properties: {
+            median: { type: "number", minimum: 0, description: "Median tenure in 24-hour days; the middle two durations are averaged when even." },
+            p90: { type: "number", minimum: 0, description: "Nearest-rank 90th percentile tenure in 24-hour days." },
+          },
+          required: ["median", "p90"],
+        },
+        ltv_p50: {
+          ...amount(),
+          description: "Median lifetime value per distinct subscriber, net of fees; the middle two are averaged and rounded down when even.",
+        },
+        ltv_p90: {
+          ...amount(),
+          description: "Nearest-rank 90th percentile lifetime value per distinct subscriber, net of fees.",
+        },
+        churn_rate_30d: {
+          type: "number",
+          minimum: 0,
+          description: "Subscriber cancellations in the previous 30 days divided by the current active mandate count; zero when no mandates are active.",
+        },
+      },
+      required: ["merchant", "avg_mandate_tenure_days", "ltv_p50", "ltv_p90", "churn_rate_30d"],
+    },
     MerchantSubscriber: {
       type: "object",
       properties: {
@@ -2636,8 +3048,12 @@ function componentSchemas(): Record<string, SchemaObject> {
           type: "array",
           items: { $ref: "#/components/schemas/MerchantSubscriber" },
         },
+        nextCursor: {
+          type: ["string", "null"],
+          description: "Opaque cursor to fetch the next page; null when this is the final page.",
+        },
       },
-      required: ["merchant", "subscribers"],
+      required: ["merchant", "subscribers", "nextCursor"],
     },
     ChurnBucket: {
       type: "object",
@@ -2668,10 +3084,22 @@ function componentSchemas(): Record<string, SchemaObject> {
       properties: {
         merchant: { type: "string", description: ADDRESS_DESCRIPTION },
         bucket: { type: "string", enum: ["day", "week", "month"] },
+        rate: {
+          type: "object",
+          description:
+            "Subscriber cancellations in the trailing window divided by mandates active at its start; zero when no mandates were active.",
+          properties: {
+            days: { type: "integer", minimum: 1, maximum: 3_650 },
+            cancelled: { type: "integer", description: "Subscriber cancellations in the trailing window." },
+            active: { type: "integer", description: "Mandates active at the start of the trailing window." },
+            value: { type: "number", minimum: 0, description: "Cancelled ÷ active." },
+          },
+          required: ["days", "cancelled", "active", "value"],
+        },
         buckets: { type: "array", items: { $ref: "#/components/schemas/ChurnBucket" } },
         totals: { $ref: "#/components/schemas/ChurnTotals" },
       },
-      required: ["merchant", "bucket", "buckets", "totals"],
+      required: ["merchant", "bucket", "rate", "buckets", "totals"],
     },
     Cohort: {
       type: "object",
@@ -2759,6 +3187,57 @@ function componentSchemas(): Record<string, SchemaObject> {
       },
       required: ["subscriber", "mandates", "totalPaid"],
     },
+    NextCharge: {
+      allOf: [
+        { $ref: "#/components/schemas/TokenFields" },
+        {
+          type: "object",
+          properties: {
+            mandateId: { type: "integer" },
+            planId: { type: "integer" },
+            merchant: { type: "string", description: ADDRESS_DESCRIPTION },
+            token: { type: ["string", "null"], description: "The token's contract id; null when the plan is not indexed." },
+            amount: { ...amount(), description: "The gross charge the subscriber pays." },
+            dueAt: { type: "string", format: "date-time", description: "When the charge falls due, as an RFC 3339 UTC timestamp." },
+            overdue: { type: "boolean", description: "True once `dueAt` has passed and the charge has not settled." },
+            funded: {
+              type: "boolean",
+              description:
+                "Whether the last known vault balance covers this charge on its own, as on `/due`. Charges sharing a token are not added up.",
+            },
+          },
+          required: ["mandateId", "planId", "merchant", "token", "amount", "dueAt", "overdue", "funded"],
+        },
+      ],
+    },
+    SubscriberDashboard: {
+      type: "object",
+      properties: {
+        subscriber: { type: "string", description: ADDRESS_DESCRIPTION },
+        generatedAt: { type: "string", format: "date-time", description: "When the dashboard was built, as an RFC 3339 UTC timestamp." },
+        activeMandates: {
+          type: "array",
+          description: "Mandates with status `Active`, soonest due first.",
+          items: { $ref: "#/components/schemas/Mandate" },
+        },
+        nextCharges: {
+          type: "array",
+          description: "One entry per active mandate with a charge still to come, soonest first.",
+          items: { $ref: "#/components/schemas/NextCharge" },
+        },
+        vaultBalances: {
+          type: "array",
+          description: "The last indexed vault balance of each token the subscriber holds.",
+          items: {
+            allOf: [
+              { $ref: "#/components/schemas/TokenFields" },
+              { $ref: "#/components/schemas/VaultBalance" },
+            ],
+          },
+        },
+      },
+      required: ["subscriber", "generatedAt", "activeMandates", "nextCharges", "vaultBalances"],
+    },
     SubscriberExport: {
       type: "object",
       description: "Full data export for a subscriber (GDPR-style).",
@@ -2771,6 +3250,43 @@ function componentSchemas(): Record<string, SchemaObject> {
         totalPaid: amount(),
       },
       required: ["subscriber", "exportedAt", "mandates", "charges", "chargeAttempts", "totalPaid"],
+    },
+    SubscriberErasure: {
+      type: "object",
+      description: "Result of erasing a subscriber's data from the read-side projection (GDPR right-to-erasure).",
+      properties: {
+        subscriber: { type: "string", description: ADDRESS_DESCRIPTION },
+        erasedAt: { type: "string", format: "date-time", description: "When the erasure was recorded, ISO 8601 UTC. Repeat calls keep the original timestamp." },
+        erased: {
+          type: "object",
+          description: "Rows soft-deleted by this call; zero on a repeat call.",
+          properties: {
+            mandates: { type: "integer", description: "Mandate rows marked with erased_at." },
+            charges: { type: "integer", description: "Charge rows marked with erased_at." },
+            vaultEvents: { type: "integer", description: "Vault event rows marked with erased_at." },
+            chargeAttempts: { type: "integer", description: "Keeper charge attempt rows marked with erased_at." },
+            planActiveSubscribers: { type: "integer", description: "Plan active-subscriber membership rows marked with erased_at." },
+            mandateEvents: { type: "integer", description: "Churn log rows marked with erased_at." },
+            mandateTimeline: { type: "integer", description: "Timeline rows marked with erased_at." },
+          },
+          required: [
+            "mandates",
+            "charges",
+            "vaultEvents",
+            "chargeAttempts",
+            "planActiveSubscribers",
+            "mandateEvents",
+            "mandateTimeline",
+          ],
+        },
+        alreadyErased: { type: "boolean", description: "True when the subscriber had already been erased before this call." },
+        retained: {
+          type: "array",
+          items: { type: "string" },
+          description: "What was deliberately kept for accounting.",
+        },
+      },
+      required: ["subscriber", "erasedAt", "erased", "alreadyErased", "retained"],
     },
     UpcomingCharge: {
       type: "object",
@@ -3086,9 +3602,26 @@ function componentSchemas(): Record<string, SchemaObject> {
       type: "object",
       properties: {
         plans: { type: "integer" },
-        mandates: { type: "integer" },
+        mandates: { type: "integer", description: "All mandates: the sum of the four status counts." },
         activeMandates: { type: "integer" },
+        pausedMandates: { type: "integer" },
+        cancelledMandates: { type: "integer", description: "Mandates ended early, by the subscriber or by the merchant." },
+        completedMandates: { type: "integer", description: "Mandates that ran their full charge count." },
         charges: { type: "integer" },
+        chargedByToken: {
+          type: "array",
+          description:
+            "Total charged per token, ordered by token id. `volumeAllTime` adds up every token's smallest units; use this when tokens differ in decimals.",
+          items: {
+            type: "object",
+            properties: {
+              token: { type: "string", description: "The token's contract id." },
+              totalCharged: { ...amount(), description: "Gross sum (amount + fee) of settled charges." },
+              charges: { type: "integer", description: "Settled charges in this token." },
+            },
+            required: ["token", "totalCharged", "charges"],
+          },
+        },
         volume24h: amount(),
         volumeAllTime: amount(),
         totalFees: amount(),
@@ -3099,7 +3632,11 @@ function componentSchemas(): Record<string, SchemaObject> {
         "plans",
         "mandates",
         "activeMandates",
+        "pausedMandates",
+        "cancelledMandates",
+        "completedMandates",
         "charges",
+        "chargedByToken",
         "volume24h",
         "volumeAllTime",
         "totalFees",
@@ -3186,8 +3723,14 @@ function componentSchemas(): Record<string, SchemaObject> {
             mismatchedEvents: { type: "integer" },
             reconciliations: { type: "integer" },
             corrections: { type: "integer" },
+            deadLetteredEvents: {
+              type: "integer",
+              description: "Events whose projection threw and was dead-lettered since process start.",
+            },
             eventsLedger: { type: "integer" },
             eventsLag: { type: "integer" },
+            reorgs: { type: "integer" },
+            lastReorgLedger: { type: ["integer", "null"] },
           },
           required: ["cursor", "latestLedger", "lag", "paused"],
         },
@@ -3234,6 +3777,187 @@ function componentSchemas(): Record<string, SchemaObject> {
   };
 }
 
+
+/**
+ * A concrete example value for a schema (#230), so every operation in the
+ * rendered docs shows a usable request/response instead of a bare type.
+ * Values are derived from the schema itself (enum, pattern, format, name),
+ * so an example cannot drift from the shape it illustrates; component
+ * `$ref`s resolve against the document's own schemas.
+ */
+function exampleFor(
+  schema: SchemaObject,
+  schemas: Record<string, SchemaObject>,
+  name = "",
+  depth = 0,
+): unknown {
+  if (schema.example !== undefined) return schema.example;
+  if (schema.examples?.length) return schema.examples[0];
+  if (schema.$ref) {
+    const target = schemas[schema.$ref.replace("#/components/schemas/", "")];
+    return target && depth < 6 ? exampleFor(target, schemas, name, depth + 1) : {};
+  }
+  if (schema.allOf?.length) {
+    const merged: Record<string, unknown> = {};
+    for (const part of schema.allOf) {
+      const value = exampleFor(part, schemas, name, depth + 1);
+      if (value && typeof value === "object" && !Array.isArray(value)) Object.assign(merged, value);
+    }
+    return merged;
+  }
+  if (schema.oneOf?.length) return exampleFor(schema.oneOf[0]!, schemas, name, depth + 1);
+  if (schema.enum?.length) return schema.enum[0];
+  const type = Array.isArray(schema.type)
+    ? schema.type.find((t) => t !== "null") ?? "null"
+    : schema.type;
+  if (type === "object" || schema.properties) {
+    const out: Record<string, unknown> = {};
+    for (const [key, child] of Object.entries(schema.properties ?? {})) {
+      out[key] = exampleFor(child, schemas, key, depth + 1);
+    }
+    return out;
+  }
+  if (type === "array") return [exampleFor(schema.items ?? {}, schemas, name, depth + 1)];
+  if (type === "boolean") return true;
+  if (type === "integer" || type === "number") {
+    if (/ledger/i.test(name)) return 123456;
+    if (/(^|_)(at|time|timestamp|next_charge|last_charge|created|updated|expires|retry)/i.test(name)) return 1750000000;
+    if (/bps/i.test(name)) return 100;
+    if (/decimals/i.test(name)) return 7;
+    return 1;
+  }
+  if (type === "null") return null;
+  // Strings: name- and format-aware so examples read like real values.
+  if (schema.format === "date-time") return "2026-10-01T00:00:00.000Z";
+  if (schema.pattern?.includes("0-9")) return "10000000";
+  if (/address|merchant|subscriber|counterparty|account|user/i.test(name) || schema.description?.includes("Stellar address")) {
+    return "GB343X4K4TIYARSAAQZ55RIZY2YLFNOQCM3LNQSRBV56TMVGIF55WCOH";
+  }
+  if (/tx_?hash|hash/i.test(name)) return "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+  if (/url/i.test(name) || schema.format === "uri") return "https://example.com/webhooks/payflow";
+  if (/cursor/i.test(name)) return "eyJpZCI6MX0";
+  if (/token/i.test(name)) return "native";
+  if (/symbol/i.test(name)) return "XLM";
+  if (/secret|signature|token/i.test(name)) return "example-secret";
+  if (/bucket/i.test(name)) return "2026-10-01";
+  if (/date|day/i.test(name)) return "2026-10-01";
+  if (/status|state/i.test(name)) return "Active";
+  if (/name/i.test(name)) return "Pro Monthly";
+  if (/code/i.test(name)) return "invalid_request";
+  if (/message/i.test(name)) return "The request was not valid.";
+  if (/requestId/i.test(name)) return "req_01JEXAMPLE";
+  return "example";
+}
+
+/** The integer timestamp schema of v1, as v2 returns the same field. */
+function rfc3339Schema(name: string, schema: SchemaObject): SchemaObject {
+  const nullable = Array.isArray(schema.type) || Object.hasOwn(NULLABLE_TIMESTAMP_FIELDS, name);
+  const description = (schema.description ?? "RFC 3339 UTC timestamp.")
+    .replace(/in unix (milli)?seconds/i, "as an RFC 3339 UTC timestamp")
+    .replace(/unix (timestamp \(seconds\)|seconds)/i, "RFC 3339 UTC timestamp");
+  return { type: nullable ? ["string", "null"] : "string", format: "date-time", description };
+}
+
+/**
+ * Point the v2 operations at v2 response schemas (#232).
+ *
+ * v2 differs from v1 only in its timestamps, so its schemas are derived: every
+ * component a v2 response reaches that holds an integer timestamp gets a
+ * `<name>V2` copy with that field a `date-time` string. The fields come from
+ * the list the response serializer uses, so document and responses agree.
+ * Requests are untouched: v2 accepts what v1 accepts.
+ */
+function describeV2Responses(
+  paths: Record<string, PathItemObject>,
+  schemas: Record<string, SchemaObject>,
+): void {
+  const prefix = "#/components/schemas/";
+  const isTimestamp = (name: string, schema: SchemaObject): boolean =>
+    isTimestampField(name) && [schema.type].flat().includes("integer");
+
+  const children = (schema: SchemaObject): SchemaObject[] => [
+    ...Object.values(schema.properties ?? {}),
+    ...(schema.items ? [schema.items] : []),
+    ...(schema.allOf ?? []),
+    ...(schema.oneOf ?? []),
+    ...(typeof schema.additionalProperties === "object" ? [schema.additionalProperties] : []),
+  ];
+  const holdsTimestamp = (schema: SchemaObject, seen: Set<string>): boolean => {
+    if (schema.$ref) {
+      const name = schema.$ref.slice(prefix.length);
+      if (seen.has(name)) return false;
+      seen.add(name);
+      return holdsTimestamp(schemas[name] ?? {}, seen);
+    }
+    return (
+      Object.entries(schema.properties ?? {}).some(([name, child]) => isTimestamp(name, child)) ||
+      children(schema).some((child) => holdsTimestamp(child, seen))
+    );
+  };
+
+  const convert = (schema: SchemaObject): SchemaObject => {
+    if (!holdsTimestamp(schema, new Set())) return schema;
+    if (schema.$ref) {
+      const name = schema.$ref.slice(prefix.length);
+      const v2Name = `${name}V2`;
+      if (!schemas[v2Name]) {
+        schemas[v2Name] = {}; // Claimed first, so a self-reference terminates.
+        schemas[v2Name] = convert(schemas[name]!);
+      }
+      return { ...schema, $ref: `${prefix}${v2Name}` };
+    }
+    return {
+      ...schema,
+      ...(schema.properties && {
+        properties: Object.fromEntries(
+          Object.entries(schema.properties).map(([name, child]) => [
+            name,
+            isTimestamp(name, child) ? rfc3339Schema(name, child) : convert(child),
+          ]),
+        ),
+      }),
+      ...(schema.items && { items: convert(schema.items) }),
+      ...(schema.allOf && { allOf: schema.allOf.map(convert) }),
+      ...(schema.oneOf && { oneOf: schema.oneOf.map(convert) }),
+      ...(typeof schema.additionalProperties === "object" && {
+        additionalProperties: convert(schema.additionalProperties),
+      }),
+    };
+  };
+
+  for (const [path, item] of Object.entries(paths)) {
+    if (!path.startsWith(`${API_V2}/`)) continue;
+    for (const operation of Object.values(item)) {
+      for (const response of Object.values(operation.responses)) {
+        for (const content of Object.values(response.content ?? {})) {
+          content.schema = convert(content.schema);
+        }
+      }
+    }
+  }
+}
+
+/** Attach a request/response example to every operation (#230). */
+function withExamples(document: OpenApiDocument): OpenApiDocument {
+  const schemas = document.components?.schemas ?? {};
+  for (const item of Object.values(document.paths)) {
+    for (const operation of Object.values(item)) {
+      for (const parameter of operation.parameters ?? []) {
+        parameter.example ??= exampleFor(parameter.schema, schemas, parameter.name);
+      }
+      for (const content of Object.values(operation.requestBody?.content ?? {})) {
+        content.example ??= exampleFor(content.schema, schemas);
+      }
+      for (const response of Object.values(operation.responses)) {
+        for (const content of Object.values(response.content ?? {})) {
+          content.example ??= exampleFor(content.schema, schemas);
+        }
+      }
+    }
+  }
+  return document;
+}
+
 /**
  * Build the OpenAPI document for this instance.
  *
@@ -3243,6 +3967,24 @@ function componentSchemas(): Record<string, SchemaObject> {
 export function buildOpenApiDocument(options: OpenApiOptions): OpenApiDocument {
   const service = servicePaths();
   const legacyOpenApi = service[`${API_ALIAS}/openapi.json`];
+  const openApiYaml: PathItemObject = {
+    get: {
+      tags: ["service"],
+      summary: "This document in YAML format",
+      description: "The OpenAPI 3.1 description of the REST API in YAML format.",
+      operationId: "getOpenApiYamlV2",
+      responses: {
+        "200": {
+          description: "The OpenAPI document in YAML format.",
+          content: {
+            "application/yaml": {
+              schema: { type: "object", description: "An OpenAPI 3.1 document." },
+            },
+          },
+        },
+      },
+    },
+  };
   const paths: Record<string, PathItemObject> = {
     ...service,
     // The document is served under both roots too, with a distinct operation
@@ -3250,15 +3992,27 @@ export function buildOpenApiDocument(options: OpenApiOptions): OpenApiDocument {
     [`${API_V1}/openapi.json`]: {
       get: { ...legacyOpenApi!.get!, operationId: "getOpenApiV1" },
     },
+    [`${API_V2}/openapi.json`]: {
+      get: { ...legacyOpenApi!.get!, operationId: "getOpenApiV2" },
+    },
+    [`${API_V2}/openapi.yaml`]: openApiYaml,
+    "/v2/openapi.yaml": {
+      get: { ...openApiYaml.get!, operationId: "getOpenApiYamlRootV2" },
+    },
     ...apiPaths(API_V1),
+    ...apiPaths(API_V2),
     ...apiPaths(API_ALIAS),
   };
   for (const network of options.networks) {
     Object.assign(paths, apiPaths(`${API_V1}/${network}`));
+    Object.assign(paths, apiPaths(`${API_V2}/${network}`));
     Object.assign(paths, apiPaths(`${API_ALIAS}/${network}`));
   }
+  markDeprecatedPaths(paths);
+  const schemas = componentSchemas();
+  describeV2Responses(paths, schemas);
 
-  return {
+  return withExamples({
     openapi: "3.1.0",
     info: {
       title: "Payflow API",
@@ -3267,16 +4021,17 @@ export function buildOpenApiDocument(options: OpenApiOptions): OpenApiDocument {
       description:
         "The API serves a projection of the Payflow contracts' events: plans, mandates, the charges settled against them and the vault balances behind them.\n\n" +
         "Every amount is a decimal string in the token's smallest unit (stroops for XLM), never a JSON number, so no precision is lost. Every non-2xx response uses the same envelope, `{ \"error\": { \"code\", \"message\", \"requestId\" } }`, where `code` is stable per condition.\n\n" +
-        "The API is versioned: `/api/v1/...` is the canonical surface and `/api/...` is an alias of it, answered by the same router from the same projection. A breaking change goes into the next version instead of altering `/api/v1`.\n\n" +
-        "When the instance serves more than one network, the same paths are also reachable under `/api/v1/<network>/...` and `/api/<network>/...`.\n\n" +
-        "What changed in the API between releases, and how long a deprecated field or route keeps working before it is removed, is recorded in [API_CHANGELOG.md](API_CHANGELOG.md).",
+        "The versioned API serves `/api/v1/...` and `/api/v2/...` from shared handlers with version-specific response serializers; `/api/...` remains an alias of v1. They differ in one way: v1 returns most timestamps as unix integers, and v2 returns every timestamp as an RFC 3339 string in UTC (`2026-10-01T00:00:00.000Z`).\n\n" +
+        "When the instance serves more than one network, the same paths are also reachable under `/api/v1/<network>/...`, `/api/v2/<network>/...` and `/api/<network>/...`.\n\n" +
+        "What changed in the API between releases, and how long a deprecated field or route keeps working before it is removed, is recorded in [API_CHANGELOG.md](API_CHANGELOG.md). " +
+        DEPRECATION_DESCRIPTION,
       license: { name: "Apache-2.0", identifier: "Apache-2.0" },
     },
     servers: [
       {
         url: "/",
         description:
-          "This service. API paths are absolute: /api/v1/... is the canonical versioned API and /api/... is an alias of it.",
+          "This service. API paths are absolute: /api/v1/... and /api/v2/... are versioned APIs; /api/... is an alias of v1.",
       },
     ],
     tags: [
@@ -3301,7 +4056,7 @@ export function buildOpenApiDocument(options: OpenApiOptions): OpenApiDocument {
     },
     paths,
     components: {
-      schemas: componentSchemas(),
+      schemas,
       securitySchemes: {
         bearerAuth: {
           type: "http",
@@ -3310,5 +4065,5 @@ export function buildOpenApiDocument(options: OpenApiOptions): OpenApiDocument {
         },
       },
     },
-  };
+  });
 }

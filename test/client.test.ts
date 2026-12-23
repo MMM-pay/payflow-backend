@@ -116,6 +116,21 @@ describe("typed api client", () => {
     assert.equal(mandate.fee_bps, 100);
   });
 
+  test("looks up a batch of mandates", async () => {
+    const result = await client.batchMandates([1, 999]);
+    assert.equal(result.mandates["1"]?.id, 1);
+    assert.equal(result.errors["999"]?.code, "mandate_not_found");
+  });
+
+  test("batch mandate lookups surface API errors", async () => {
+    const ids = Array.from({ length: 51 }, (_, i) => i + 1);
+    await assert.rejects(() => client.batchMandates(ids), (err: unknown) => {
+      assert.ok(err instanceof PayflowApiError);
+      assert.equal(err.status, 400);
+      return true;
+    });
+  });
+
   test("fetches per-plan statistics", async () => {
     const stats = await client.planStats(1);
     assert.equal(stats.planId, 1);
@@ -126,6 +141,15 @@ describe("typed api client", () => {
     assert.equal(stats.totalCollected, "9900000");
     assert.equal(stats.totalCharges, 1);
     assert.equal(stats.averageChargesPerMandate, 1);
+  });
+
+  test("records plan views and fetches the conversion funnel", async () => {
+    const from = Math.floor(Date.now() / 60_000) * 60;
+    await client.recordPlanView(1);
+    const funnel = await client.planFunnel(1, { from, to: from + 60 });
+    assert.equal(funnel.views, 1);
+    assert.equal(funnel.subscribes, 0);
+    assert.equal(funnel.conversion_rate, 0);
   });
 
   test("gets and sets signed merchant notification preferences", async () => {
@@ -159,9 +183,12 @@ describe("typed api client", () => {
   });
 
   test("fetches the merchant churn report", async () => {
-    const churn = await client.merchantChurn(MERCHANT, { bucket: "month" });
+    const churn = await client.merchantChurn(MERCHANT, { bucket: "month", days: 7 });
     assert.equal(churn.merchant, MERCHANT);
     assert.equal(churn.bucket, "month");
+    assert.equal(churn.rate.days, 7);
+    assert.equal(churn.rate.active, 1);
+    assert.equal(churn.rate.value, 0);
     assert.equal(churn.buckets.length, 1);
     assert.equal(churn.buckets[0]?.started, 1);
     assert.equal(churn.totals.started, 1);
@@ -205,6 +232,12 @@ describe("typed api client", () => {
     assert.equal(merchant.totalCollected, "9900000");
     assert.equal(typeof merchant.mrr, "string");
     assert.equal(typeof merchant.arr, "string");
+
+    const analytics = await client.merchantAnalytics(MERCHANT);
+    assert.equal(analytics.merchant, MERCHANT);
+    assert.equal(analytics.ltv_p50, "9900000");
+    assert.equal(analytics.ltv_p90, "9900000");
+    assert.equal(analytics.churn_rate_30d, 0);
 
     const subscriber = await client.subscriberSummary(SUBSCRIBER);
     assert.equal(subscriber.totalPaid, "10000000");

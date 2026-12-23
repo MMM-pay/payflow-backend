@@ -209,6 +209,31 @@ export const cursorSchema = z
     return decoded.id;
   });
 
+/** A charge-history cursor: base64url JSON `{ ledger, txHash }` (#227). */
+export const chargeCursorSchema = z
+  .string()
+  .transform((value, ctx) => {
+    let decoded: { ledger: unknown; txHash: unknown };
+    try {
+      decoded = JSON.parse(Buffer.from(value, "base64url").toString("utf8"));
+    } catch {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "must be a cursor returned by the API" });
+      return z.NEVER;
+    }
+    if (
+      typeof decoded?.ledger !== "number" ||
+      !Number.isSafeInteger(decoded.ledger) ||
+      decoded.ledger <= 0 ||
+      typeof decoded.txHash !== "string" ||
+      decoded.txHash.length === 0 ||
+      decoded.txHash.length > 256
+    ) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "must be a cursor returned by the API" });
+      return z.NEVER;
+    }
+    return { ledger: decoded.ledger, txHash: decoded.txHash };
+  });
+
 /**
  * An absent or empty query value.
  *

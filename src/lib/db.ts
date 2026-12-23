@@ -20,6 +20,9 @@ import type { Storage } from "./store/types.ts";
  * INSERT OR IGNORE, so replaying a ledger range cannot record the same
  * event — or the same departure — twice.
  *
+ * `plan_views` is an API-side counter: one row per plan per minute, incremented
+ * atomically by the public page-view endpoint.
+ *
  * Schema changes are forward-only. Startup migrations add columns and indexes;
  * the webhook-response redaction migration is the one intentional data purge.
  */
@@ -40,9 +43,37 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS events_ledger ON events(ledger, event_id);
 
+-- Events whose projection threw an error. The indexer records the original
+-- event alongside the failure and moves on instead of retrying the same
+-- ledger forever, so an operator can inspect and repair the bad event.
+CREATE TABLE IF NOT EXISTS dead_letter_events (
+  event_id     TEXT PRIMARY KEY,
+  contract_id  TEXT NOT NULL,
+  ledger       INTEGER NOT NULL,
+  tx_hash      TEXT NOT NULL,
+  event_index  TEXT NOT NULL,
+  topics       TEXT NOT NULL,
+  data         TEXT NOT NULL,
+  close_time   INTEGER,
+  name         TEXT,
+  error        TEXT NOT NULL,
+  failed_at    INTEGER NOT NULL,
+  attempts     INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS dead_letter_events_failed_at
+  ON dead_letter_events(failed_at DESC, event_id DESC);
+
 CREATE TABLE IF NOT EXISTS cursor (
   id           INTEGER PRIMARY KEY CHECK (id = 1),
   last_ledger  INTEGER NOT NULL
+);
+
+-- Recent indexed ledger hashes, used to detect a chain reorganisation (#236).
+-- A changed hash at an already-indexed ledger means the projection may contain
+-- events from an orphaned ledger and must be reconciled from the fork point.
+CREATE TABLE IF NOT EXISTS ledger_hashes (
+  ledger INTEGER PRIMARY KEY,
+  hash   TEXT    NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS plans (
@@ -60,6 +91,14 @@ CREATE TABLE IF NOT EXISTS plans (
   deleted_at          INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS plans_merchant ON plans(merchant);
+CREATE INDEX IF NOT EXISTS plans_name_lower ON plans(LOWER(name));
+
+CREATE TABLE IF NOT EXISTS plan_views (
+  plan_id  INTEGER NOT NULL,
+  minute   INTEGER NOT NULL,
+  views    INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (plan_id, minute)
+);
 
 CREATE TABLE IF NOT EXISTS mandates (
   id                  INTEGER PRIMARY KEY,
@@ -79,7 +118,10 @@ CREATE TABLE IF NOT EXISTS mandates (
   ledger              INTEGER NOT NULL,
   created_at          INTEGER NOT NULL DEFAULT 0,
   updated_at          INTEGER NOT NULL DEFAULT 0,
-  deleted_at          INTEGER NOT NULL DEFAULT 0
+  deleted_at          INTEGER NOT NULL DEFAULT 0,
+  -- Set when the subscriber exercised right-to-erasure. Soft-deleted rows
+  -- stay for aggregate accounting, but no read route exposes them.
+  erased_at           INTEGER
 );
 CREATE INDEX IF NOT EXISTS mandates_subscriber ON mandates(subscriber);
 CREATE INDEX IF NOT EXISTS mandates_merchant   ON mandates(merchant);
@@ -116,6 +158,7 @@ CREATE TABLE IF NOT EXISTS charges (
   created_at        INTEGER NOT NULL,
   updated_at        INTEGER NOT NULL DEFAULT 0,
   deleted_at        INTEGER NOT NULL DEFAULT 0,
+  erased_at         INTEGER,
   PRIMARY KEY (tx_hash, mandate_id)
 );
 CREATE INDEX IF NOT EXISTS charges_merchant   ON charges(merchant);
@@ -131,6 +174,7 @@ CREATE TABLE IF NOT EXISTS vault_events (
   amount       TEXT    NOT NULL,
   balance      TEXT    NOT NULL,
   ledger       INTEGER NOT NULL,
+  erased_at    INTEGER,
   PRIMARY KEY (tx_hash, kind, user, amount)
 );
 CREATE INDEX IF NOT EXISTS vault_events_user ON vault_events(user);
@@ -164,6 +208,7 @@ CREATE TABLE IF NOT EXISTS mandate_events (
   kind       TEXT    NOT NULL,
   at         INTEGER NOT NULL,
   ledger     INTEGER NOT NULL,
+  erased_at  INTEGER,
   PRIMARY KEY (mandate_id, slot)
 );
 CREATE INDEX IF NOT EXISTS mandate_events_merchant ON mandate_events(merchant, kind, at);
@@ -177,6 +222,7 @@ CREATE TABLE IF NOT EXISTS mandate_timeline (
   ledger INTEGER NOT NULL,
   at INTEGER,
   details TEXT NOT NULL DEFAULT '{}',
+  erased_at INTEGER,
   PRIMARY KEY (mandate_id, tx_hash, kind)
 );
 CREATE INDEX IF NOT EXISTS mandate_timeline_order ON mandate_timeline(mandate_id, ledger, tx_hash, kind);
@@ -207,6 +253,14 @@ CREATE TABLE IF NOT EXISTS merchant_notification_preferences (
   merchant  TEXT    PRIMARY KEY,
   events    TEXT    NOT NULL,
   updated_at INTEGER NOT NULL
+);
+
+-- Right-to-erasure ledger. Operational state: kept across projection
+-- rebuilds so a replay cannot resurrect a subscriber's erased rows. The
+-- subscriber id is retained only to keep the erasure applied.
+CREATE TABLE IF NOT EXISTS subscriber_erasures (
+  subscriber TEXT    PRIMARY KEY,
+  erased_at  INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS webhooks (
@@ -300,7 +354,8 @@ CREATE TABLE IF NOT EXISTS charge_attempts (
   -- the token's smallest unit.
   shortfall    TEXT,
   failures     INTEGER NOT NULL,
-  retry_at     INTEGER
+  retry_at     INTEGER,
+  erased_at    INTEGER
 );
 CREATE INDEX IF NOT EXISTS charge_attempts_mandate ON charge_attempts(mandate_id, id);
 CREATE INDEX IF NOT EXISTS charge_attempts_attempted_at ON charge_attempts(attempted_at);
@@ -414,6 +469,12 @@ const ADDED_COLUMNS: ReadonlyArray<[table: string, column: string, decl: string]
   ["mandates", "fee_bps", "INTEGER NOT NULL DEFAULT 0"],
   ["mandates", "ended_by", "TEXT"],
   ["mandates", "status_ledger", "INTEGER NOT NULL DEFAULT 0"],
+  ["mandates", "erased_at", "INTEGER"],
+  ["charges", "erased_at", "INTEGER"],
+  ["vault_events", "erased_at", "INTEGER"],
+  ["mandate_events", "erased_at", "INTEGER"],
+  ["mandate_timeline", "erased_at", "INTEGER"],
+  ["charge_attempts", "erased_at", "INTEGER"],
   ["webhooks", "previous_secret", "TEXT"],
   ["webhooks", "previous_secret_expires_at", "INTEGER"],
   ["webhooks", "circuit_open_until", "INTEGER"],
@@ -434,6 +495,9 @@ const ADDED_COLUMNS: ReadonlyArray<[table: string, column: string, decl: string]
  * table b-tree.
  */
 const ADDED_INDEXES: ReadonlyArray<[table: string, name: string, columns: string]> = [
+  // Discovery name-prefix search (#225): index the normalized name so a
+  // case-insensitive prefix is a range read, not a scan of every plan.
+  ["plans", "plans_name_lower", "LOWER(name)"],
   ["mandates", "mandates_merchant_status_period_amount", "merchant, status, period, amount"],
   ["charges", "charges_merchant_amount", "merchant, amount"],
   ["charges", "charges_subscriber_amount_fee", "subscriber, amount, fee"],

@@ -13,9 +13,11 @@
  * ```
  */
 import type {
+  BatchMandatesResponse,
   AuthTokenResponse,
   ChargeAttemptPage,
   ChargePage,
+  DeadLetterPage,
   ChurnBucketSize,
   DuePage,
   ForecastResponse,
@@ -23,6 +25,7 @@ import type {
   KeeperHistoryResponse,
   MandatePage,
   MandateRow,
+  MerchantAnalyticsResponse,
   MerchantChurnResponse,
   MerchantNotificationPreferences,
   MerchantRevenueResponse,
@@ -30,10 +33,13 @@ import type {
   MerchantSummary,
   NotificationEvent,
   PlanPage,
+  PlanFunnelResponse,
   PlanRow,
   PlanStatsResponse,
   ProtocolResponse,
   StatsResponse,
+  SubscriberDashboard,
+  SubscriberErasure,
   SubscriberSummary,
   UpcomingChargesResponse,
   VaultBalancePage,
@@ -49,14 +55,18 @@ import type {
 // src/routes/types.ts serves the handlers, this client and every consumer.
 export type {
   ApiErrorResponse,
+  BatchMandateError,
+  BatchMandatesResponse,
   AuthTokenResponse,
   ApiKeyCreateResponse,
   ApiKeyListResponse,
   ChargeAttemptPage,
   ChargeAttemptRow,
+  ChargeHistoryRow,
   ChargePage,
   ChargeRow,
   ChurnBucket,
+  DeadLetterPage,
   ChurnBucketSize,
   DueMandateRow,
   DuePage,
@@ -68,14 +78,17 @@ export type {
   MandatePage,
   MandateRow,
   MerchantApiKey,
+  MerchantAnalyticsResponse,
   MerchantChurnResponse,
   MerchantNotificationPreferences,
   MerchantRevenueResponse,
   MerchantSubscriber,
   MerchantSubscribersResponse,
   MerchantSummary,
+  NextCharge,
   NotificationEvent,
   PlanPage,
+  PlanFunnelResponse,
   PlanRow,
   PlanStatsResponse,
   ProtocolFeeChange,
@@ -83,12 +96,17 @@ export type {
   RevenueBucket,
   RevenueBucketSize,
   StatsResponse,
+  SubscriberDashboard,
+  SubscriberErasure,
   SubscriberSummary,
+  TimestampField,
+  TokenChargeTotal,
   TokenFields,
   TokenMetadata,
   TokenRevenue,
   UpcomingCharge,
   UpcomingChargesResponse,
+  V2Response,
   VaultBalance,
   VaultBalancePage,
   VaultEventPage,
@@ -109,6 +127,10 @@ const API_PATH = "/api/v1";
 
 export interface PlansQuery {
   merchant?: string;
+  /** Case-insensitive substring match on the plan name. */
+  q?: string;
+  /** Case-insensitive name-prefix match for discovery search (#225). */
+  name_prefix?: string;
   /** Only plans with this active status: `true` for open plans, `false` for deactivated ones. */
   active?: boolean;
   /** Only plans for this token: `native` or a contract address. */
@@ -135,7 +157,16 @@ export interface PageQuery {
   limit?: number;
 }
 
+export interface PlanFunnelQuery {
+  /** Inclusive start of the window in Unix seconds. */
+  from?: number;
+  /** Exclusive end of the window in Unix seconds. */
+  to?: number;
+}
+
 export interface ChargesQuery extends PageQuery {
+  /** Opaque cursor from a previous page; fetch the page after it. */
+  cursor?: string;
   /** Start of the range, inclusive: unix seconds or an ISO 8601 date. */
   from?: number | string;
   /** End of the range, inclusive: unix seconds or an ISO 8601 date. */
@@ -156,21 +187,57 @@ export interface PayflowClientOptions {
   fetch?: typeof globalThis.fetch;
 }
 
+/** The rate-limit window reported by a response's standard headers. */
+export interface RateLimitInfo {
+  /** Requests left in this window, or null when the header is absent. */
+  remaining: number | null;
+  /** Seconds until the window resets, or null when the header is absent. */
+  resetSeconds: number | null;
+  /** Requests allowed per window, or null when the policy header is absent. */
+  limit: number | null;
+  /** Window length in seconds, or null when the policy header is absent. */
+  windowSeconds: number | null;
+}
+
+/** Read a draft-8 `RateLimit` / `RateLimit-Policy` parameter from the response. */
+function rateLimitOf(headers: Headers): RateLimitInfo {
+  const limit = headers.get("ratelimit") ?? "";
+  const policy = headers.get("ratelimit-policy") ?? "";
+  const policyValue = /;\s*q=(\d+)/.exec(policy)?.[1];
+  const windowValue = /;\s*w=(\d+)/.exec(policy)?.[1];
+  const remainingValue = /;\s*r=(\d+)/.exec(limit)?.[1];
+  const resetValue = /;\s*t=(\d+)/.exec(limit)?.[1];
+  return {
+    remaining: remainingValue === undefined ? null : Number(remainingValue),
+    resetSeconds: resetValue === undefined ? null : Number(resetValue),
+    limit: policyValue === undefined ? null : Number(policyValue),
+    windowSeconds: windowValue === undefined ? null : Number(windowValue),
+  };
+}
+
 /** Raised when the API answers with a non-2xx status. */
 export class PayflowApiError extends Error {
   readonly status: number;
   /** Parsed JSON body when it was valid JSON, otherwise the raw text. */
   readonly body: unknown;
+  /** The rate-limit window the response reported, when it carried the headers. */
+  readonly rateLimit: RateLimitInfo;
 
-  constructor(status: number, body: unknown) {
+  constructor(status: number, body: unknown, rateLimit?: RateLimitInfo) {
     super(`payflow api responded with status ${status}`);
     this.name = "PayflowApiError";
     this.status = status;
     this.body = body;
+    this.rateLimit = rateLimit ?? {
+      remaining: null,
+      resetSeconds: null,
+      limit: null,
+      windowSeconds: null,
+    };
   }
 }
 
-/** Small typed wrapper over the Payflow REST API. Read-only endpoints. */
+/** Typed wrapper over the Payflow REST API. */
 export class PayflowClient {
   private readonly baseUrl: string;
   private readonly fetchImpl: typeof globalThis.fetch;
@@ -191,6 +258,27 @@ export class PayflowClient {
 
   private async request<T>(url: URL, init?: RequestInit): Promise<T> {
     const res = await this.fetchImpl(url.toString(), init);
+    const text = await res.text();
+    let body: unknown = null;
+    if (text) {
+      try {
+        body = JSON.parse(text) as unknown;
+      } catch {
+        body = text;
+      }
+    }
+    if (!res.ok) {
+      throw new PayflowApiError(res.status, body, rateLimitOf(res.headers));
+    }
+    return body as T;
+  }
+
+  private async post<T>(path: string, payload: unknown): Promise<T> {
+    const res = await this.fetchImpl(this.baseUrl + path, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    });
     const text = await res.text();
     let body: unknown = null;
     if (text) {
@@ -230,8 +318,26 @@ export class PayflowClient {
     return this.get<PlanStatsResponse>(`${API_PATH}/plans/${id}/stats`);
   }
 
+  planFunnel(
+    id: number,
+    query: PlanFunnelQuery = {},
+  ): Promise<PlanFunnelResponse> {
+    return this.get<PlanFunnelResponse>(`${API_PATH}/plans/${id}/funnel`, query);
+  }
+
+  recordPlanView(id: number): Promise<void> {
+    return this.request<void>(new URL(`${API_PATH}/plans/${id}/views`, this.baseUrl), {
+      method: "POST",
+    });
+  }
+
   mandates(query: MandatesQuery = {}): Promise<MandatePage> {
     return this.get<MandatePage>(`${API_PATH}/mandates`, query);
+  }
+
+  /** Look up up to 50 mandates in one request; missing ids carry a per-id error. */
+  batchMandates(ids: (number | string)[]): Promise<BatchMandatesResponse> {
+    return this.post<BatchMandatesResponse>("/api/mandates/batch", { ids });
   }
 
   mandate(id: number): Promise<MandateRow> {
@@ -256,8 +362,19 @@ export class PayflowClient {
     return this.get<DuePage>(`${API_PATH}/due`, query);
   }
 
+  /** Events whose projection failed, kept in the dead-letter table for inspection. */
+  deadLetters(query: PageQuery & { cursor?: string } = {}): Promise<DeadLetterPage> {
+    return this.get<DeadLetterPage>(`${API_PATH}/dead-letters`, query);
+  }
+
   merchantSummary(address: string): Promise<MerchantSummary> {
     return this.get<MerchantSummary>(`${API_PATH}/merchants/${encodeURIComponent(address)}/summary`);
+  }
+
+  merchantAnalytics(address: string): Promise<MerchantAnalyticsResponse> {
+    return this.get<MerchantAnalyticsResponse>(
+      `${API_PATH}/merchants/${encodeURIComponent(address)}/analytics`,
+    );
   }
 
   /** Read notification preferences using the merchant's signed GET proof. */
@@ -303,7 +420,7 @@ export class PayflowClient {
   /** The merchant's churn report: starts and departures per time bucket. */
   merchantChurn(
     address: string,
-    query: { bucket?: ChurnBucketSize; limit?: number } = {},
+    query: { bucket?: ChurnBucketSize; limit?: number; days?: number } = {},
   ): Promise<MerchantChurnResponse> {
     return this.get<MerchantChurnResponse>(
       `${API_PATH}/merchants/${encodeURIComponent(address)}/churn`,
@@ -332,6 +449,16 @@ export class PayflowClient {
   }
 
   /**
+   * A wallet home screen in one call: the subscriber's active mandates, the
+   * next charge of each, and the last indexed vault balances.
+   */
+  subscriberDashboard(address: string): Promise<SubscriberDashboard> {
+    return this.get<SubscriberDashboard>(
+      `${API_PATH}/subscribers/${encodeURIComponent(address)}/dashboard`,
+    );
+  }
+
+  /**
    * The charges this subscriber will be billed over the next `days`, merged
    * across every active mandate and ordered by when each one falls due.
    *
@@ -343,6 +470,21 @@ export class PayflowClient {
     return this.get<UpcomingChargesResponse>(
       `${API_PATH}/subscribers/${encodeURIComponent(address)}/upcoming`,
       days !== undefined ? { days } : undefined,
+    );
+  }
+
+  /**
+   * Erase this subscriber's personal data from the read-side projection
+   * (GDPR right-to-erasure). Requires the subscriber's SEP-10 bearer token;
+   * the token's subject must equal `address`.
+   */
+  eraseSubscriberData(address: string, bearerToken: string): Promise<SubscriberErasure> {
+    return this.request<SubscriberErasure>(
+      new URL(`${API_PATH}/subscribers/${encodeURIComponent(address)}/data`, this.baseUrl),
+      {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${bearerToken}` },
+      },
     );
   }
 

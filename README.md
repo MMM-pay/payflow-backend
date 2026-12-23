@@ -189,6 +189,7 @@ written through the same code, so it cannot drift from what the service does.
 | `due` | The mandates that are due for charging, each with the `funded` flag the last indexed vault balance gives |
 | `charge <id>` | Trigger a charge for one mandate, through the keeper |
 | `reindex` | Rebuild the projection from a ledger |
+| `export --merchant <address>` | One merchant's profile, plans, mandates, charges and churn log as a single JSON document on stdout, streamed in pages; carries `schema` and `schemaVersion` |
 
 Every command has its own help:
 
@@ -281,8 +282,7 @@ in the builder, production dependencies only in the final image.
 - **One transaction per batch.** A batch's raw events, its projection rows and
   its cursor are written in one transaction, and within it each ledger is
   written together: one multi-row `INSERT OR IGNORE` carries a ledger's raw
-  events instead of one round trip per event. Batching the whole pass into one
-  transaction was rejected on purpose: a fetch failure after some batches have
+  events instead of one round trip per event. An event whose projection throws is recorded in the `dead_letter_events` table with its original XDR payload and the error, then marked projected and skipped, so the loop keeps advancing instead of retrying the same ledger forever; `/health` reports `indexer.deadLetteredEvents` and `GET /api/dead-letters` lists them. Batching the whole pass into one transaction was rejected on purpose: a fetch failure after some batches have
   been applied must leave their cursor in place, so the next pass resumes at the
   failed one instead of re-reading everything.
 - **Catch-up progress is logged at a steady cadence.** Each time the cursor
@@ -424,6 +424,20 @@ refuses to run while that process is alive, so it cannot move a database out
 from under a live server. A lock left by a crashed process is detected by its
 dead PID and taken over.
 
+### Configurable fee account
+
+By default the keeper signing key pays each settlement transaction's fee. Set
+`KEEPER_FEE_ACCOUNT` to a Stellar account address (`G...`) to pay fees from a
+dedicated fee account instead, keeping fee funding independent from the
+signing keys. The keeper wraps each built transaction in a fee-bump whose fee
+source is that account; the channel signing key still sources and signs the
+inner transaction and signs the fee-bump envelope (so it must be an authorized
+signer on the fee account). The fee account only pays the fee: the inner
+transaction sequence still comes from the channel account, so parallel channel
+settlement keeps working. The fee account is checked for the configured
+`KEEPER_CHANNEL_MIN_XLM` balance with the other channels each pass; if it is
+missing or underfunded the pass is skipped and logged.
+
 ### Rotating the keeper key without downtime
 
 `charge` is permissionless, so the keeper key is only a fee payer â€” but losing
@@ -555,11 +569,12 @@ pass history, and only public keys are ever logged.
 
 ## API
 
-Base path `/api/v1`. `/api` answers the same routes as an alias, so a client
-written before versioning keeps working, and a breaking change lands in
-`/api/v2` instead of altering the versioned surface underneath an existing
-client. All amounts are strings in the token's smallest unit (stroops for XLM)
-to avoid JavaScript float precision loss.
+The API is served under `/api/v1` and `/api/v2` from shared handlers. v2 returns
+every timestamp as an RFC 3339 string, v1 keeps its unix integers, and nothing
+else differs (see [API conventions](docs/API_CONVENTIONS.md#timestamps)).
+`/api` remains an alias for v1, so existing clients keep working. The v2 OpenAPI document is at `/api/v2/openapi.yaml` (also
+`/v2/openapi.yaml`). All amounts are strings in the token's smallest unit
+(stroops for XLM) to avoid JavaScript float precision loss.
 
 `/health` is a **liveness** probe and always answers 200, so a slow backfill
 does not get the service restarted. `/ready` is a **readiness** probe: it
@@ -580,12 +595,16 @@ unversioned `/api/<network>/...` paths remain as aliases.
 | `GET` | `/metrics` | Prometheus metrics: the indexer's gauges, the business gauges (active mandates, active merchants, MRR per network) and the keeper's counters (only when `METRICS_ENABLED=true`) |
 | `GET` | `/api/openapi.json` | The OpenAPI 3.1 description of this API |
 | `GET` | `/api/docs` | Human-readable API reference, rendered by a self-hosted ReDoc bundle |
-| `GET` | `/api/plans?merchant=&limit=` | Published plans |
-| `GET` | `/api/plans?merchant=&limit=&sort=` | Published plans, each with its merchant's self-declared `merchantName` and distinct `activeSubscribers`; `sort=subscribers` ranks them by that maintained count (ties by plan id) |
-| `GET` | `/api/plans/:id` | One plan |
-| `GET` | `/api/plans/:id/stats` | Per-plan statistics: active and total mandates, cancellations, total collected, average charges per mandate, average and median lifetime value per subscriber net of fee |
-| `GET` | `/api/mandates?ids=&subscriber=&merchant=&status=` | Mandates |
+| `GET` | `/api/plans?merchant=&limit=` | Published plans, each with `activeSubscribers` and `committedMrr` (active mandates normalised to a 30-day month) |
+| `GET` | `/api/plans?merchant=&limit=&sort=` | Published plans, each with its merchant's self-declared `merchantName`, distinct `activeSubscribers` and `committedMrr`; `sort=subscribers` ranks them by that maintained count (ties by plan id) |
+| `GET` | `/api/plans/:id` | One plan, including `committedMrr` |
+| `GET` | `/api/plans/:id/stats` | Per-plan statistics: active and total mandates, cancellations, total collected, `committedMrr`, average charges per mandate, average and median lifetime value per subscriber net of fee |
+| `GET` | `/api/dead-letters?limit=&cursor=` | Events whose projection failed, kept in the dead-letter table for inspection |
+| `POST` | `/api/plans/:id/views` | Record a page view in a per-plan minute bucket |
+| `GET` | `/api/plans/:id/funnel?from=&to=` | Views, indexed subscriptions and conversion ratio for a Unix-seconds window (defaults to the previous 30 days) |
+| `GET` | `/api/mandates?ids=&subscriber=&merchant=&status=&cursor=&limit=` | Mandates, newest first; `subscriber` is served by an index, and adding `merchant` scopes a subscriber's mandates to one merchant |
 | `GET` | `/api/mandates/:id` | One mandate |
+| `POST` | `/api/mandates/batch` | Look up up to 50 mandate ids in one request; returns found mandates and per-id errors, keyed by id |
 | `GET` | `/api/mandates/:id/charges?from=&to=` | Settlement history, optionally bounded by ledger close time |
 | `GET` | `/api/mandates/:id/attempts?limit=` | The keeper's charge attempts over the last 90 days, newest first: result (`settled`, `failed`, `skipped`), error code, tx hash, vault shortfall, failure streak and next retry |
 | `GET` | `/api/stream?merchant=&subscriber=` | Server-sent `charged`, `subscribed`, `cancelled` and `mandate_ended` events (25-second heartbeat) |
@@ -603,6 +622,7 @@ unversioned `/api/<network>/...` paths remain as aliases.
 | `GET` | `/api/keeper` | Last 20 keeper passes, failures, skipped mandates and mandate backoff (only when enabled) |
 | `GET` | `/api/due` | Mandates chargeable right now, each with a `funded` flag |
 | `GET` | `/api/merchants/:address/summary` | Active mandates, revenue, MRR and ARR |
+| `GET` | `/api/merchants/:address/analytics` | Median/p90 mandate tenure, subscriber LTV p50/p90, and 30-day cancellation ratio |
 | `GET` | `/api/merchants/:address/profile` | The merchant's **self-declared** display name and URL, from the plan registry's `set_profile`; not verified by the contract or this API |
 | `GET` | `/api/merchants/:address/unpaid?limit=` | Due mandates the last known vault balance cannot cover (`/api/due`'s `funded: false`), with the shortfall and time overdue, longest overdue first |
 | `GET` | `/api/merchants/:address/subscribers?limit=` | The merchant's distinct subscribers, grouped by lifetime value, each with `ltv` net of fee |
@@ -611,9 +631,11 @@ unversioned `/api/<network>/...` paths remain as aliases.
 | `GET` | `/api/merchants/:address/revenue?bucket=day&from=&to=` | Revenue over time: gross, fee and net per bucket |
 | `GET` | `/api/merchants/:address/forecast?days=30` | Projected charges over the next N days, net of fees |
 | `GET` | `/api/subscribers/:address/summary` | Mandates and total paid |
+| `GET` | `/api/subscribers/:address/dashboard` | A wallet home screen in one call: active mandates, the next charge of each (`dueAt`, `overdue`, `funded`) and the last indexed vault balances |
 | `GET` | `/api/subscribers/:address/charges.csv?from=&to=` | CSV of the subscriber's payments: date, merchant, plan, amount, fee and tx hash |
 | `GET` | `/api/subscribers/:address/upcoming?days=30` | Charges due over the next N days, with projected times |
-| `GET` | `/api/stats` | Protocol totals, charge volume, fees and last indexed ledger |
+| `DELETE` | `/api/subscribers/:address/data` | Soft-delete the subscriber's personal data from the projection (right to erasure; SEP-10 JWT required) |
+| `GET` | `/api/stats` | Protocol totals for a status page: mandates by status (active, paused, cancelled, completed), total charged per token, charge volume, fees and last indexed ledger |
 
 Merchant webhook preferences default to all supported events:
 `charged`, `charge.failing` and `charge.recovered`. `PUT
@@ -625,10 +647,24 @@ GET message is
 PUT message is
 `payflow-notification-preferences:set:v1:<merchant>:<sorted comma-separated events>:<timestamp>`.
 
+Every mandate carries `next_due_at`, the RFC 3339 time its next charge falls
+due. It is in the past when the charge is overdue, and null when no charge is
+due any more: the mandate is not `Active`, or it has used up `max_charges`.
+
 `/api/mandates` also accepts `ids`, a comma-separated batch of up to 100
 mandate ids (`?ids=1,2,3`). Ids that do not exist are omitted; more than 100
 ids returns `400` with `error.code = "too_many_ids"` and a non-numeric id
 returns `400` with `error.code = "invalid_ids"`.
+
+`POST /api/mandates/batch` looks up up to 50 mandate ids in one request. The
+body is `{ "ids": ["1", "2"] }` (positive integer strings or integers); the
+response is `{ "mandates": { "1": { ... } }, "errors": { "999": { "code":
+"mandate_not_found", "message": "..." } } }`, keyed by decimal id. Repeated
+ids are de-duped. More than 50 ids returns `400` with `error.code =
+"too_many_ids"`; a malformed body or id returns `400` with `error.code =
+"invalid_ids"`. Like `/api/mandates`, it is a public read endpoint and needs no
+credentials. It is also served under `/api/v1/mandates/batch` and
+`/api/<network>/mandates/batch`.
 
 `/api/mandates/:id/charges` accepts `from` and `to`, either as unix seconds or
 as an ISO 8601 date/date-time (`2026-10-01` covers that whole UTC day). Both
@@ -642,6 +678,15 @@ made as a CSV download, oldest first: `date`, `merchant`, `plan`, `amount`,
 fee), `fee` is the protocol's share, and both have seven decimals. `plan` is
 the plan id. `from` and `to` are optional unix-second bounds, half-open like
 the merchant export.
+
+`DELETE /api/subscribers/:address/data` implements the GDPR right to erasure
+for the read-side projection. The subscriber authenticates with a SEP-10
+bearer JWT whose subject is the address in the path. Rows identifying the
+subscriber are soft-deleted with an `erased_at` timestamp and excluded from
+subscriber-facing reads; aggregate counts and monetary totals stay so merchant
+revenue and protocol statistics do not change. A repeat call is idempotent and
+keeps the first timestamp. Nothing is changed on chain. See
+[docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) section 7.16.
 
 Every address the API takes is checked as a Stellar StrKey — an account
 (`G...`) or a contract (`C...`) — so a mistyped address is a `400
@@ -700,6 +745,7 @@ deployment that does not scrape them should not expose them.
 | Metric | Type | What it says |
 |---|---|---|
 | `payflow_indexer_cursor` | gauge | The ledger up to which events have been projected |
+| `payflow_indexer_reorgs_total` | counter | Ledger reorganisations detected and reconciled by the indexer |
 | `payflow_indexer_latest_ledger` | gauge | The latest ledger the RPC node reported |
 | `payflow_indexer_lag` | gauge | How many ledgers the projection trails the network by |
 | `payflow_active_mandates` | gauge | Mandates currently active in the projection |
@@ -712,6 +758,7 @@ deployment that does not scrape them should not expose them.
 | `payflow_keeper_passes_total` | counter | Keeper passes run |
 | `payflow_keeper_backoffs_total` | counter | Failed charges given a retry time, by `reason`: `mandate` and `permanent` grow the mandate's backoff, `keeper` and `infrastructure` do not |
 | `payflow_keeper_in_flight` | gauge | Settlement transactions in flight right now; never above `KEEPER_CONCURRENCY` |
+| `payflow_keeper_preflight_skips_total` | counter | Mandates skipped before submission because the vault balance was below the charge amount |
 
 Every gauge carries a `network` label — and only that label, so the series
 stay bounded however many merchants there are — so an instance that serves
@@ -1057,8 +1104,8 @@ the server's public key as `SIGNING_KEY` and the endpoint as
 | `plan_gone` | 410 | `GET /api/plans/:id` or `GET /api/plans/:id/stats` for a plan that was deactivated; a plan that never existed is `plan_not_found` (404). Plans in lists carry `open`, false once closed to new subscribers |
 | `mandate_not_found` | 404 | `GET /api/mandates/:id` or `GET /api/mandates/:id/charges` with no such mandate |
 | `profile_not_found` | 404 | `GET /api/merchants/:address/profile` for a merchant that has not set a profile |
-| `invalid_ids` | 400 | `?ids=` contains a non-positive-integer token |
-| `too_many_ids` | 400 | `?ids=` lists more than 100 ids |
+| `invalid_ids` | 400 | `?ids=` contains a non-positive-integer token, or a `POST /api/mandates/batch` body is malformed |
+| `too_many_ids` | 400 | `?ids=` lists more than 100 ids, or a `POST /api/mandates/batch` body lists more than 50 ids |
 | `invalid_request` | 400 | A query or path parameter is not valid; `error.details` says which |
 | `conflict` | 409 | A webhook delivery is already being redelivered |
 | `payload_too_large` | 413 | A JSON or SEP-10 form request body exceeds the 64 KB limit |
@@ -1216,7 +1263,8 @@ examined without API downtime.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `SOROBAN_RPC_URL` | `https://soroban-testnet.stellar.org` | RPC endpoint, or a comma-separated list to fail over between |
+| `SOROBAN_RPC_URLS` | `https://soroban-testnet.stellar.org` | RPC endpoint list, comma-separated; the client fails over between endpoints |
+| `SOROBAN_RPC_URL` | — | Legacy alias used only when `SOROBAN_RPC_URLS` is unset |
 | `NETWORK_PASSPHRASE` | `Test SDF Network ; September 2015` | Network id |
 | `PLAN_REGISTRY_ID` | — | Deployed registry contract |
 | `VAULT_ID` | — | Deployed vault contract |
@@ -1226,7 +1274,8 @@ examined without API downtime.
 | `KEEPER_ENABLED` | `false` | Turn on automatic settlement |
 | `RUN_API`, `RUN_INDEXER`, `RUN_KEEPER` | `true` | Set one to `false` to leave that part out of this process, so the API, the indexer and the keeper can run as separate processes on the same database. Only the process running the indexer takes the database lock. Several API processes need Postgres; with SQLite run one |
 | `KEEPER_DRY_RUN` | `false` | Rehearse each pass: simulate every due charge and log the outcome without signing or submitting anything |
-| `KEEPER_SECRET` | — | `S...` key that pays settlement fees. Required when the keeper is on |
+| `KEEPER_SECRET` | — | `S...` key that signs settlements and, by default, pays their fees. Required when the keeper is on |
+| `KEEPER_FEE_ACCOUNT` | — | Optional `G...` account that pays keeper transaction fees instead of the signing key. Transactions are submitted as fee bumps with this fee source; the signing key must be an authorized signer on the fee account and still signs the inner transaction. See [Configurable fee account](#configurable-fee-account) |
 | `KEEPER_SECRET_NEXT` | — | Standby `S...` key for zero-downtime rotation; see [Rotating the keeper key](#rotating-the-keeper-key-without-downtime) |
 | `KEEPER_CHANNEL_SECRETS` | *(empty)* | Extra `S...` channel keys, comma-separated: each settles in parallel with its own sequence and fees; see [Settling in parallel with channel accounts](#settling-in-parallel-with-channel-accounts) |
 | `KEEPER_CONCURRENCY` | *(one per channel)* | Most settlement transactions in flight at once (at least 1). May not exceed the number of channels (`KEEPER_SECRET` plus distinct `KEEPER_CHANNEL_SECRETS`); a larger value fails startup. See [the concurrency cap](#the-concurrency-cap-and-double-settlement) |
@@ -1263,7 +1312,7 @@ examined without API downtime.
 | `API_RATE_LIMIT_WINDOW_MS` | `60000` | Per-IP API rate-limit window in milliseconds |
 | `API_RATE_LIMIT_MAX` | `120` | Maximum requests per IP in each API rate-limit window |
 | `METRICS_ENABLED` | `false` | Serve the Prometheus metrics at `/metrics` |
-| `CORS_ORIGIN` | *(empty)* | Comma-separated exact browser origins allowed to call the API (`https://app.example`). Empty refuses cross-origin reads; `*` allows every origin. SEP-10 always answers `*` |
+| `CORS_ORIGINS` | *(empty)* | Comma-separated exact browser origins allowed to call the API (`https://app.example`). Empty refuses cross-origin reads (same-origin only); `*` allows every origin. SEP-10 always answers `*`. `CORS_ORIGIN` is accepted as an alias |
 | `REQUIRE_HTTPS` | on when `NODE_ENV=production` | Reject plaintext requests with `403 forbidden`, judged by the proxy's `X-Forwarded-Proto`. `/health`, `/ready` and `/metrics` are exempt for platform probes |
 | `HSTS_MAX_AGE_S` | `31536000` | `Strict-Transport-Security` max-age (with `includeSubDomains`); `0` drops the header |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | — | OTLP/HTTP collector base URL. Unset disables tracing at no cost |
@@ -1302,13 +1351,15 @@ shutdown. Without the variable, tracing does nothing and costs nothing.
 The keeper is **off** by default. Turning it on requires funding
 `KEEPER_SECRET` with XLM for transaction fees.
 
-`SOROBAN_RPC_URL` may list several endpoints. Calls go to the active endpoint
-(reported under `rpc.active` on `/health`). If a call fails, the next endpoint
-is tried and takes over, so an outage at one provider does not stop indexing
-or settlement; the caller's loop logs the failure and retries next pass. A
-lagging endpoint — one that answers but from an older ledger — loses to the
-freshest endpoint the health probe finds. Reads get a 15-second timeout, so a
-hung provider fails over instead of stalling a pass forever.
+`SOROBAN_RPC_URLS` accepts one endpoint or a comma-separated fallback list.
+`SOROBAN_RPC_URL` remains supported as a legacy alias when the plural variable
+is unset. Calls go to the active endpoint (reported under `rpc.active` on
+`/health`). If a call fails, the next endpoint is tried and takes over, so an
+outage at one provider does not stop indexing or settlement; each switch is
+logged and counted by `payflow_indexer_rpc_failovers_total`. A lagging endpoint
+— one that answers but from an older ledger — loses to the freshest endpoint
+the health probe finds. Reads get a 15-second timeout, so a hung provider
+fails over instead of stalling a pass forever.
 
 ### Serving testnet and mainnet from one instance
 

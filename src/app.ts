@@ -1,11 +1,11 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import type { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import compression from "compression";
 import cors from "cors";
-import { rateLimit } from "express-rate-limit";
+import { ipKeyGenerator, rateLimit } from "express-rate-limit";
 import express, { type Express, type NextFunction, type Request, type Response } from "express";
 import helmet from "helmet";
 import { pinoHttp } from "pino-http";
@@ -18,6 +18,7 @@ import type { IndexerStatus } from "./indexer.ts";
 import { buildAdminRoutes, type AdminHooks, type AdminToken } from "./routes/admin.ts";
 import { buildApiRouter, MerchantSummaryCache } from "./routes/index.ts";
 import { buildOpenApiDocument, DOCS_HTML, DOCS_INIT_SCRIPT } from "./routes/openapi.ts";
+import { serializeApiResponses } from "./routes/serializers.ts";
 import { asReader, TokenMetadataService } from "./lib/tokens.ts";
 import { sendApiError } from "./routes/errors.ts";
 import type { HealthResponse, SyncResponse } from "./routes/types.ts";
@@ -30,6 +31,7 @@ import { queryOnly, rejectReadBody } from "./routes/validate.ts";
 import { metrics, publishBuildInfo, publishBusinessMetrics, publishIndexerMetrics } from "./lib/metrics.ts";
 import { withSpan } from "./lib/telemetry.ts";
 import { getVersionInfo } from "./lib/version.ts";
+import { deprecationForPath, deprecationHeaders } from "./lib/deprecations.ts";
 
 /**
  * ReDoc's standalone browser bundle, read once when the app module loads.
@@ -134,11 +136,14 @@ export function errorHandler(
  * in API_CHANGELOG.md.
  */
 const API_V1 = "/api/v1";
+const API_V2 = "/api/v2";
 /** The unversioned root, an alias of `API_V1`. */
 const API_ALIAS = "/api";
+const serializeV1Responses = serializeApiResponses("v1");
+const serializeV2Responses = serializeApiResponses("v2");
 
-/** `/api/auth`, `/api/v1/auth` and `/api/<network>/auth`, with or without a query string. */
-const SEP10_PATH = /^\/api\/(?:v1\/)?(?:[a-z][a-z0-9-]*\/)?auth(?:\?|$)/;
+/** API auth paths, with or without a network prefix or query string. */
+const SEP10_PATH = /^\/api\/(?:v[12]\/)?(?:[a-z][a-z0-9-]*\/)?auth(?:\?|$)/;
 
 /** Ledgers the indexer may trail the network by before it is considered behind. */
 const MAX_LAG = 120;
@@ -172,6 +177,23 @@ const DOCS_CSP_DIRECTIVES = {
   ...CSP_DIRECTIVES,
   "worker-src": ["'self'", "blob:"],
 };
+
+/**
+ * The rate-limit partition for a request: the caller's API key when it sends
+ * one, otherwise its client IP. The key is hashed so the raw credential is not
+ * kept in the limiter's key space, and it names its own bucket so one key
+ * cannot spend another key's (or the IP's) quota.
+ */
+export function rateLimitPartition(req: Request): string {
+  const auth = req.headers.authorization;
+  if (typeof auth === "string") {
+    const match = /^Bearer\s+(pfk_\S+)$/i.exec(auth);
+    if (match?.[1]) {
+      return `key:${createHash("sha256").update(match[1]).digest("hex")}`;
+    }
+  }
+  return `ip:${ipKeyGenerator(req.ip ?? "")}`;
+}
 
 /** Ledgers the projection trails the network by; null until the first pass. */
 function lagOf(indexer: IndexerStatus | undefined): number | null {
@@ -224,10 +246,13 @@ function healthOf(runtime: NetworkRuntime): HealthResponse {
           mismatchedEvents: indexer.mismatchedEvents ?? 0,
           reconciliations: indexer.reconciliations ?? 0,
           corrections: indexer.corrections ?? 0,
+          deadLetteredEvents: indexer.deadLetteredEvents ?? 0,
           eventsLedger: indexer.eventsLedger ?? 0,
           eventsLag: indexer.eventsLag ?? 0,
           rawEventRetentionDays: indexer.rawEventRetentionDays ?? null,
           lastPrunedAt: indexer.lastPrunedAt ?? null,
+          reorgs: indexer.reorgs ?? 0,
+          lastReorgLedger: indexer.lastReorgLedger ?? null,
         }
       : null,
     rpc: rpc && "active" in rpc && Array.isArray(rpc.endpoints) ? { active: rpc.active, endpoints: rpc.endpoints } : null,
@@ -406,6 +431,18 @@ export function createApp(
   if (config.REQUIRE_HTTPS === true) {
     app.use(requireHttps);
   }
+  // Deprecated routes answer with the standard Deprecation, Sunset and Link
+  // headers on every response, errors included, so a client sees the notice
+  // whether the call succeeds or not.
+  app.use((req, res, next) => {
+    const notice = deprecationForPath(req.path);
+    if (notice) {
+      for (const [name, value] of Object.entries(deprecationHeaders(notice))) {
+        res.setHeader(name, value);
+      }
+    }
+    next();
+  });
   // Compress JSON/text responses to reduce payloads. SSE and CSV responses
   // are streamed (and CSV respects backpressure), so buffering them for
   // compression would add latency and memory; they are excluded. Small
@@ -469,9 +506,9 @@ export function createApp(
   // Pinned to the configured origins: the middleware reflects `Origin` only
   // when it exactly matches an entry, so a site the operator did not list
   // gets no `Access-Control-Allow-Origin` and the browser refuses the read.
-  // An empty list (`CORS_ORIGIN` unset) leaves the API same-origin only; `*`
-  // is the explicit opt-in to every origin.
-  const corsAllowed = corsOrigins(config.CORS_ORIGIN);
+  // An empty list (`CORS_ORIGINS` unset) leaves the API same-origin only; `*`
+  // is the explicit opt-in to every origin. `CORS_ORIGIN` is the legacy name.
+  const corsAllowed = corsOrigins(config.CORS_ORIGINS ?? config.CORS_ORIGIN);
   app.use(
     cors((req, callback) => {
       callback(null, {
@@ -479,10 +516,30 @@ export function createApp(
         // errors included, so any wallet can sign in from a browser.
         origin: SEP10_PATH.test(req.url ?? "") ? "*" : corsAllowed,
         // Browsers hide non-safelisted response headers from scripts unless exposed.
-        exposedHeaders: ["X-Request-Id"],
+        exposedHeaders: [
+          "X-Request-Id",
+          "RateLimit",
+          "RateLimit-Policy",
+          "Retry-After",
+          "Deprecation",
+          "Sunset",
+          "Link",
+        ],
       });
     }),
   );
+  app.use((req, res, next) => {
+    if (req.path !== API_ALIAS && !req.path.startsWith(`${API_ALIAS}/`)) {
+      next();
+      return;
+    }
+    const serializer =
+      req.path === API_V2 || req.path.startsWith(`${API_V2}/`)
+        ? serializeV2Responses
+        : serializeV1Responses;
+    serializer(req, res, next);
+  });
+
   // Reject HTTP requests whose framing is ambiguous or non-canonical. A request
   // that carries both Content-Length and Transfer-Encoding, duplicate or
   // malformed framing headers, an unknown transfer coding, or a connection
@@ -531,6 +588,35 @@ export function createApp(
     next();
   });
 
+  // ETag/If-None-Match conditional GET support.
+  // Generates a weak ETag from the normalized request path+method so
+  // clients can cache responses and ask for 304 Not Modified when
+  // content hasn't changed.  This runs before the route handlers so
+  // the response body is never sent when the client already has a
+  // matching ETag.
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const etag = req.headers["if-none-match"];
+    if (!etag) return next();
+
+    // Normalise: compare each ETag tag, allowing for quoted strings and commas
+    const tags = new Set(
+      String(etag)
+        .split(",")
+        .map((t) => t.trim().replace(/^"|"$/g, "")),
+    );
+
+    // Build a deterministic weak ETag from the request path and method.
+    const canonical = `${req.method}:${req.path}`;
+    const hash = require("crypto").createHash("sha256").update(canonical).digest("hex");
+    const generatedEtag = `W/"${hash}"`;
+
+    if (tags.has(generatedEtag)) {
+      res.status(304).end();
+      return;
+    }
+    next();
+  });
+
   app.use(
     "/api",
     (_req, res, next) => {
@@ -542,20 +628,35 @@ export function createApp(
       limit: config.API_RATE_LIMIT_MAX ?? 120,
       standardHeaders: "draft-8",
       legacyHeaders: false,
+      keyGenerator: rateLimitPartition,
       handler: (req, res) => sendApiError(res, req, 429, "rate_limited"),
     }),
   );
 
   // The API's own description: an OpenAPI 3.1 document covering every route
   // this instance serves. It is built once and cached, so a scrape costs
-  // nothing beyond the JSON response.
+  // nothing beyond the response serialization.
   const openApiDocument = buildOpenApiDocument({
     networks: runtimes.map((rt) => rt.config.name),
   });
-  app.get([`${API_V1}/openapi.json`, `${API_ALIAS}/openapi.json`], queryOnly(), (_req, res) => {
-    res.setHeader("Cache-Control", "public, max-age=60");
-    res.json(openApiDocument);
-  });
+  app.get(
+    [`${API_V1}/openapi.json`, `${API_V2}/openapi.json`, `${API_ALIAS}/openapi.json`],
+    queryOnly(),
+    (_req, res) => {
+      res.setHeader("Cache-Control", "public, max-age=60");
+      // Not `res.json`: the version serializers rewrite response bodies, and
+      // the document's own examples must reach every version untouched.
+      res.type("application/json").send(JSON.stringify(openApiDocument));
+    },
+  );
+  app.get(
+    [`${API_V2}/openapi.yaml`, "/v2/openapi.yaml"],
+    queryOnly(),
+    (_req, res) => {
+      res.setHeader("Cache-Control", "public, max-age=60");
+      res.type("application/yaml").send(JSON.stringify(openApiDocument, null, 2));
+    },
+  );
 
   // A readable rendering of the document above. The page, the bootstrap and
   // ReDoc's bundle are all served here: no request leaves this host, so the
@@ -712,7 +813,7 @@ export function createApp(
   }
 
   if (config.KEEPER_ENABLED && admin?.keeperHistory) {
-    app.get([`${API_V1}/keeper`, `${API_ALIAS}/keeper`], (_req, res) => {
+    app.get([`${API_V1}/keeper`, `${API_V2}/keeper`, `${API_ALIAS}/keeper`], (_req, res) => {
       const history = admin.keeperHistory?.() ?? { passes: [], lastSuccessfulRunAt: null };
       res.json(history);
     });
@@ -728,9 +829,8 @@ export function createApp(
       networkPassphrase: rt.config.networkPassphrase,
     });
 
-  // One router, mounted twice: `/api/v1/...` is the canonical surface and
-  // `/api/...` is the same router under the unversioned alias. The versioned
-  // mount comes first so `/api` never has to answer a versioned path itself.
+  // The same handlers serve both versions; the mounted serializer selects
+  // each version's response contract. The unversioned alias remains v1.
   const apiRouter = buildApiRouter(
     runtimes.map((rt) => ({
       name: rt.config.name,
@@ -744,6 +844,7 @@ export function createApp(
     })),
   );
   app.use(API_V1, apiRouter);
+  app.use(API_V2, apiRouter);
   app.use(API_ALIAS, apiRouter);
 
   // Anything no route answered: an unknown path, or a method the API does not

@@ -169,6 +169,82 @@ describe("the OpenAPI document", () => {
     assert.match(spec.paths["/api/plans"]?.get?.description ?? "", /distinct subscribers/);
   });
 
+  test("documents the merchant analytics percentiles and churn ratio", async () => {
+    const spec = await getSpec();
+    const analytics = spec.components?.schemas?.MerchantAnalytics;
+    assert.ok(analytics);
+    assert.deepEqual(analytics.required, [
+      "merchant",
+      "avg_mandate_tenure_days",
+      "ltv_p50",
+      "ltv_p90",
+      "churn_rate_30d",
+    ]);
+    assert.equal(analytics.properties?.ltv_p50?.$ref, "#/components/schemas/AmountString");
+    assert.equal(analytics.properties?.ltv_p90?.$ref, "#/components/schemas/AmountString");
+    assert.match(
+      spec.paths["/api/v1/merchants/{address}/analytics"]?.get?.description ?? "",
+      /computed from the projection for each request/,
+    );
+  });
+
+  test("documents the selectable merchant churn-rate window", async () => {
+    const spec = await getSpec();
+    const churn = spec.paths["/api/v1/merchants/{address}/churn"]?.get;
+    const days = churn?.parameters?.find((parameter) => parameter.name === "days");
+    assert.equal(days?.schema?.minimum, 1);
+    assert.equal(days?.schema?.maximum, 3_650);
+    assert.deepEqual(spec.components?.schemas?.MerchantChurn?.required, [
+      "merchant",
+      "bucket",
+      "rate",
+      "buckets",
+      "totals",
+    ]);
+    assert.deepEqual(spec.components?.schemas?.MerchantChurn?.properties?.rate?.required, [
+      "days",
+      "cancelled",
+      "active",
+      "value",
+    ]);
+  });
+
+  test("documents the plan funnel operations and response schema", async () => {
+    const spec = await getSpec();
+    for (const prefix of ["/api/v1", "/api/v2"]) {
+      const funnel = spec.paths[`${prefix}/plans/{id}/funnel`]?.get;
+      const views = spec.paths[`${prefix}/plans/{id}/views`]?.post;
+      assert.ok(funnel, `${prefix} funnel route is documented`);
+      assert.ok(views, `${prefix} view route is documented`);
+      assert.equal(
+        funnel.responses["200"]?.content?.["application/json"]?.schema?.$ref,
+        "#/components/schemas/PlanFunnel",
+      );
+      assert.ok(funnel.parameters?.some((parameter) => parameter.name === "from"));
+      assert.ok(funnel.parameters?.some((parameter) => parameter.name === "to"));
+      assert.ok("204" in views.responses);
+    }
+
+    const schema = spec.components?.schemas?.PlanFunnel;
+    assert.deepEqual(schema?.required, ["views", "subscribes", "conversion_rate"]);
+    assert.equal(schema?.properties?.views?.type, "integer");
+    assert.equal(schema?.properties?.subscribes?.type, "integer");
+    assert.equal(schema?.properties?.conversion_rate?.type, "number");
+  });
+
+  test("documents v2 timestamps as RFC 3339 strings and v1's as integers (#232)", async () => {
+    const spec = await getSpec();
+    const mandateOf = (version: string): string | undefined =>
+      spec.paths[`/api/${version}/mandates/{id}`]?.get?.responses["200"]?.content?.["application/json"]?.schema.$ref;
+    assert.equal(mandateOf("v1"), "#/components/schemas/Mandate");
+    assert.equal(mandateOf("v2"), "#/components/schemas/MandateV2");
+    const field = (name: string): SchemaObject | undefined =>
+      spec.components?.schemas?.[name]?.allOf?.[1]?.properties?.next_charge;
+    assert.equal(field("Mandate")?.type, "integer");
+    assert.deepEqual(field("MandateV2")?.type, ["string", "null"]);
+    assert.equal(field("MandateV2")?.format, "date-time");
+  });
+
   test("covers every route Express serves", async () => {
     const spec = await getSpec();
     const routes = appRoutes(app);
@@ -194,6 +270,32 @@ describe("the OpenAPI document", () => {
     }
   });
 
+  test("every operation carries request/response examples (#230)", async () => {
+    const spec = await getSpec();
+    let operations = 0;
+    for (const [path, item] of Object.entries(spec.paths)) {
+      for (const [method, operation] of Object.entries(item)) {
+        operations++;
+        for (const parameter of operation.parameters ?? []) {
+          assert.notEqual(parameter.example, undefined, `${method} ${path} parameter ${parameter.name} has an example`);
+        }
+        for (const content of Object.values(operation.requestBody?.content ?? {})) {
+          assert.notEqual(content.example, undefined, `${method} ${path} request body has an example`);
+        }
+        for (const [status, response] of Object.entries(operation.responses)) {
+          for (const content of Object.values(response.content ?? {})) {
+            assert.notEqual(content.example, undefined, `${method} ${path} ${status} response has an example`);
+          }
+        }
+      }
+    }
+    assert.ok(operations > 50, `checked ${operations} operations`);
+    const charges = spec.paths["/api/mandates/{id}/charges"]?.get;
+    const example = charges?.responses["200"]?.content?.["application/json"]?.example as { charges: { gross_amount: string }[]; nextCursor: unknown };
+    assert.equal(example.charges[0]?.gross_amount, "10000000");
+    assert.ok("nextCursor" in example);
+  });
+
   test("covers /health and the routes beside the API", async () => {
     const spec = await getSpec();
     for (const path of ["/health", "/ready", "/metrics", "/api/openapi.json"]) {
@@ -212,6 +314,7 @@ describe("the OpenAPI document", () => {
       "/api/mandates/{id}/charges",
       "/api/due",
       "/api/merchants/{address}/summary",
+      "/api/merchants/{address}/analytics",
       "/api/merchants/{address}/subscribers",
       "/api/merchants/{address}/churn",
       "/api/merchants/{address}/revenue",
@@ -242,10 +345,22 @@ describe("the OpenAPI document", () => {
     const spec = await getSpec();
     for (const path of [
       "/api/v1/plans",
+      "/api/v2/plans",
+      "/api/v1/merchants/{address}/analytics",
+      "/api/v2/merchants/{address}/analytics",
       "/api/v1/plans/{id}/stats",
+      "/api/v2/plans/{id}/stats",
+      "/api/v1/plans/{id}/views",
+      "/api/v2/plans/{id}/views",
+      "/api/v1/plans/{id}/funnel",
+      "/api/v2/plans/{id}/funnel",
       "/api/v1/mandates/{id}/charges",
       "/api/v1/openapi.json",
+      "/api/v2/openapi.json",
+      "/api/v2/openapi.yaml",
+      "/v2/openapi.yaml",
       "/api/v1/mainnet/plans",
+      "/api/v2/mainnet/plans",
       "/api/plans",
       "/api/mainnet/plans",
     ]) {
