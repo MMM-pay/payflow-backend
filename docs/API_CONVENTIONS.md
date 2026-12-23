@@ -5,8 +5,8 @@ Payflow REST API. Every endpoint that lists, filters or sorts resources follows
 these rules, so a caller can apply the same pattern everywhere.
 
 The API is served under `/api/v1` and `/api/v2`. The unversioned `/api` path
-is a permanent alias for v1. Both versions currently return the same response
-shapes, with their response contracts selected by separate serializers.
+is a permanent alias for v1. Both versions return the same fields; they differ
+only in how [timestamps](#timestamps) are written.
 
 ---
 
@@ -98,8 +98,8 @@ a `week` bucket on Monday at UTC midnight, and a `month` bucket on the first
 of the month. The bucket label for a `day` is `YYYY-MM-DD`; for a `week` it
 is the Monday's date; for a `month` it is `YYYY-MM`.
 
-All timestamps in time-range parameters are in **unix seconds**. Amounts and
-close times in responses are in unix milliseconds (the chain's close time).
+All timestamps in time-range parameters are in **unix seconds**, in v1 and v2
+alike. See [Timestamps](#timestamps) for the ones in responses.
 The plan funnel's page views are aggregated into minute buckets; its window
 includes buckets whose start falls in `[from, to)`.
 
@@ -144,6 +144,39 @@ invalid parameter. Common codes:
 | 429 | `rate_limited` | Too many requests; back off and retry. |
 | 500 | `internal_error` | An unexpected server error; report if it persists. |
 | 503 | `*_unavailable` | An optional subsystem (keeper, indexer) is not running. |
+
+---
+
+## Timestamps
+
+**`/api/v2` returns every timestamp as an RFC 3339 string in UTC**, with
+milliseconds and a `Z` offset: `2026-10-01T00:00:00.000Z`.
+
+`/api/v1` and its `/api` alias keep the unix integers they have always
+returned, because changing a field's type is a breaking change:
+
+| Field | v1 | v2 |
+|---|---|---|
+| `next_charge`, `last_charge`, `now`, `from`, `to`, `until`, `at`, `time`, `closeTime`, `attemptedAt`, `retryAt`, `createdAt` and the other `…At` integers | unix **seconds** | RFC 3339 |
+| `created_at`, `updated_at` | unix **milliseconds** | RFC 3339 |
+| `next_due_at`, `dueAt`, `generatedAt`, `exportedAt`, `erasedAt` | RFC 3339 | RFC 3339 |
+
+The rules behind the table:
+
+- **A new field is RFC 3339 in every version.** Never add another integer
+  timestamp. If one is unavoidable, list it in `src/lib/timestamps.ts`: the v2
+  serializer and the v2 OpenAPI schemas are both built from that list.
+- **`null` means there is no such time.** Where v1 says `0` for "never"
+  (`last_charge` on a mandate that was never charged), v2 says `null`. A time
+  past year 9999, which RFC 3339 cannot express, is `null` too.
+- **Durations are not timestamps.** `period`, `overdue_seconds`, `retryIn` and
+  `latencyMs` stay numbers.
+- **Bucket labels are not timestamps.** `2026-10` and `2026-10-01` name a UTC
+  calendar period.
+
+Outside the versioned JSON responses nothing changes: requests, `/health` and
+`/admin`, webhook payloads, and the raw contract events on `/stream`. CSV
+exports already write their `date` column in this format.
 
 ---
 

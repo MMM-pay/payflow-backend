@@ -22,6 +22,16 @@ All notable changes to payflow-backend. The format follows
   answer, and a paged request no longer sends `startLedger=undefined`.
 - **`axios` is overridden to 1.21 or later**, which fixes GHSA-6746-99mh-37fc;
   `@stellar/stellar-sdk` pins the affected 1.20.0.
+- **RFC 3339 timestamps in `/api/v2` (#232).** The v2 serializer writes every
+  integer timestamp as an RFC 3339 UTC string, and the OpenAPI document
+  describes v2 with its own `…V2` schemas. Both are built from the list in
+  `src/lib/timestamps.ts`. v1 responses are unchanged.
+- **Next due time on mandates (#226).** Every mandate response carries
+  `next_due_at`.
+- **Subscriber dashboard (#222).** `GET /api/subscribers/:address/dashboard`
+  returns active mandates, next charges and vault balances in one call.
+- **Mandate counts by status on `/api/stats` (#228)**, with the total charged
+  per token.
 - **GDPR right-to-erasure endpoint (#459).** `DELETE /api/v1/subscribers/:address/data`
   (also under the versioned and network aliases) lets a subscriber erase their
   personal data from the read-side projection after proving their address with

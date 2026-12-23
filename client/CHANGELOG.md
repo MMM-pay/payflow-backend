@@ -12,6 +12,14 @@ All notable changes to `@mmm-pay/payflow-client`. The format follows
   request, with the `BatchPlansResponse` and `BatchPlanError` types.
 - `tokens({ cursor, limit })` for `GET /api/v1/tokens` and `token(id)` for
   `GET /api/v1/tokens/:id`, with the `TokenPage` and `KnownToken` types.
+- `subscriberDashboard(address)` for
+  `GET /api/v1/subscribers/:address/dashboard`: active mandates, next charges
+  and vault balances in one call, with the `SubscriberDashboard` and
+  `NextCharge` types.
+- `next_due_at` on `MandateRow`, and the status counts and `chargedByToken` on
+  `StatsResponse`.
+- `V2Response<T>`: a response type as `/api/v2` returns it, with timestamps as
+  RFC 3339 strings. The client itself still calls `/api/v1`.
 - `subscriberUpcoming(address, days?)` for
   `GET /api/v1/subscribers/:address/upcoming`: the charges a subscriber will
   be billed over the next `days`, merged across every active mandate, with

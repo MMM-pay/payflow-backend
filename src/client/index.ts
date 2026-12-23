@@ -39,6 +39,7 @@ import type {
   PlanStatsResponse,
   ProtocolResponse,
   StatsResponse,
+  SubscriberDashboard,
   SubscriberErasure,
   SubscriberSummary,
   TokenMetadata,
@@ -89,6 +90,7 @@ export type {
   MerchantSubscriber,
   MerchantSubscribersResponse,
   MerchantSummary,
+  NextCharge,
   NotificationEvent,
   PlanPage,
   PlanFunnelResponse,
@@ -99,8 +101,11 @@ export type {
   RevenueBucket,
   RevenueBucketSize,
   StatsResponse,
+  SubscriberDashboard,
   SubscriberErasure,
   SubscriberSummary,
+  TimestampField,
+  TokenChargeTotal,
   TokenFields,
   KnownToken,
   TokenMetadata,
@@ -108,6 +113,7 @@ export type {
   TokenRevenue,
   UpcomingCharge,
   UpcomingChargesResponse,
+  V2Response,
   VaultBalance,
   VaultBalancePage,
   VaultEventPage,
@@ -467,6 +473,16 @@ export class PayflowClient {
 
   subscriberSummary(address: string): Promise<SubscriberSummary> {
     return this.get<SubscriberSummary>(`${API_PATH}/subscribers/${encodeURIComponent(address)}/summary`);
+  }
+
+  /**
+   * A wallet home screen in one call: the subscriber's active mandates, the
+   * next charge of each, and the last indexed vault balances.
+   */
+  subscriberDashboard(address: string): Promise<SubscriberDashboard> {
+    return this.get<SubscriberDashboard>(
+      `${API_PATH}/subscribers/${encodeURIComponent(address)}/dashboard`,
+    );
   }
 
   /**

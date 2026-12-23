@@ -7,7 +7,63 @@
  *
  * Amounts are decimal strings in the token's smallest unit (stroops for
  * XLM); they are never JS numbers.
+ *
+ * The declarations describe v1, where most timestamps are unix integers.
+ * `V2Response<T>` is the same shape as `/api/v2` returns it, with every
+ * timestamp an RFC 3339 string.
  */
+
+/** The integer timestamp fields v2 returns as RFC 3339 strings (#232). */
+export type TimestampField =
+  | "at"
+  | "attemptedAt"
+  | "closeTime"
+  | "createdAt"
+  | "created_at"
+  | "deleted_at"
+  | "failedAt"
+  | "from"
+  | "lastAttempt"
+  | "lastSuccessfulRunAt"
+  | "lastUsedAt"
+  | "last_charge"
+  | "nextRetryAt"
+  | "next_charge"
+  | "now"
+  | "pausedUntil"
+  | "previousSecretExpiresAt"
+  | "retryAt"
+  | "time"
+  | "to"
+  | "until"
+  | "updatedAt"
+  | "updated_at";
+
+/**
+ * The ones v2 may answer with `null` although v1 always has an integer: v1
+ * says 0 for "never", or the value can lie beyond year 9999.
+ */
+export type NullableTimestampField =
+  | "created_at"
+  | "deleted_at"
+  | "from"
+  | "last_charge"
+  | "next_charge"
+  | "to"
+  | "updated_at";
+
+/** A v1 response type as `/api/v2` returns it: timestamps are RFC 3339 strings. */
+export type V2Response<T> = T extends readonly (infer Item)[]
+  ? V2Response<Item>[]
+  : T extends object
+    ? {
+        [K in keyof T]: K extends TimestampField
+          ?
+              | (T[K] extends infer V ? (V extends number ? string : V) : never)
+              | (K extends NullableTimestampField ? null : never)
+          : V2Response<T[K]>;
+      }
+    : T;
 
 /**
  * What a token contract id means. `decimals` says how to scale an amount, and
@@ -116,6 +172,13 @@ export interface MandateRow extends TokenFields {
   amount: string;
   period: number;
   next_charge: number;
+  /**
+   * When the next charge falls due, as an RFC 3339 string in every API
+   * version. In the past when the charge is overdue. Null when no further
+   * charge is due: the mandate is not `Active`, or it has used up
+   * `max_charges`.
+   */
+  next_due_at: string | null;
   last_charge: number;
   charges_made: number;
   max_charges: number;
@@ -553,6 +616,39 @@ export interface SubscriberSummary {
   totalPaid: string;
 }
 
+/** The next charge of one active mandate, on the subscriber dashboard. */
+export interface NextCharge extends TokenFields {
+  mandateId: number;
+  planId: number;
+  merchant: string;
+  /** Token contract id the charge is paid in; null when the plan is not indexed. */
+  token: string | null;
+  /** The gross charge the subscriber pays, token's smallest unit. */
+  amount: string;
+  /** When the charge falls due, RFC 3339. */
+  dueAt: string;
+  /** True once `dueAt` has passed and the charge has not settled. */
+  overdue: boolean;
+  /**
+   * Whether the last known vault balance covers this charge on its own; the
+   * same test as `funded` on `/due`. Charges sharing a token are not added up.
+   */
+  funded: boolean;
+}
+
+/** `GET /subscribers/:address/dashboard`: a wallet home screen in one call. */
+export interface SubscriberDashboard {
+  subscriber: string;
+  /** When the dashboard was built, RFC 3339. */
+  generatedAt: string;
+  /** Mandates with status `Active`, soonest due first. */
+  activeMandates: MandateRow[];
+  /** One entry per active mandate with a charge still to come, soonest first. */
+  nextCharges: NextCharge[];
+  /** The last indexed vault balance of each token the subscriber holds. */
+  vaultBalances: (VaultBalance & TokenFields)[];
+}
+
 /** Full GDPR-style data export for one subscriber. */
 export interface SubscriberExport {
   subscriber: string;
@@ -857,11 +953,32 @@ export interface AuthTokenResponse {
   refresh_token: string;
 }
 
+/** What subscribers have been charged in one token, across the protocol. */
+export interface TokenChargeTotal {
+  /** Token contract id. */
+  token: string;
+  /** String gross sum (amount + fee) of settled charges, token's smallest unit. */
+  totalCharged: string;
+  /** Settled charges in this token. */
+  charges: number;
+}
+
 export interface StatsResponse {
   plans: number;
+  /** All mandates; the sum of the four status counts below. */
   mandates: number;
   activeMandates: number;
+  pausedMandates: number;
+  /** Mandates ended early, by the subscriber or by the merchant. */
+  cancelledMandates: number;
+  /** Mandates that ran their full charge count. */
+  completedMandates: number;
   charges: number;
+  /**
+   * Total charged per token, ordered by token id. `volumeAllTime` adds up
+   * every token's smallest units; use this when tokens differ in decimals.
+   */
+  chargedByToken: TokenChargeTotal[];
   /** String gross charge volume in the last 24h, token's smallest unit. */
   volume24h: string;
   /** String gross charge volume all-time, token's smallest unit. */
