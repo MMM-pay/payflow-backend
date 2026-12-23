@@ -6,6 +6,7 @@ import {
   bucketStart,
   nextBucketStart,
 } from "./churn.ts";
+import { rfc3339 } from "./timestamps.ts";
 import { MAX_CHURN_BUCKETS, SECONDS_PER_MONTH, SECONDS_PER_YEAR } from "../routes/helpers.ts";
 import type {
   ChargeAttemptRow,
@@ -24,6 +25,7 @@ import type {
   MerchantProfile,
   MerchantRevenueResponse,
   MerchantSummary,
+  NextCharge,
   PlanRow,
   PlanFunnelResponse,
   ProtocolFeeBucket,
@@ -31,9 +33,11 @@ import type {
   RevenueBucket,
   RevenueBucketSize,
   StatsResponse,
+  SubscriberDashboard,
   SubscriberErasure,
   SubscriberExport,
   SubscriberSummary,
+  TokenChargeTotal,
   TokenRevenue,
   UnpaidMandateRow,
   VaultBalancePage,
@@ -491,8 +495,26 @@ export async function listMandates(
     args.push(filter.status);
   }
   const clause = `WHERE ${where.join(" AND ")}`;
-  const page = await cursorPage<MandateRow>(db, "FROM mandates", clause, args, filter);
+  const page = await cursorPage<StoredMandate>(db, "FROM mandates", clause, args, filter);
   return { ...page, rows: page.rows.map(publicMandate) };
+}
+
+/** A mandate as the projection stores it, before `next_due_at` is computed. */
+type StoredMandate = Omit<MandateRow, "next_due_at"> & {
+  status_ledger?: number;
+  erased_at?: number | null;
+};
+
+/**
+ * When a mandate's next charge falls due (#226). The test is the one `/due`
+ * uses to offer a mandate for settlement, without its `next_charge <= now`: an
+ * overdue mandate keeps the time it fell due, so the value does not depend on
+ * when it is read.
+ */
+function nextDueAt(row: StoredMandate): string | null {
+  const chargeable =
+    row.status === "Active" && (row.max_charges === 0 || row.charges_made < row.max_charges);
+  return chargeable ? rfc3339(row.next_charge) : null;
 }
 
 /**
@@ -500,12 +522,9 @@ export async function listMandates(
  * `erased_at` is the soft-delete marker; neither is part of the API's mandate
  * shape, so reads drop them before answering.
  */
-function publicMandate(row: MandateRow): MandateRow {
-  const { status_ledger: _, erased_at: _erased, ...rest } = row as MandateRow & {
-    status_ledger?: number;
-    erased_at?: number | null;
-  };
-  return rest;
+function publicMandate(row: StoredMandate): MandateRow {
+  const { status_ledger: _, erased_at: _erased, ...rest } = row;
+  return { ...rest, next_due_at: nextDueAt(row) };
 }
 
 /** Internal soft-delete marker is not part of the public charge shape. */
@@ -521,7 +540,7 @@ function publicCharge(row: ChargeRow & { erased_at?: number | null }): ChargeRow
 export async function getMandatesByIds(db: Storage, ids: number[]): Promise<MandateRow[]> {
   const unique = [...new Set(ids)];
   if (unique.length === 0) return [];
-  const rows = await db.all<MandateRow>(
+  const rows = await db.all<StoredMandate>(
     `SELECT * FROM mandates WHERE erased_at IS NULL AND id IN (${unique.map(() => "?").join(",")})`,
     unique,
   );
@@ -533,7 +552,7 @@ export async function getMandateById(
   db: Storage,
   id: number,
 ): Promise<MandateRow | undefined> {
-  const row = await db.get<MandateRow>("SELECT * FROM mandates WHERE id = ? AND erased_at IS NULL", [id]);
+  const row = await db.get<StoredMandate>("SELECT * FROM mandates WHERE id = ? AND erased_at IS NULL", [id]);
   return row && publicMandate(row);
 }
 
@@ -1271,7 +1290,7 @@ export async function getSubscriberExport(
   db: Storage,
   subscriber: string,
 ): Promise<SubscriberExport> {
-  const mandates = await db.all<MandateRow>(
+  const mandates = await db.all<StoredMandate>(
     "SELECT * FROM mandates WHERE subscriber = ? AND erased_at IS NULL ORDER BY id ASC",
     [subscriber],
   );
@@ -1329,7 +1348,7 @@ export async function getSubscriberSummary(
   db: Storage,
   subscriber: string,
 ): Promise<SubscriberSummary> {
-  const mandates = await db.all<MandateRow>(
+  const mandates = await db.all<StoredMandate>(
     "SELECT * FROM mandates WHERE subscriber = ? AND erased_at IS NULL ORDER BY id DESC",
     [subscriber],
   );
@@ -1341,6 +1360,50 @@ export async function getSubscriberSummary(
     subscriber,
     mandates: mandates.map(publicMandate),
     totalPaid: paid.reduce((total, charge) => total + BigInt(charge.amount) + BigInt(charge.fee), 0n).toString(),
+  };
+}
+
+/**
+ * A subscriber's wallet home screen (#222): active mandates, the next charge
+ * of each, and the last indexed vault balances. `now` is in unix seconds.
+ */
+export async function getSubscriberDashboard(
+  db: Storage,
+  subscriber: string,
+  now: number,
+): Promise<SubscriberDashboard> {
+  const rows = await db.all<StoredMandate>(
+    `SELECT * FROM mandates
+      WHERE subscriber = ? AND status = 'Active' AND erased_at IS NULL
+      ORDER BY next_charge, id`,
+    [subscriber],
+  );
+  const activeMandates = rows.map(publicMandate);
+  const vaultBalances = await getVaultBalances(db, subscriber);
+  const balances = new Map(vaultBalances.map((row) => [row.token, row.balance]));
+  const planTokens = await planTokensByIds(db, activeMandates.map((row) => row.plan_id));
+
+  const nextCharges: NextCharge[] = [];
+  for (const mandate of activeMandates) {
+    if (mandate.next_due_at === null) continue;
+    const token = planTokens.get(mandate.plan_id) ?? null;
+    nextCharges.push({
+      mandateId: mandate.id,
+      planId: mandate.plan_id,
+      merchant: mandate.merchant,
+      token,
+      amount: mandate.amount,
+      dueAt: mandate.next_due_at,
+      overdue: mandate.next_charge < now,
+      funded: token !== null && isFunded(balances.get(token), mandate.amount),
+    });
+  }
+  return {
+    subscriber,
+    generatedAt: new Date(now * 1000).toISOString(),
+    activeMandates,
+    nextCharges,
+    vaultBalances,
   };
 }
 
@@ -1896,24 +1959,47 @@ export async function getProtocolStats(
 ): Promise<ProtocolStatsBase> {
   const one = async (sql: string): Promise<number> =>
     (await db.get<{ n: number }>(sql))?.n ?? 0;
-  const [plans, mandates, activeMandates, charges, recentCharges, allCharges, activeMerchants, cursor] = await Promise.all([
+  const [plans, statuses, charges, recentCharges, allCharges, activeMerchants, cursor] = await Promise.all([
     one("SELECT COUNT(*) AS n FROM plans"),
-    one("SELECT COUNT(*) AS n FROM mandates"),
-    one("SELECT COUNT(*) AS n FROM mandates WHERE status = 'Active'"),
+    db.all<{ status: string; n: number }>("SELECT status, COUNT(*) AS n FROM mandates GROUP BY status"),
     one("SELECT COUNT(*) AS n FROM charges"),
     db.all<{ amount: string; fee: string }>("SELECT amount, fee FROM charges WHERE created_at >= ?", [since]),
-    db.all<{ amount: string; fee: string }>("SELECT amount, fee FROM charges"),
+    // The token comes from the mandate's plan: `charges.token` is a column the
+    // indexer does not fill in. Outer joins keep every charge in the totals.
+    db.all<{ amount: string; fee: string; token: string | null }>(
+      `SELECT c.amount, c.fee, p.token AS token
+         FROM charges c
+         LEFT JOIN mandates m ON m.id = c.mandate_id
+         LEFT JOIN plans p ON p.id = m.plan_id`,
+    ),
     one("SELECT COUNT(DISTINCT merchant) AS n FROM mandates WHERE status = 'Active'"),
     db.get<{ last_ledger: number }>("SELECT last_ledger FROM cursor WHERE id = 1"),
   ]);
+  const count = (status: string): number =>
+    Number(statuses.find((row) => row.status === status)?.n ?? 0);
+  const byToken = new Map<string, { total: bigint; charges: number }>();
+  for (const charge of allCharges) {
+    if (charge.token === null) continue;
+    const sums = byToken.get(charge.token) ?? { total: 0n, charges: 0 };
+    sums.total += BigInt(charge.amount) + BigInt(charge.fee);
+    sums.charges += 1;
+    byToken.set(charge.token, sums);
+  }
+  const chargedByToken: TokenChargeTotal[] = [...byToken]
+    .sort(([a], [b]) => (a < b ? -1 : 1))
+    .map(([token, sums]) => ({ token, totalCharged: sums.total.toString(), charges: sums.charges }));
   const volume24h = recentCharges.reduce((sum, charge) => sum + BigInt(charge.amount) + BigInt(charge.fee), 0n);
   const volumeAllTime = allCharges.reduce((sum, charge) => sum + BigInt(charge.amount) + BigInt(charge.fee), 0n);
   const totalFees = allCharges.reduce((sum, charge) => sum + BigInt(charge.fee), 0n);
   return {
     plans,
-    mandates,
-    activeMandates,
+    mandates: statuses.reduce((total, row) => total + Number(row.n), 0),
+    activeMandates: count("Active"),
+    pausedMandates: count("Paused"),
+    cancelledMandates: count("Cancelled"),
+    completedMandates: count("Completed"),
     charges,
+    chargedByToken,
     volume24h: volume24h.toString(),
     volumeAllTime: volumeAllTime.toString(),
     totalFees: totalFees.toString(),

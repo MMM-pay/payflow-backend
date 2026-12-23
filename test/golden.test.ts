@@ -108,8 +108,13 @@ const ROUTES: RouteSpec[] = [
   { file: "merchant_revenue", method: "GET", path: `/api/merchants/${MERCHANT}/revenue?bucket=day`, status: 200 },
   { file: "subscriber_summary", method: "GET", path: `/api/subscribers/${SUBSCRIBER}/summary`, status: 200 },
   { file: "subscriber_upcoming", method: "GET", path: `/api/subscribers/${SUBSCRIBER}/upcoming`, status: 200 },
+  { file: "subscriber_dashboard", method: "GET", path: `/api/subscribers/${SUBSCRIBER}/dashboard`, status: 200 },
   { file: "stats", method: "GET", path: "/api/stats", status: 200 },
   { file: "webhook_events", method: "GET", path: "/api/webhooks/events", status: 200 },
+  // v2 returns timestamps as RFC 3339 strings (#232).
+  { file: "v2_mandates", method: "GET", path: "/api/v2/mandates", status: 200 },
+  { file: "v2_mandate_charges", method: "GET", path: "/api/v2/mandates/1/charges", status: 200 },
+  { file: "v2_subscriber_upcoming", method: "GET", path: `/api/v2/subscribers/${SUBSCRIBER}/upcoming`, status: 200 },
   { file: "error_plan_not_found", method: "GET", path: "/api/plans/9999", status: 404 },
   { file: "error_mandate_not_found", method: "GET", path: "/api/mandates/9999", status: 404 },
   { file: "error_invalid_ids", method: "GET", path: "/api/mandates?ids=1,nope", status: 400 },

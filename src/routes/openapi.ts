@@ -21,6 +21,7 @@
  */
 
 import { API_CHANGELOG_URL, deprecationForPath } from "../lib/deprecations.ts";
+import { isTimestampField, NULLABLE_TIMESTAMP_FIELDS } from "../lib/timestamps.ts";
 
 /** A JSON schema, only as far as this document uses one. */
 export interface SchemaObject {
@@ -1554,6 +1555,25 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         },
       },
     },
+    [p("/subscribers/{address}/dashboard")]: {
+      get: {
+        tags: ["subscribers"],
+        summary: "A subscriber's wallet home screen",
+        description:
+          "Active mandates, the next charge of each and the last indexed vault balances, in one call. Public, like the reads it combines. An address with no indexed activity gets empty lists.",
+        operationId: `getSubscriberDashboard${operationSuffix(root)}`,
+        parameters: [addressParameter()],
+        responses: {
+          "200": {
+            description: "The subscriber's dashboard.",
+            content: {
+              "application/json": { schema: { $ref: "#/components/schemas/SubscriberDashboard" } },
+            },
+          },
+          "400": invalidRequest(),
+        },
+      },
+    },
     [p("/subscribers/{address}/upcoming")]: {
       get: {
         tags: ["subscribers"],
@@ -2753,6 +2773,12 @@ function componentSchemas(): Record<string, SchemaObject> {
             amount: amount(),
             period: { type: "integer" },
             next_charge: { type: "integer", description: "When the mandate falls due, in unix seconds." },
+            next_due_at: {
+              type: ["string", "null"],
+              format: "date-time",
+              description:
+                "When the next charge falls due, as an RFC 3339 UTC timestamp in every API version. In the past when the charge is overdue. Null when no further charge is due: the mandate is not `Active`, or it has used up `max_charges`.",
+            },
             last_charge: { type: "integer" },
             charges_made: { type: "integer" },
             max_charges: { type: "integer", description: "0 means the mandate never expires." },
@@ -2769,6 +2795,7 @@ function componentSchemas(): Record<string, SchemaObject> {
             "amount",
             "period",
             "next_charge",
+            "next_due_at",
             "last_charge",
             "charges_made",
             "max_charges",
@@ -3201,6 +3228,57 @@ function componentSchemas(): Record<string, SchemaObject> {
       },
       required: ["subscriber", "mandates", "totalPaid"],
     },
+    NextCharge: {
+      allOf: [
+        { $ref: "#/components/schemas/TokenFields" },
+        {
+          type: "object",
+          properties: {
+            mandateId: { type: "integer" },
+            planId: { type: "integer" },
+            merchant: { type: "string", description: ADDRESS_DESCRIPTION },
+            token: { type: ["string", "null"], description: "The token's contract id; null when the plan is not indexed." },
+            amount: { ...amount(), description: "The gross charge the subscriber pays." },
+            dueAt: { type: "string", format: "date-time", description: "When the charge falls due, as an RFC 3339 UTC timestamp." },
+            overdue: { type: "boolean", description: "True once `dueAt` has passed and the charge has not settled." },
+            funded: {
+              type: "boolean",
+              description:
+                "Whether the last known vault balance covers this charge on its own, as on `/due`. Charges sharing a token are not added up.",
+            },
+          },
+          required: ["mandateId", "planId", "merchant", "token", "amount", "dueAt", "overdue", "funded"],
+        },
+      ],
+    },
+    SubscriberDashboard: {
+      type: "object",
+      properties: {
+        subscriber: { type: "string", description: ADDRESS_DESCRIPTION },
+        generatedAt: { type: "string", format: "date-time", description: "When the dashboard was built, as an RFC 3339 UTC timestamp." },
+        activeMandates: {
+          type: "array",
+          description: "Mandates with status `Active`, soonest due first.",
+          items: { $ref: "#/components/schemas/Mandate" },
+        },
+        nextCharges: {
+          type: "array",
+          description: "One entry per active mandate with a charge still to come, soonest first.",
+          items: { $ref: "#/components/schemas/NextCharge" },
+        },
+        vaultBalances: {
+          type: "array",
+          description: "The last indexed vault balance of each token the subscriber holds.",
+          items: {
+            allOf: [
+              { $ref: "#/components/schemas/TokenFields" },
+              { $ref: "#/components/schemas/VaultBalance" },
+            ],
+          },
+        },
+      },
+      required: ["subscriber", "generatedAt", "activeMandates", "nextCharges", "vaultBalances"],
+    },
     SubscriberExport: {
       type: "object",
       description: "Full data export for a subscriber (GDPR-style).",
@@ -3599,9 +3677,26 @@ function componentSchemas(): Record<string, SchemaObject> {
       type: "object",
       properties: {
         plans: { type: "integer" },
-        mandates: { type: "integer" },
+        mandates: { type: "integer", description: "All mandates: the sum of the four status counts." },
         activeMandates: { type: "integer" },
+        pausedMandates: { type: "integer" },
+        cancelledMandates: { type: "integer", description: "Mandates ended early, by the subscriber or by the merchant." },
+        completedMandates: { type: "integer", description: "Mandates that ran their full charge count." },
         charges: { type: "integer" },
+        chargedByToken: {
+          type: "array",
+          description:
+            "Total charged per token, ordered by token id. `volumeAllTime` adds up every token's smallest units; use this when tokens differ in decimals.",
+          items: {
+            type: "object",
+            properties: {
+              token: { type: "string", description: "The token's contract id." },
+              totalCharged: { ...amount(), description: "Gross sum (amount + fee) of settled charges." },
+              charges: { type: "integer", description: "Settled charges in this token." },
+            },
+            required: ["token", "totalCharged", "charges"],
+          },
+        },
         volume24h: amount(),
         volumeAllTime: amount(),
         totalFees: amount(),
@@ -3620,7 +3715,11 @@ function componentSchemas(): Record<string, SchemaObject> {
         "plans",
         "mandates",
         "activeMandates",
+        "pausedMandates",
+        "cancelledMandates",
+        "completedMandates",
         "charges",
+        "chargedByToken",
         "volume24h",
         "volumeAllTime",
         "totalFees",
@@ -3816,6 +3915,7 @@ function exampleFor(
   }
   if (type === "null") return null;
   // Strings: name- and format-aware so examples read like real values.
+  if (schema.format === "date-time") return "2026-10-01T00:00:00.000Z";
   if (schema.pattern?.includes("0-9")) return "10000000";
   if (/address|merchant|subscriber|counterparty|account|user/i.test(name) || schema.description?.includes("Stellar address")) {
     return "GB343X4K4TIYARSAAQZ55RIZY2YLFNOQCM3LNQSRBV56TMVGIF55WCOH";
@@ -3834,6 +3934,94 @@ function exampleFor(
   if (/message/i.test(name)) return "The request was not valid.";
   if (/requestId/i.test(name)) return "req_01JEXAMPLE";
   return "example";
+}
+
+/** The integer timestamp schema of v1, as v2 returns the same field. */
+function rfc3339Schema(name: string, schema: SchemaObject): SchemaObject {
+  const nullable = Array.isArray(schema.type) || Object.hasOwn(NULLABLE_TIMESTAMP_FIELDS, name);
+  const description = (schema.description ?? "RFC 3339 UTC timestamp.")
+    .replace(/in unix (milli)?seconds/i, "as an RFC 3339 UTC timestamp")
+    .replace(/unix (timestamp \(seconds\)|seconds)/i, "RFC 3339 UTC timestamp");
+  return { type: nullable ? ["string", "null"] : "string", format: "date-time", description };
+}
+
+/**
+ * Point the v2 operations at v2 response schemas (#232).
+ *
+ * v2 differs from v1 only in its timestamps, so its schemas are derived: every
+ * component a v2 response reaches that holds an integer timestamp gets a
+ * `<name>V2` copy with that field a `date-time` string. The fields come from
+ * the list the response serializer uses, so document and responses agree.
+ * Requests are untouched: v2 accepts what v1 accepts.
+ */
+function describeV2Responses(
+  paths: Record<string, PathItemObject>,
+  schemas: Record<string, SchemaObject>,
+): void {
+  const prefix = "#/components/schemas/";
+  const isTimestamp = (name: string, schema: SchemaObject): boolean =>
+    isTimestampField(name) && [schema.type].flat().includes("integer");
+
+  const children = (schema: SchemaObject): SchemaObject[] => [
+    ...Object.values(schema.properties ?? {}),
+    ...(schema.items ? [schema.items] : []),
+    ...(schema.allOf ?? []),
+    ...(schema.oneOf ?? []),
+    ...(typeof schema.additionalProperties === "object" ? [schema.additionalProperties] : []),
+  ];
+  const holdsTimestamp = (schema: SchemaObject, seen: Set<string>): boolean => {
+    if (schema.$ref) {
+      const name = schema.$ref.slice(prefix.length);
+      if (seen.has(name)) return false;
+      seen.add(name);
+      return holdsTimestamp(schemas[name] ?? {}, seen);
+    }
+    return (
+      Object.entries(schema.properties ?? {}).some(([name, child]) => isTimestamp(name, child)) ||
+      children(schema).some((child) => holdsTimestamp(child, seen))
+    );
+  };
+
+  const convert = (schema: SchemaObject): SchemaObject => {
+    if (!holdsTimestamp(schema, new Set())) return schema;
+    if (schema.$ref) {
+      const name = schema.$ref.slice(prefix.length);
+      const v2Name = `${name}V2`;
+      if (!schemas[v2Name]) {
+        schemas[v2Name] = {}; // Claimed first, so a self-reference terminates.
+        schemas[v2Name] = convert(schemas[name]!);
+      }
+      return { ...schema, $ref: `${prefix}${v2Name}` };
+    }
+    return {
+      ...schema,
+      ...(schema.properties && {
+        properties: Object.fromEntries(
+          Object.entries(schema.properties).map(([name, child]) => [
+            name,
+            isTimestamp(name, child) ? rfc3339Schema(name, child) : convert(child),
+          ]),
+        ),
+      }),
+      ...(schema.items && { items: convert(schema.items) }),
+      ...(schema.allOf && { allOf: schema.allOf.map(convert) }),
+      ...(schema.oneOf && { oneOf: schema.oneOf.map(convert) }),
+      ...(typeof schema.additionalProperties === "object" && {
+        additionalProperties: convert(schema.additionalProperties),
+      }),
+    };
+  };
+
+  for (const [path, item] of Object.entries(paths)) {
+    if (!path.startsWith(`${API_V2}/`)) continue;
+    for (const operation of Object.values(item)) {
+      for (const response of Object.values(operation.responses)) {
+        for (const content of Object.values(response.content ?? {})) {
+          content.schema = convert(content.schema);
+        }
+      }
+    }
+  }
 }
 
 /** Attach a request/response example to every operation (#230). */
@@ -3908,6 +4096,8 @@ export function buildOpenApiDocument(options: OpenApiOptions): OpenApiDocument {
     Object.assign(paths, apiPaths(`${API_ALIAS}/${network}`));
   }
   markDeprecatedPaths(paths);
+  const schemas = componentSchemas();
+  describeV2Responses(paths, schemas);
 
   return withExamples({
     openapi: "3.1.0",
@@ -3918,7 +4108,7 @@ export function buildOpenApiDocument(options: OpenApiOptions): OpenApiDocument {
       description:
         "The API serves a projection of the Payflow contracts' events: plans, mandates, the charges settled against them and the vault balances behind them.\n\n" +
         "Every amount is a decimal string in the token's smallest unit (stroops for XLM), never a JSON number, so no precision is lost. Every non-2xx response uses the same envelope, `{ \"error\": { \"code\", \"message\", \"requestId\" } }`, where `code` is stable per condition.\n\n" +
-        "The versioned API serves `/api/v1/...` and `/api/v2/...` from shared handlers with version-specific response serializers; `/api/...` remains an alias of v1. The v2 response contract currently matches v1, while future breaking changes can be isolated to v2.\n\n" +
+        "The versioned API serves `/api/v1/...` and `/api/v2/...` from shared handlers with version-specific response serializers; `/api/...` remains an alias of v1. They differ in one way: v1 returns most timestamps as unix integers, and v2 returns every timestamp as an RFC 3339 string in UTC (`2026-10-01T00:00:00.000Z`).\n\n" +
         "When the instance serves more than one network, the same paths are also reachable under `/api/v1/<network>/...`, `/api/v2/<network>/...` and `/api/<network>/...`.\n\n" +
         "What changed in the API between releases, and how long a deprecated field or route keeps working before it is removed, is recorded in [API_CHANGELOG.md](API_CHANGELOG.md). " +
         DEPRECATION_DESCRIPTION,
@@ -3953,7 +4143,7 @@ export function buildOpenApiDocument(options: OpenApiOptions): OpenApiDocument {
     },
     paths,
     components: {
-      schemas: componentSchemas(),
+      schemas,
       securitySchemes: {
         bearerAuth: {
           type: "http",

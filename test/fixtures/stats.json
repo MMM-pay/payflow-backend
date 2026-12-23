@@ -2,7 +2,17 @@
   "plans": 1,
   "mandates": 1,
   "activeMandates": 1,
+  "pausedMandates": 0,
+  "cancelledMandates": 0,
+  "completedMandates": 0,
   "charges": 1,
+  "chargedByToken": [
+    {
+      "token": "C",
+      "totalCharged": "10000000",
+      "charges": 1
+    }
+  ],
   "volume24h": "10000000",
   "volumeAllTime": "10000000",
   "totalFees": "100000",

@@ -105,8 +105,22 @@ const ROUTES: FixtureRoute[] = [
     path: "/api/v1/subscribers/{address}/upcoming",
     status: "200",
   },
+  {
+    file: "subscriber_dashboard",
+    method: "get",
+    path: "/api/v1/subscribers/{address}/dashboard",
+    status: "200",
+  },
   { file: "stats", method: "get", path: "/api/v1/stats", status: "200" },
   { file: "webhook_events", method: "get", path: "/api/v1/webhooks/events", status: "200" },
+  { file: "v2_mandates", method: "get", path: "/api/v2/mandates", status: "200" },
+  { file: "v2_mandate_charges", method: "get", path: "/api/v2/mandates/{id}/charges", status: "200" },
+  {
+    file: "v2_subscriber_upcoming",
+    method: "get",
+    path: "/api/v2/subscribers/{address}/upcoming",
+    status: "200",
+  },
   // Edge-case shapes (#294)
   { file: "mandates_empty_page", method: "get", path: "/api/v1/mandates", status: "200" },
   { file: "plans_empty_page", method: "get", path: "/api/v1/plans", status: "200" },

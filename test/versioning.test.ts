@@ -4,6 +4,7 @@ import type { Server } from "node:http";
 import { openDatabase } from "../src/lib/db.ts";
 import { createApp } from "../src/app.ts";
 import { Indexer } from "../src/indexer.ts";
+import { withRfc3339Timestamps } from "../src/lib/timestamps.ts";
 import { PayflowClient } from "../src/client/index.ts";
 import type { Config, NetworkConfig } from "../src/config.ts";
 import type { DecodedEvent } from "../src/lib/stellar.ts";
@@ -15,9 +16,9 @@ import { testAddress } from "./addresses.ts";
  * `/api/v1/...` remains stable, `/api/v2/...` is served by the shared handlers
  * through its own serializer, and `/api/...` keeps answering v1 for clients
  * written before versioning. This test pins the promise that these surfaces
- * cannot drift apart until v2 has a separately specified response change:
- * every route the test knows about is fetched from all three roots and the
- * status, content type and JSON body must be identical.
+ * cannot drift apart: every route the test knows about is fetched from all
+ * three roots. The alias must be identical to v1, and v2 must be v1 with its
+ * timestamps written as RFC 3339 strings (#232) and nothing else changed.
  */
 
 const MERCHANT = testAddress(40);
@@ -110,6 +111,7 @@ const ROUTES = [
   `/merchants/${MERCHANT}/forecast?from=1000000000`,
   `/subscribers/${SUBSCRIBER}/summary`,
   `/subscribers/${SUBSCRIBER}/upcoming`,
+  `/subscribers/${SUBSCRIBER}/dashboard`,
   `/vault/${SUBSCRIBER}`,
   `/vault/${SUBSCRIBER}/events`,
   "/tokens/" + TOKEN,
@@ -136,23 +138,25 @@ async function get(path: string): Promise<Answer> {
 /**
  * A body that can be compared between two requests.
  *
- * `/due` reports the server's clock as `now` in seconds. The alias and the
- * versioned path are fetched one after the other, so the two can straddle a
- * second boundary and legitimately differ by one; the field is checked for
- * sanity separately rather than for equality.
+ * `/due`, `/upcoming` and `/dashboard` report the server's clock. The paths
+ * are fetched one after the other, so they can straddle a second boundary and
+ * legitimately differ by one; the clock fields are left out of the equality
+ * check, and `/due`'s `now` is checked for sanity separately.
  */
 function comparable(route: string, answer: Answer): Answer {
-  if (route !== "/due") return answer;
+  if (!/\/(due|upcoming|dashboard)$/.test(route)) return answer;
   const body = answer.body as Record<string, unknown> | null;
   if (body === null) return answer;
   const rest = { ...body };
   delete rest.now;
+  delete rest.until;
+  delete rest.generatedAt;
   return { ...answer, body: rest };
 }
 
 describe("the versioned API", () => {
   for (const route of ROUTES) {
-    test(`${route} answers the same under /api, /api/v1 and /api/v2`, async () => {
+    test(`${route} answers the same under /api and /api/v1, and in RFC 3339 under /api/v2`, async () => {
       const legacy = await get(`/api${route}`);
       const versioned = await get(`/api/v1${route}`);
       const version2 = await get(`/api/v2${route}`);
@@ -163,8 +167,8 @@ describe("the versioned API", () => {
       );
       assert.deepEqual(
         comparable(route, version2),
-        comparable(route, versioned),
-        `${route} differs between API versions before a v2 response change is defined`,
+        withRfc3339Timestamps(comparable(route, versioned)),
+        `${route} differs between API versions by more than its timestamps`,
       );
       if (route === "/due") {
         for (const answer of [legacy, versioned]) {
@@ -184,7 +188,7 @@ describe("the versioned API", () => {
       const versioned = await get(`/api/v1/${network}/plans`);
       const version2 = await get(`/api/v2/${network}/plans`);
       assert.deepEqual(versioned, legacy, `${network} differs between the two roots`);
-      assert.deepEqual(version2, versioned, `${network} differs between API versions`);
+      assert.deepEqual(version2, withRfc3339Timestamps(versioned), `${network} differs between API versions`);
       assert.equal(versioned.status, 200);
     }
   });

@@ -117,7 +117,7 @@ export function buildRoutes(
   r.use(mandatesRouter(db, tokens));
   r.use(merchantsRouter(db, summaryCache, defaultToken));
   r.use(notificationPreferencesRouter(db, auth));
-  r.use(subscribersRouter(db, auth));
+  r.use(subscribersRouter(db, tokens, auth));
   r.use(statsRouter(db));
   r.use(tokensRouter(tokens));
   r.use(keysRouter(db, auth));
