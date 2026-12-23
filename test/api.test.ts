@@ -1825,6 +1825,53 @@ describe("merchant churn", () => {
     const after = await churnGet(`/api/merchants/${CHURN_MERCHANT}/churn?bucket=month`);
     assert.deepEqual(after.body, before.body, "a replayed event does not move a count");
   });
+
+  test("reports trailing-window cancellations divided by mandates active at its start", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const days = 86_400;
+
+    await churnIx.apply(ev("subscribed", [3n, CHURN_SUBSCRIBER, CHURN_MERCHANT], {
+      plan_id: 1n, amount: 10_000_000n, period: 2_592_000n, next_charge: 4_000_000_000n,
+    }, "tx-sub-3", now - 60 * days));
+    await churnIx.apply(ev("cancelled", [3n, CHURN_SUBSCRIBER], {
+      charges_made: 0,
+    }, "tx-cancel-3", now - 15 * days));
+    await churnIx.apply(ev("subscribed", [4n, CHURN_SUBSCRIBER, CHURN_MERCHANT], {
+      plan_id: 1n, amount: 10_000_000n, period: 2_592_000n, next_charge: 4_000_000_000n,
+    }, "tx-sub-4", now - 10 * days));
+
+    const { status, body } = await churnGet(
+      `/api/merchants/${CHURN_MERCHANT}/churn?days=30`,
+    );
+    assert.equal(status, 200);
+    assert.deepEqual(body.rate, {
+      days: 30,
+      cancelled: 1,
+      active: 1,
+      value: 1,
+    });
+
+    const narrower = await churnGet(`/api/merchants/${CHURN_MERCHANT}/churn?days=7`);
+    assert.deepEqual(narrower.body.rate, {
+      days: 7,
+      cancelled: 0,
+      active: 1,
+      value: 0,
+    });
+  });
+
+  test("the public churn report needs no authentication and rejects invalid windows", async () => {
+    const publicResponse = await churnGet(`/api/merchants/${CHURN_MERCHANT}/churn`);
+    assert.equal(publicResponse.status, 200);
+
+    const invalid = await churnGet(`/api/merchants/${CHURN_MERCHANT}/churn?days=0`);
+    assert.equal(invalid.status, 400);
+    assert.equal((invalid.body.error as { code: string }).code, "invalid_request");
+
+    const tooLong = await churnGet(`/api/merchants/${CHURN_MERCHANT}/churn?days=3651`);
+    assert.equal(tooLong.status, 400);
+    assert.equal((tooLong.body.error as { code: string }).code, "invalid_request");
+  });
 });
 
 // Revenue over time: what a merchant took in, what the protocol took and

@@ -68,12 +68,14 @@ CREATE TABLE IF NOT EXISTS mandates (
   status_ledger BIGINT NOT NULL DEFAULT 0,
   created_at BIGINT NOT NULL DEFAULT 0,
   updated_at BIGINT NOT NULL DEFAULT 0,
-  deleted_at BIGINT NOT NULL DEFAULT 0
+  deleted_at BIGINT NOT NULL DEFAULT 0,
+  erased_at BIGINT
 );
 ALTER TABLE mandates ADD COLUMN IF NOT EXISTS status_ledger BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE mandates ADD COLUMN IF NOT EXISTS created_at BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE mandates ADD COLUMN IF NOT EXISTS updated_at BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE mandates ADD COLUMN IF NOT EXISTS deleted_at BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE mandates ADD COLUMN IF NOT EXISTS erased_at BIGINT;
 CREATE INDEX IF NOT EXISTS mandates_subscriber ON mandates(subscriber);
 CREATE INDEX IF NOT EXISTS mandates_merchant ON mandates(merchant);
 CREATE INDEX IF NOT EXISTS mandates_due ON mandates(status, next_charge);
@@ -103,11 +105,13 @@ CREATE TABLE IF NOT EXISTS charges (
   token TEXT NOT NULL DEFAULT 'native',
   updated_at BIGINT NOT NULL DEFAULT 0,
   deleted_at BIGINT NOT NULL DEFAULT 0,
+  erased_at BIGINT,
   PRIMARY KEY (tx_hash, mandate_id)
 );
 ALTER TABLE charges ADD COLUMN IF NOT EXISTS token TEXT NOT NULL DEFAULT 'native';
 ALTER TABLE charges ADD COLUMN IF NOT EXISTS updated_at BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE charges ADD COLUMN IF NOT EXISTS deleted_at BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE charges ADD COLUMN IF NOT EXISTS erased_at BIGINT;
 CREATE INDEX IF NOT EXISTS charges_merchant ON charges(merchant);
 CREATE INDEX IF NOT EXISTS charges_merchant_created_at ON charges(merchant, created_at);
 CREATE INDEX IF NOT EXISTS charges_subscriber ON charges(subscriber);
@@ -123,8 +127,10 @@ CREATE TABLE IF NOT EXISTS vault_events (
   amount TEXT NOT NULL,
   balance TEXT NOT NULL,
   ledger BIGINT NOT NULL,
+  erased_at BIGINT,
   PRIMARY KEY (tx_hash, kind, "user", amount)
 );
+ALTER TABLE vault_events ADD COLUMN IF NOT EXISTS erased_at BIGINT;
 CREATE INDEX IF NOT EXISTS vault_events_user ON vault_events("user");
 CREATE INDEX IF NOT EXISTS vault_events_user_token_ledger ON vault_events("user", token, ledger DESC);
 CREATE INDEX IF NOT EXISTS vault_events_user_ledger ON vault_events("user", ledger DESC);
@@ -142,8 +148,10 @@ CREATE TABLE IF NOT EXISTS mandate_events (
   kind TEXT NOT NULL,
   at BIGINT NOT NULL,
   ledger BIGINT NOT NULL,
+  erased_at BIGINT,
   PRIMARY KEY (mandate_id, slot)
 );
+ALTER TABLE mandate_events ADD COLUMN IF NOT EXISTS erased_at BIGINT;
 CREATE INDEX IF NOT EXISTS mandate_events_merchant ON mandate_events(merchant, kind, at);
 CREATE TABLE IF NOT EXISTS mandate_timeline (
   mandate_id BIGINT NOT NULL,
@@ -152,8 +160,10 @@ CREATE TABLE IF NOT EXISTS mandate_timeline (
   ledger BIGINT NOT NULL,
   at BIGINT,
   details TEXT NOT NULL,
+  erased_at BIGINT,
   PRIMARY KEY (mandate_id, tx_hash, kind)
 );
+ALTER TABLE mandate_timeline ADD COLUMN IF NOT EXISTS erased_at BIGINT;
 CREATE INDEX IF NOT EXISTS mandate_timeline_order ON mandate_timeline(mandate_id, ledger, tx_hash, kind);
 CREATE TABLE IF NOT EXISTS merchant_profiles (
   merchant TEXT PRIMARY KEY,
@@ -173,6 +183,10 @@ CREATE TABLE IF NOT EXISTS merchant_notification_preferences (
   merchant TEXT PRIMARY KEY,
   events TEXT NOT NULL,
   updated_at BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS subscriber_erasures (
+  subscriber TEXT PRIMARY KEY,
+  erased_at BIGINT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS refresh_tokens (
   token_hash TEXT PRIMARY KEY,
@@ -280,8 +294,10 @@ CREATE TABLE IF NOT EXISTS charge_attempts (
   -- the token's smallest unit.
   shortfall    TEXT,
   failures     INTEGER NOT NULL,
-  retry_at     BIGINT
+  retry_at     BIGINT,
+  erased_at    BIGINT
 );
+ALTER TABLE charge_attempts ADD COLUMN IF NOT EXISTS erased_at BIGINT;
 CREATE INDEX IF NOT EXISTS charge_attempts_mandate ON charge_attempts(mandate_id, id);
 CREATE INDEX IF NOT EXISTS charge_attempts_attempted_at ON charge_attempts(attempted_at);
 

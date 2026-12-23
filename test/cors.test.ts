@@ -138,6 +138,51 @@ describe("CORS defaults", () => {
   });
 });
 
+describe("CORS_ORIGINS configuration (#466)", () => {
+  test("accepts a comma-separated list and keeps the legacy alias in sync", () => {
+    const parsed = loadConfig({
+      ...BASE_ENV,
+      CORS_ORIGINS: ` ${ALLOWED}/ , https://api.example:8443 `,
+    });
+    assert.deepEqual(parsed.CORS_ORIGINS, [ALLOWED, "https://api.example:8443"]);
+    assert.deepEqual(parsed.CORS_ORIGIN, parsed.CORS_ORIGINS);
+  });
+
+  test("accepts * as the whole value and defaults to same-origin only", () => {
+    assert.equal(loadConfig({ ...BASE_ENV, CORS_ORIGINS: "*" }).CORS_ORIGINS, "*");
+    assert.deepEqual(loadConfig({ ...BASE_ENV }).CORS_ORIGINS, []);
+  });
+
+  test("rejects invalid entries listed under CORS_ORIGINS", () => {
+    assert.throws(
+      () => loadConfig({ ...BASE_ENV, CORS_ORIGINS: `${ALLOWED}/path` }),
+      /CORS_ORIGINS/,
+    );
+  });
+
+  test("rejects conflicting CORS_ORIGINS and CORS_ORIGIN values", () => {
+    assert.throws(
+      () => loadConfig({ ...BASE_ENV, CORS_ORIGINS: ALLOWED, CORS_ORIGIN: STRAY }),
+      /CORS_ORIGINS or CORS_ORIGIN/,
+    );
+  });
+
+  test("approves preflight requests for an origin listed in CORS_ORIGINS", async () => {
+    const running = await serve({ CORS_ORIGINS: [ALLOWED] } as unknown as Config);
+    try {
+      const res = await fetch(`${running.base}/api/v1/plans`, {
+        method: "OPTIONS",
+        headers: { origin: ALLOWED, "access-control-request-method": "GET" },
+      });
+      assert.equal(res.status, 204);
+      assert.equal(res.headers.get("access-control-allow-origin"), ALLOWED);
+      assert.match(res.headers.get("access-control-allow-methods") ?? "", /GET/);
+    } finally {
+      running.close();
+    }
+  });
+});
+
 describe("CORS_ORIGIN configuration", () => {
   test("defaults to an empty allowlist", () => {
     assert.deepEqual(loadConfig({ ...BASE_ENV }).CORS_ORIGIN, []);

@@ -329,12 +329,11 @@ export interface SkippedMandate {
   /** What is missing; absent when a simulation proved the shortfall. */
   shortfall?: string;
   /**
-   * Where the shortfall is known from: `balance` is the vault view, the
-   * default and the only reason before #251; `simulation` is a read-only
-   * `charge` simulation, which also catches a short allowance. Absent for a
-   * balance shortfall so existing pass history keeps its shape.
+   * Where the shortfall is known from: `preflight_skip` is the vault view
+   * read before submission (#451); `simulation` is a read-only `charge`
+   * simulation, which also catches a short allowance (#251).
    */
-  reason?: "balance" | "simulation";
+  reason?: "preflight_skip" | "simulation";
   /** The simulation's refusal, for a `simulation` skip. */
   error?: string;
 }
@@ -1010,7 +1009,16 @@ export class Keeper {
     if (this.stopping) return [];
     // One pass settles at most `KEEPER_MAX_CHARGES_PER_RUN` mandates (#254),
     // so a backlog is spread over several passes instead of one long burst.
-    const due = await this.findDue(now, this.maxCharges);
+    const found = await this.findDue(now, this.maxCharges);
+    // The SQL projection should return each mandate once, but keep this pass
+    // defensive: a duplicate row or replay must never submit or record the
+    // same mandate twice in one keeper tick.
+    const seen = new Set<number>();
+    const due = found.filter((mandate) => {
+      if (seen.has(mandate.id)) return false;
+      seen.add(mandate.id);
+      return true;
+    });
     const { chargeable, skipped } = await this.withoutShortfalls(due);
     const fee = chargeable.length > 0 ? await this.inclusionFee() : undefined;
     const channels = chargeable.length > 0 ? await this.distributableChannels() : [];
@@ -1029,13 +1037,14 @@ export class Keeper {
           {
             result: "skipped",
             errorCode:
-              skip.reason === "simulation" ? "SIMULATION_SHORTFALL" : "INSUFFICIENT_BALANCE",
+              skip.reason === "simulation" ? "SIMULATION_SHORTFALL" : "preflight_skip",
             txHash: null,
             shortfall: skip.shortfall ?? null,
             failure: "mandate",
           },
           now,
         );
+        if (skip.reason !== "simulation") metrics.increment("keeper_preflight_skips");
       }
     }
     if (dryRun && chargeable.length > 0) {
@@ -1218,6 +1227,7 @@ export class Keeper {
         required: required.toString(),
         balance: balance.toString(),
         shortfall: (required - balance).toString(),
+        reason: "preflight_skip",
       });
     }
 

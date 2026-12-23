@@ -6,12 +6,13 @@ import {
   getMerchantSummary,
   listMerchantChargesAfter,
   listMerchantForecastMandates,
-  listMerchantSubscribers,
   listMerchantUnpaidMandates,
   getMerchantChurn,
   getMerchantCohorts,
   getMerchantRevenue,
+  listMerchantTokenRevenue,
 } from "../lib/queries.ts";
+import { listMerchantSubscribersPage } from "../lib/pagination.ts";
 import { churnBucketSize } from "../lib/churn.ts";
 import { sendApiError } from "./errors.ts";
 import type {
@@ -26,11 +27,14 @@ import type {
   MerchantUnpaidResponse,
 } from "./types.ts";
 import {
+  decodeSortCursor,
   DEFAULT_REVENUE_BUCKETS,
+  encodeSortCursor,
   limitOf,
   MAX_CHURN_BUCKETS,
   MAX_REVENUE_BUCKETS,
 } from "./helpers.ts";
+import { z } from "zod";
 import {
   addressSchema,
   bucketSchema,
@@ -103,10 +107,31 @@ export function tokenUnits(raw: bigint): string {
 }
 
 const CSV_HEADER = "date,mandate,subscriber,gross,fee,net,tx_hash";
+
+/** Cursor for the subscriber list: the last row's (total collected, address). */
+const subscriberCursorSchema = z.string().transform((value, ctx) => {
+  const d = decodeSortCursor(value);
+  if (
+    !d ||
+    typeof d.totalCollected !== "string" ||
+    !/^\d+$/.test(d.totalCollected) ||
+    typeof d.subscriber !== "string"
+  ) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "must be a cursor returned by the API" });
+    return z.NEVER;
+  }
+  return { totalCollected: d.totalCollected, subscriber: d.subscriber };
+});
 /** Longest forecast horizon, to keep the arithmetic bounded. */
 const MAX_FORECAST_DAYS = 365;
+/** Longest trailing window accepted for the merchant churn rate. */
+const MAX_CHURN_WINDOW_DAYS = 3_650;
 /** Buckets reported by the churn endpoint, and cohorts by the cohort endpoint, when the caller does not say. */
 const DEFAULT_CHURN_BUCKETS = 12;
+const churnWindowDaysSchema = daysSchema.refine(
+  (days) => days <= MAX_CHURN_WINDOW_DAYS,
+  `must be at most ${MAX_CHURN_WINDOW_DAYS}`,
+);
 
 function daysOf(raw: unknown, fallback = 30): number {
   const n = Number(raw);
@@ -206,16 +231,29 @@ export function merchantsRouter(
   });
 
   /** The merchant's distinct subscribers, grouped by lifetime value. */
-  r.get("/merchants/:address/subscribers", queryOnly("limit"), async (req, res) => {
+  r.get("/merchants/:address/subscribers", queryOnly("limit", "cursor"), async (req, res) => {
     const address = validate(req, res, "address", addressSchema, req.params.address);
     if (!address.ok) return;
     const limit = validate(req, res, "limit", limitSchema.optional(), present(req.query.limit));
     if (!limit.ok) return;
+    const cursor = validate(
+      req,
+      res,
+      "cursor",
+      subscriberCursorSchema.optional(),
+      present(req.query.cursor),
+    );
+    if (!cursor.ok) return;
 
-    const subscribers = await listMerchantSubscribers(db, address.value, limitOf(limit.value));
+    const page = await listMerchantSubscribersPage(
+      db,
+      address.value,
+      limitOf(limit.value),
+      cursor.value,
+    );
     const body: MerchantSubscribersResponse = {
       merchant: address.value,
-      subscribers: subscribers.map(
+      subscribers: page.rows.map(
         (sub) => {
           // A charge's amount is the merchant's share, so the collected sum
           // is already the lifetime value net of fee.
@@ -223,6 +261,7 @@ export function merchantsRouter(
           return { ...sub, totalCollected: ltv, ltv };
         },
       ),
+      nextCursor: page.nextCursor === null ? null : encodeSortCursor(page.nextCursor),
     };
     res.json(body);
   });
@@ -252,27 +291,38 @@ export function merchantsRouter(
   });
 
   /**
-   * `GET /merchants/:address/churn?bucket=month`: how many mandates started
-   * and departed in each time bucket.
+   * `GET /merchants/:address/churn?bucket=month&days=30`: how many mandates
+   * started and departed in each time bucket, plus cancellations over the
+   * trailing window divided by mandates active at its start.
    *
    * `bucket` picks the period (`day`, `week` or `month`; `month` by default)
-   * and `limit` how many of the most recent buckets to report. The counts are
-   * bucketed by the ledger close time of each event, so they are the chain's
-   * own history rather than the indexer's view of it.
+   * and `limit` how many of the most recent buckets to report. `days` selects
+   * the trailing rate window (30 by default; at most 3,650). The counts are
+   * bucketed by ledger close time, so they are the chain's own history rather
+   * than the indexer's view of it.
    */
-  r.get("/merchants/:address/churn", queryOnly("bucket", "limit"), async (req, res) => {
+  r.get("/merchants/:address/churn", queryOnly("bucket", "limit", "days"), async (req, res) => {
     const address = validate(req, res, "address", addressSchema, req.params.address);
     if (!address.ok) return;
     const bucket = validate(req, res, "bucket", bucketSchema.optional(), present(req.query.bucket));
     if (!bucket.ok) return;
     const limit = validate(req, res, "limit", limitSchema.optional(), present(req.query.limit));
     if (!limit.ok) return;
+    const days = validate(
+      req,
+      res,
+      "days",
+      churnWindowDaysSchema.optional(),
+      present(req.query.days),
+    );
+    if (!days.ok) return;
 
     const body: MerchantChurnResponse = await getMerchantChurn(
       db,
       address.value,
       churnBucketSize(bucket.value),
       Math.min(limitOf(limit.value, DEFAULT_CHURN_BUCKETS), MAX_CHURN_BUCKETS),
+      days.value ?? 30,
     );
     res.json(body);
   });
@@ -423,6 +473,21 @@ export function merchantsRouter(
       ],
     };
     res.json(body);
+  });
+
+  /**
+   * `GET /merchants/:address/revenue/tokens`: revenue split per settlement
+   * token for merchants running multi-token catalogues.
+   *
+   * Returns the total collected amount and MRR (monthly recurring revenue)
+   * broken down by token, drawn from settled charges and active mandates.
+   */
+  r.get("/merchants/:address/revenue/tokens", async (req, res) => {
+    const address = validate(req, res, "address", addressSchema, req.params.address);
+    if (!address.ok) return;
+
+    const body = await listMerchantTokenRevenue(db, address.value);
+    res.json({ tokens: body });
   });
 
   return r;
