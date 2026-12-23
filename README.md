@@ -1429,6 +1429,16 @@ takes seconds while the deployment ledger is within RPC retention (about 7
 days on testnet). Use `DATABASE_URL` for persistent PostgreSQL storage and
 horizontal API instances, or add a disk and point `DATABASE_PATH` at it.
 
+**Config variables.** The following environment variables control the
+service's behaviour and are documented here for reference:
+
+| Variable | Default | Description |
+|---|---|---|
+| `INDEXER_POLL_INTERVAL_MS` | `5000` | How often the indexer loop runs a pass, in milliseconds. Logs a
+warning if set below 1000 ms. |
+| `KEEPER_LIVENESS_TIMEOUT` | `120` | Seconds without a completed keeper pass before `/healthz` reports the
+keeper as stalled. Used by orchestrators' liveness probes. |
+
 **Keeper.** [`.github/workflows/keeper.yml`](.github/workflows/keeper.yml)
 settles due testnet mandates roughly every 15 minutes from GitHub Actions,
 using the `KEEPER_SECRET` repository secret, and caches its projection between

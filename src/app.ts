@@ -696,9 +696,24 @@ export function createApp(
     });
   }
 
-  // Liveness: the process answers, nothing else is checked.
+  // Liveness: the process answers, nothing else is checked, unless the keeper
+  // has stalled. Check the keeper's last successful pass against the timeout.
   app.get("/healthz", queryOnly(), (_req, res) => {
-    res.json({ status: "ok" });
+    const keeper = defaultRuntime.keeper;
+    const timeout = config.KEEPER_LIVENESS_TIMEOUT;
+    let status = "ok";
+    if (keeper && keeper.lastSuccessfulRunAt !== null) {
+      const now = Math.floor(Date.now() / 1000);
+      const secondsSinceLastRun = now - keeper.lastSuccessfulRunAt;
+      if (secondsSinceLastRun > timeout) {
+        status = "stalled";
+      }
+    }
+    if (status === "stalled") {
+      res.status(503).json({ status: "stalled" });
+    } else {
+      res.json({ status: "ok" });
+    }
   });
 
   // Readiness: the database and the RPC both answer.

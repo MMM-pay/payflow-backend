@@ -1,6 +1,7 @@
 import { extname } from "node:path";
 import { BASE_FEE, StrKey } from "@stellar/stellar-sdk";
 import { z } from "zod";
+import { logger } from "./lib/logger.ts";
 
 /** Split a comma-separated URL list, dropping blanks and duplicates. */
 function rpcUrls(raw: string): string[] {
@@ -271,6 +272,11 @@ const schema = z.object({
     .default(25),
   KEEPER_INTERVAL_MS: z.coerce.number().int().positive().default(60_000),
   /**
+   * Seconds without a completed keeper pass before /healthz reports the
+   * keeper as stalled. Used by orchestrators' liveness probes.
+   */
+  KEEPER_LIVENESS_TIMEOUT: z.coerce.number().int().positive().default(120),
+  /**
    * Which due mandate to settle first: `oldest` (due date ascending, the
    * historical behaviour) or `largest` (amount descending, to prioritise
    * high-value mandates under a fee budget).
@@ -314,6 +320,13 @@ const schema = z.object({
     .transform((v) => v === "true"),
 
   INDEXER_INTERVAL_MS: z.coerce.number().int().positive().default(10_000),
+  /**
+   * Ledgers between two `indexer progress` log lines when none is configured. */
+  INDEXER_POLL_INTERVAL_MS: z.coerce.number().int().positive().default(5_000),
+  /**
+   * Logging a poll interval below 1000 ms is a warning, since the indexer
+   * needs some time to fetch and apply events. This validates at config load.",
+   */
   /**
    * Ledgers one indexing batch reads and applies before the cursor moves
    * (#241). This is the tuning knob for a catch-up: a larger batch means
@@ -649,6 +662,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       .map((i) => `  ${i.path.join(".")}: ${i.message}`)
       .join("\n");
     throw new Error(`Invalid environment configuration:\n${issues}`);
+  }
+  if (parsed.data.INDEXER_POLL_INTERVAL_MS < 1000) {
+    logger.warn(
+      { value: parsed.data.INDEXER_POLL_INTERVAL_MS },
+      "INDEXER_POLL_INTERVAL_MS below 1000 ms; the indexer needs time to fetch and apply events",
+    );
   }
   if (parsed.data.KEEPER_ENABLED && !parsed.data.KEEPER_SECRET) {
     throw new Error("KEEPER_ENABLED=true requires KEEPER_SECRET to be set");
