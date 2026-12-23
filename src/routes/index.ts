@@ -8,6 +8,7 @@ import type { WebhookDispatcher } from "../lib/webhooks.ts";
 import { authRouter, type Sep10Auth } from "./auth.ts";
 import { mandatesRouter } from "./mandates.ts";
 import { rawEventsRouter } from "./events.ts";
+import { deadLettersRouter } from "./dead-letters.ts";
 import {
   defaultMerchantSummaryCache,
   merchantsRouter,
@@ -110,6 +111,7 @@ export function buildRoutes(
     next();
   });
   r.use(rawEventsRouter(db));
+  r.use(deadLettersRouter(db));
   r.use(plansRouter(db, tokens));
   r.use(protocolRouter(db));
   r.use(mandatesRouter(db, tokens));

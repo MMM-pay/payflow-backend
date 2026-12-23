@@ -37,6 +37,14 @@ const optionalSecret = z
     (value) => value === undefined || StrKey.isValidEd25519SecretSeed(value),
     "must be a valid Stellar secret seed",
   );
+const optionalAccount = z
+  .string()
+  .optional()
+  .transform((value) => (value === "" ? undefined : value))
+  .refine(
+    (value) => value === undefined || StrKey.isValidEd25519PublicKey(value),
+    "must be a valid Stellar account address",
+  );
 const postgresUrl = z.preprocess(
   (value) => (value === "" ? undefined : value),
   z
@@ -160,6 +168,15 @@ const schema = z.object({
   NETWORKS: z.string().default(""),
 
   KEEPER_SECRET: optionalSecret,
+  /**
+   * Dedicated account that pays keeper transaction fees (#449). When set,
+   * the keeper wraps each transaction in a fee-bump whose fee source is this
+   * account, so the signing keys need not hold the fee funds. The fee account
+   * must exist and authorize the signing key (the signing key signs both the
+   * inner transaction and the fee bump). Leave empty to keep the signing
+   * account paying its own fees.
+   */
+  KEEPER_FEE_ACCOUNT: optionalAccount,
   /**
    * Standby key for zero-downtime rotation. When set, the keeper falls back
    * to it if `KEEPER_SECRET` becomes unusable mid-pass, and accepts it as the

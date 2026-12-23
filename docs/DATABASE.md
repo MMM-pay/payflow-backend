@@ -17,7 +17,7 @@ does to it.
 
 | Kind | Tables | Source of truth | On `npm run rebuild:projections` |
 | --- | --- | --- | --- |
-| **Raw log** | `events`, `cursor` | The chain, via Soroban RPC | Kept; it is the input |
+| **Raw log** | `events`, `cursor`, `ledger_hashes` | The chain, via Soroban RPC | Kept; it is the input |
 | **Projection** | `plans`, `mandates`, `plan_active_subscribers`, `plan_subscriber_counts`, `charges`, `vault_events`, `fee_history`, `mandate_events`, `mandate_timeline`, `merchant_profiles`, `contract_upgrades` | Derived from `events` | Emptied and replayed from `events` |
 | **Operational** | `webhooks`, `webhook_deliveries`, `webhook_event_receipts`, `webhook_attempts`, `merchant_notification_preferences`, `charge_attempts`, `keeper_claims`, `audit_logs`, `past_due_mandates`, `subscriber_erasures` | Written by the API, keeper or webhook dispatcher | Kept |
 
@@ -85,6 +85,15 @@ them into a JavaScript `number`; use `BigInt`.
 
 ## Raw log
 
+### `dead_letter_events`
+
+Events whose projection threw an error. The indexer stores the original XDR
+payload, decoded event name (when known), the error message, `failed_at` and
+`attempts`, marks the underlying event projected and advances the cursor
+instead of retrying the same ledger forever. Keyed on `event_id`; operational,
+not part of the projection, so a reindex keeps it. Read through
+`GET /api/dead-letters` or `GET /health`'s `indexer.deadLetteredEvents`.
+
 ### `events`
 
 Every contract event the indexer has fetched, kept as the original XDR even
@@ -109,6 +118,14 @@ Indexed on `(ledger, event_id)` for replay order and
 ### `cursor`
 
 A single row (`id = 1`) holding `last_ledger`, the last ledger fully applied.
+
+### `ledger_hashes`
+
+Recent indexed ledger hashes used to detect a chain reorganisation (`ledger`
+primary key, `hash`). The indexer keeps the most recent tracking window (64
+ledgers by default); when a stored hash no longer matches the RPC's `getLedgers`
+or `getLatestLedger` hash, it drops raw events above the fork ledger, rebuilds
+the projection and re-indexes the new branch from the fork.
 The indexer resumes from here after a restart.
 
 ## Projections

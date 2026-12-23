@@ -164,7 +164,8 @@ The pattern throughout the API:
 
 ## Versioning
 
-The API roots are `/api/v1` and `/api/v2`. The unversioned `/api` alias is a
-permanent alias for `v1` and will not be removed until `v1` is retired under
-the deprecation policy in `API_CHANGELOG.md`. Breaking changes are made in a
-new version, never in-place.
+The API roots are `/api/v1` and `/api/v2`. The unversioned `/api` alias is
+deprecated in favour of `/api/v1` and answers with `Deprecation`, `Sunset` and
+`Link` headers; it keeps working until the sunset date under the deprecation
+policy in `API_CHANGELOG.md`. Breaking changes are made in a new version,
+never in-place.

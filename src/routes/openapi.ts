@@ -20,6 +20,8 @@
  * it to answer.
  */
 
+import { API_CHANGELOG_URL, deprecationForPath } from "../lib/deprecations.ts";
+
 /** A JSON schema, only as far as this document uses one. */
 export interface SchemaObject {
   type?: string | string[];
@@ -73,6 +75,8 @@ export interface OperationObject {
   summary: string;
   description?: string;
   operationId: string;
+  /** True for an operation deprecated under the API changelog's policy. */
+  deprecated?: boolean;
   parameters?: ParameterObject[];
   /** The security schemes the operation needs; empty means it is open. */
   security?: { [scheme: string]: string[] }[];
@@ -115,6 +119,37 @@ const API_V2 = "/api/v2";
 /** The unversioned root, an alias of `API_V1` for existing clients. */
 const API_ALIAS = "/api";
 
+/** Mark deprecated paths and document their standard response headers. */
+function markDeprecatedPaths(paths: Record<string, PathItemObject>): void {
+  for (const [path, item] of Object.entries(paths)) {
+    const notice = deprecationForPath(path);
+    if (!notice) continue;
+    for (const operation of Object.values(item)) {
+      if (!operation || typeof operation !== "object") continue;
+      operation.deprecated = true;
+      const note = `Deprecated: the unversioned /api alias is replaced by ${notice.replacement} (sunset ${notice.sunset}). Responses carry Deprecation, Sunset and Link headers.`;
+      operation.description = operation.description ? `${operation.description} ${note}` : note;
+      for (const response of Object.values(operation.responses)) {
+        response.headers = {
+          Deprecation: {
+            description: "Unix seconds of the release that announced the deprecation, as @<unix seconds> (RFC 9745).",
+            schema: { type: "string" },
+          },
+          Sunset: {
+            description: "HTTP date after which the deprecated route may be removed.",
+            schema: { type: "string" },
+          },
+          Link: {
+            description: "Link to API_CHANGELOG.md with rel=deprecation.",
+            schema: { type: "string" },
+          },
+          ...(response.headers ?? {}),
+        };
+      }
+    }
+  }
+}
+
 /**
  * The human-readable API reference, served at `/api/docs`.
  *
@@ -149,15 +184,6 @@ export const DOCS_INIT_SCRIPT = `import { init } from "/api/docs/redoc.standalon
 init("/api/openapi.json", {}, document.getElementById("redoc-container"));
 `;
 
-/**
- * The API changelog, which also carries the deprecation policy.
- *
- * It is linked from the document's `externalDocs` so a generated client keeps
- * a pointer to it: a caller can see what changed between the version it was
- * built against and the one it calls, and how long a deprecated field or
- * route keeps working.
- */
-const API_CHANGELOG_URL = "https://github.com/MMM-pay/payflow-backend/blob/main/API_CHANGELOG.md";
 
 /** How the document is mounted and what it may mention. */
 export interface OpenApiOptions {
@@ -176,6 +202,12 @@ const ADDRESS_DESCRIPTION =
 
 /** `$ref` to the shared amount schema. */
 const amount = (): SchemaObject => ({ $ref: "#/components/schemas/AmountString" });
+
+/** The deprecation policy and headers, for the info description. */
+const DEPRECATION_DESCRIPTION =
+  "Responses from a deprecated route carry `Deprecation: @<unix seconds>`, " +
+  "`Sunset: <HTTP date>` and `Link: <API_CHANGELOG.md>; rel=\"deprecation\"` headers, " +
+  "and the deprecated operations carry `deprecated: true` in this document.";
 
 /** A decimal string in the token's smallest unit. */
 const amountSchema = (): SchemaObject => ({
@@ -381,6 +413,27 @@ const unauthorizedProof = (): ResponseObject =>
 function apiPaths(root: string): Record<string, PathItemObject> {
   const p = (path: string): string => `${root}${path}`;
   return {
+    [p("/dead-letters")]: {
+      get: {
+        tags: ["service"],
+        summary: "Dead-lettered projection events",
+        description:
+          "Contract events whose projection threw an error, newest failure first. Each entry keeps the original XDR event and the error message so an operator can inspect and repair it. The indexer moves such an event to this table and advances the cursor instead of crashing the loop.",
+        operationId: `listDeadLetters${operationSuffix(root)}`,
+        parameters: [limitParameter(), cursorParameter()],
+        responses: {
+          "200": {
+            description: "The dead-lettered events.",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/DeadLetterPage" },
+              },
+            },
+          },
+          "400": invalidRequest(),
+        },
+      },
+    },
     [p("/plans")]: {
       get: {
         tags: ["plans"],
@@ -2615,6 +2668,11 @@ function componentSchemas(): Record<string, SchemaObject> {
               type: "integer",
               description: "Distinct subscribers with at least one active mandate on this plan.",
             },
+            committedMrr: {
+              ...amount(),
+              description:
+                "Committed monthly recurring revenue: active mandates on this plan normalised to a 30-day month (amount x 2592000 / period, summed).",
+            },
             open: { type: "boolean", description: "True while the plan accepts new subscribers (`active` is 1); false once it is closed." },
             ledger: { type: "integer" },
             merchantName: {
@@ -2623,9 +2681,49 @@ function componentSchemas(): Record<string, SchemaObject> {
                 "The merchant's self-declared display name (see `/merchants/{address}/profile`); not verified. Null when the merchant has not set a profile.",
             },
           },
-          required: ["id", "merchant", "name", "token", "amount", "period", "active", "activeSubscribers", "ledger"],
+          required: ["id", "merchant", "name", "token", "amount", "period", "active", "activeSubscribers", "committedMrr", "ledger"],
         },
       ],
+    },
+    DeadLetter: {
+      type: "object",
+      description: "One event whose projection failed, kept for inspection.",
+      properties: {
+        eventId: { type: "string", description: "Stable identity of the raw event." },
+        contract: { type: "string", description: "Contract that emitted the event." },
+        ledger: { type: "integer" },
+        txHash: { type: "string" },
+        index: { type: "string" },
+        name: { type: ["string", "null"], description: "Decoded event name when it decoded; null otherwise." },
+        topics: { type: "array", items: { type: "string" }, description: "Base64-encoded Soroban XDR topics." },
+        data: { type: "string", description: "Base64-encoded Soroban XDR data value." },
+        closeTime: { type: ["integer", "null"] },
+        error: { type: "string", description: "The projection error message." },
+        failedAt: { type: "integer", description: "Unix seconds when the failure was recorded." },
+        attempts: { type: "integer", description: "How many times the event has been dead-lettered." },
+      },
+      required: [
+        "eventId",
+        "contract",
+        "ledger",
+        "txHash",
+        "index",
+        "name",
+        "topics",
+        "data",
+        "closeTime",
+        "error",
+        "failedAt",
+        "attempts",
+      ],
+    },
+    DeadLetterPage: {
+      type: "object",
+      properties: {
+        deadLetters: { type: "array", items: { $ref: "#/components/schemas/DeadLetter" } },
+        nextCursor: { type: ["string", "null"], description: "Opaque cursor for the next page; null on the final page." },
+      },
+      required: ["deadLetters", "nextCursor"],
     },
     MerchantProfile: {
       type: "object",
@@ -2812,6 +2910,11 @@ function componentSchemas(): Record<string, SchemaObject> {
         totalMandates: { type: "integer" },
         cancellations: { type: "integer" },
         totalCollected: amount(),
+        committedMrr: {
+          ...amount(),
+          description:
+            "Committed monthly recurring revenue of this plan's active mandates, normalised to a 30-day month.",
+        },
         totalCharges: { type: "integer" },
         averageChargesPerMandate: { type: "number" },
         averageLtv: {
@@ -2831,6 +2934,7 @@ function componentSchemas(): Record<string, SchemaObject> {
         "totalMandates",
         "cancellations",
         "totalCollected",
+        "committedMrr",
         "totalCharges",
         "averageChargesPerMandate",
         "averageLtv",
@@ -3607,8 +3711,14 @@ function componentSchemas(): Record<string, SchemaObject> {
             mismatchedEvents: { type: "integer" },
             reconciliations: { type: "integer" },
             corrections: { type: "integer" },
+            deadLetteredEvents: {
+              type: "integer",
+              description: "Events whose projection threw and was dead-lettered since process start.",
+            },
             eventsLedger: { type: "integer" },
             eventsLag: { type: "integer" },
+            reorgs: { type: "integer" },
+            lastReorgLedger: { type: ["integer", "null"] },
           },
           required: ["cursor", "latestLedger", "lag", "paused"],
         },
@@ -3797,6 +3907,7 @@ export function buildOpenApiDocument(options: OpenApiOptions): OpenApiDocument {
     Object.assign(paths, apiPaths(`${API_V2}/${network}`));
     Object.assign(paths, apiPaths(`${API_ALIAS}/${network}`));
   }
+  markDeprecatedPaths(paths);
 
   return withExamples({
     openapi: "3.1.0",
@@ -3809,7 +3920,8 @@ export function buildOpenApiDocument(options: OpenApiOptions): OpenApiDocument {
         "Every amount is a decimal string in the token's smallest unit (stroops for XLM), never a JSON number, so no precision is lost. Every non-2xx response uses the same envelope, `{ \"error\": { \"code\", \"message\", \"requestId\" } }`, where `code` is stable per condition.\n\n" +
         "The versioned API serves `/api/v1/...` and `/api/v2/...` from shared handlers with version-specific response serializers; `/api/...` remains an alias of v1. The v2 response contract currently matches v1, while future breaking changes can be isolated to v2.\n\n" +
         "When the instance serves more than one network, the same paths are also reachable under `/api/v1/<network>/...`, `/api/v2/<network>/...` and `/api/<network>/...`.\n\n" +
-        "What changed in the API between releases, and how long a deprecated field or route keeps working before it is removed, is recorded in [API_CHANGELOG.md](API_CHANGELOG.md).",
+        "What changed in the API between releases, and how long a deprecated field or route keeps working before it is removed, is recorded in [API_CHANGELOG.md](API_CHANGELOG.md). " +
+        DEPRECATION_DESCRIPTION,
       license: { name: "Apache-2.0", identifier: "Apache-2.0" },
     },
     servers: [

@@ -50,8 +50,11 @@ route is never removed in the release that deprecates it.
   a client must treat an unknown value as unknown rather than as an error. A
   value that is removed follows the rules above.
 
-Nothing is deprecated today: there are no `Deprecation` or `Sunset` headers in
-any response, and no `deprecated: true` in the OpenAPI document.
+The unversioned `/api/...` alias is deprecated in favour of `/api/v1/...`
+(see the `Deprecated` section for the current notice). Responses from a
+deprecated route carry `Deprecation: @<unix seconds>`, `Sunset: <HTTP date>`
+and `Link: <API_CHANGELOG.md>; rel="deprecation"`, and deprecated operations
+carry `deprecated: true` in the OpenAPI document.
 
 ## Migrating from v1 to v2
 
@@ -72,6 +75,20 @@ release that ships them numbers them here.
 
 ### Added
 
+- `committedMrr` on every plan (`GET /api/plans`, `GET /api/plans/:id`, and
+  `GET /api/plans/:id/stats`) — committed monthly recurring revenue computed
+  from the plan's active mandates and normalised to a 30-day month, as a
+  decimal string in the token's smallest unit (#221).
+- `GET /api/dead-letters` — events whose projection threw, newest failure
+  first, with the original XDR payload, error, failure time and attempts. The
+  indexer moves such events to the `dead_letter_events` table and advances the
+  cursor instead of retrying the same ledger forever (#238). `/health` reports
+  `indexer.deadLetteredEvents`.
+- `Deprecation`, `Sunset` and `Link` response headers on endpoints slated for
+  removal, plus `deprecated: true` on their OpenAPI operations (#231).
+- `reorgs` and `lastReorgLedger` on `/health`'s `indexer` object — count of
+  detected ledger reorganisations and the last canonical ledger kept when the
+  projection was reconciled (#236).
 - `DELETE /api/subscribers/:address/data` (also under `/api/v1`, `/api/v2` and
   the network aliases) — GDPR right to erasure in the read-side projection.
   Requires a SEP-10 JWT whose subject equals `:address`. Soft-deletes the
@@ -208,6 +225,16 @@ release that ships them numbers them here.
   for one minute, so existing fields can trail the projection by that long
   (#484).
 
+
+### Deprecated
+
+- **The unversioned `/api/...` alias** is deprecated in favour of
+  `/api/v1/...` (#231). Announced 2026-12-22 (`Deprecation: @1797897600`), with
+  a `Sunset` date of 2027-06-22; it keeps working until then. Replace the
+  prefix: `/api/plans` becomes `/api/v1/plans`, and the same for network
+  aliases. Responses carry `Deprecation`, `Sunset` and
+  `Link: <https://github.com/MMM-pay/payflow-backend/blob/main/API_CHANGELOG.md>; rel="deprecation"`,
+  and the alias operations are `deprecated: true` in the OpenAPI document.
 
 ### Changed
 
