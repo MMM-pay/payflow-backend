@@ -1,6 +1,7 @@
 import { Router } from "express";
 import type { Storage } from "../lib/store/types.ts";
 import {
+  eraseSubscriberData,
   getSubscriberExport,
   getSubscriberSummary,
   listSubscriberChargesAfter,
@@ -263,6 +264,32 @@ export function subscribersRouter(db: Storage, auth?: Sep10Auth): Router {
       `attachment; filename="payflow-export-${address.value}.json"`,
     );
     res.json(body);
+  });
+
+  /**
+   * `DELETE /subscribers/:address/data`: right-to-erasure (#459). Soft-deletes
+   * the subscriber's rows in the read-side projection by stamping `erased_at`.
+   * Aggregate accounting rows stay so merchant revenue does not move; every
+   * subscriber-facing read excludes erased rows. Requires a valid SEP-10 JWT
+   * whose subject is the address in the path. Nothing is changed on chain.
+   */
+  r.delete("/subscribers/:address/data", queryOnly(), async (req, res) => {
+    const address = validate(req, res, "address", addressSchema, req.params.address);
+    if (!address.ok) return;
+
+    const session = sessionOf(req, res, auth);
+    if (!session.ok) return;
+    if (session.value === null) {
+      sendApiError(res, req, 401, "unauthorized", "A SEP-10 bearer token is required to erase subscriber data.");
+      return;
+    }
+    if (session.value !== address.value) {
+      sendApiError(res, req, 403, "forbidden", "You may only erase your own data.");
+      return;
+    }
+
+    res.setHeader("Cache-Control", "no-store");
+    res.json(await eraseSubscriberData(db, address.value));
   });
 
   return r;

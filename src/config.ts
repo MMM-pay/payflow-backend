@@ -112,6 +112,21 @@ const adminTokensSchema = z.array(
   }).strict(),
 ).max(100, "at most 100 admin tokens may be configured");
 
+const corsOriginsSchema = z
+  .string()
+  .default("")
+  .transform((value, ctx) => {
+    try {
+      return corsOrigins(value);
+    } catch (err) {
+      ctx.addIssue({
+        code: "custom",
+        message: err instanceof Error ? err.message : "invalid origin list",
+      });
+      return z.NEVER;
+    }
+  });
+
 const schema = z.object({
   STELLAR_NETWORK: z.string().default("testnet"),
   /** One or more RPC endpoints; the client fails over between them. */
@@ -123,6 +138,16 @@ const schema = z.object({
       z
         .array(z.string().refine(isHttpUrl, "must be an http(s) URL"))
         .min(1, "must list at least one URL"),
+    ),
+  SOROBAN_RPC_URLS: z
+    .string()
+    .optional()
+    .transform((value) => (value === undefined ? undefined : rpcUrls(value)))
+    .pipe(
+      z
+        .array(z.string().refine(isHttpUrl, "must be an http(s) URL"))
+        .min(1, "must list at least one URL")
+        .optional(),
     ),
   NETWORK_PASSPHRASE: z.string().default("Test SDF Network ; September 2015"),
 
@@ -320,6 +345,12 @@ const schema = z.object({
    */
   INDEXER_FETCH_CONCURRENCY: z.coerce.number().int().positive().max(16).default(4),
   /**
+   * How many ledger projection workers may run in parallel. Projection writes
+   * remain ordered by ledger; this setting only controls concurrent RPC fetch
+   * windows used to reduce catch-up time.
+   */
+  INDEXER_CONCURRENCY: z.coerce.number().int().positive().max(8).default(1),
+  /**
    * How many ledgers the indexer advances between two `indexer progress`
    * log lines. A catch-up over a long range is otherwise silent between
    * passes that apply no events; this gives operators a steady heartbeat of
@@ -377,24 +408,15 @@ const schema = z.object({
   DATABASE_STATEMENT_TIMEOUT_MS: z.coerce.number().int().positive().default(30_000),
   DATABASE_PATH: z.string().default("./payflow.db"),
   /**
-   * Comma-separated exact origins a browser may call the API from. Empty
-   * (the default) allows none; `*` allows every origin. Validated at startup
-   * so a typo fails the boot instead of silently matching no request.
+   * Comma-separated exact origins a browser may call the API from (#466).
+   * Empty (the default) allows only same-origin requests; `*` allows every
+   * origin. Validated at startup so a typo fails the boot instead of silently
+   * matching no request. `CORS_ORIGIN` is accepted as a backward-compatible
+   * alias.
    */
-  CORS_ORIGIN: z
-    .string()
-    .default("")
-    .transform((value, ctx) => {
-      try {
-        return corsOrigins(value);
-      } catch (err) {
-        ctx.addIssue({
-          code: "custom",
-          message: err instanceof Error ? err.message : "invalid origin list",
-        });
-        return z.NEVER;
-      }
-    }),
+  CORS_ORIGINS: corsOriginsSchema,
+  /** Backward-compatible alias of `CORS_ORIGINS`. */
+  CORS_ORIGIN: corsOriginsSchema,
   /** Read only to pick the `REQUIRE_HTTPS` default. */
   NODE_ENV: z.string().default("development"),
   /**
@@ -535,6 +557,8 @@ export interface NetworkConfig {
   allowGaps?: boolean | undefined;
   /** Ledgers between two `indexer progress` log lines; 0 turns them off. */
   progressLedgers?: number | undefined;
+  /** Maximum number of concurrent ledger projection workers. */
+  indexerConcurrency?: number | undefined;
   /** Ledgers one indexing batch reads and applies at a time (#241). */
   batchSize?: number | undefined;
   /** How often the indexer loop runs a pass, in milliseconds (#241). */
@@ -598,7 +622,11 @@ export function keeperBackoffProblem(
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
-  const parsed = schema.safeParse(env);
+  const parsed = schema.safeParse(
+    env.SOROBAN_RPC_URLS === undefined
+      ? env
+      : { ...env, SOROBAN_RPC_URL: env.SOROBAN_RPC_URLS },
+  );
   if (!parsed.success) {
     const issues = parsed.error.issues
       .map((i) => `  ${i.path.join(".")}: ${i.message}`)
@@ -627,8 +655,21 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   ) {
     throw new Error("SEP10_SIGNING_KEY requires SEP10_JWT_SECRET and SEP10_HOME_DOMAIN to be set");
   }
+  const emptyOrigins = (value: "*" | string[]): boolean => value !== "*" && value.length === 0;
+  const primary = parsed.data.CORS_ORIGINS;
+  const legacy = parsed.data.CORS_ORIGIN;
+  if (
+    !emptyOrigins(primary) &&
+    !emptyOrigins(legacy) &&
+    JSON.stringify(primary) !== JSON.stringify(legacy)
+  ) {
+    throw new Error("Set CORS_ORIGINS or CORS_ORIGIN, not both with different values");
+  }
+  const cors = emptyOrigins(primary) ? legacy : primary;
   return {
     ...parsed.data,
+    CORS_ORIGINS: cors,
+    CORS_ORIGIN: cors,
     REQUIRE_HTTPS: parsed.data.REQUIRE_HTTPS ?? parsed.data.NODE_ENV === "production",
   };
 }
@@ -674,6 +715,7 @@ export function networkConfigs(config: Config, env: NodeJS.ProcessEnv = process.
     archiveUrl: config.ARCHIVE_URL,
     allowGaps: config.ALLOW_GAPS,
     progressLedgers: config.INDEXER_PROGRESS_LEDGERS,
+    indexerConcurrency: config.INDEXER_CONCURRENCY,
     // A network may pace its own passes; otherwise it follows the defaults.
     batchSize: network.batchSize ?? config.INDEXER_BATCH_SIZE,
     indexerIntervalMs: network.indexerIntervalMs ?? config.INDEXER_INTERVAL_MS,

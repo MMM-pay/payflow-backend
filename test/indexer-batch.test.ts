@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { nativeToScVal, rpc } from "@stellar/stellar-sdk";
 import { openDatabase, writeCursor } from "../src/lib/db.ts";
 import { Indexer, type IndexerRpc } from "../src/indexer.ts";
@@ -180,6 +183,107 @@ describe("configurable batch size (#241)", () => {
   });
 });
 
+describe("durable indexer checkpoint and restart (#235)", () => {
+  test("a new indexer resumes from the saved checkpoint after reopening the database", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "payflow-indexer-checkpoint-"));
+    const path = join(directory, "indexer.db");
+    const chain: FakeChain = {
+      latest: 1_500,
+      oldest: 1,
+      events: [rawEvent(1_100, 1)],
+      calls: [],
+    };
+
+    try {
+      const firstDb = openDatabase(path);
+      try {
+        const firstIndexer = new Indexer(
+          firstDb,
+          fakeRpc(chain),
+          net({ startLedger: 1_000, batchSize: 500 }),
+        );
+        await firstIndexer.ready;
+        const first = await firstIndexer.tick();
+        assert.equal(first.cursor, 1_500);
+        assert.equal(cursorOf(firstDb), 1_500);
+      } finally {
+        firstDb.close();
+      }
+
+      chain.latest = 2_000;
+      chain.events.push(rawEvent(1_600, 2));
+      chain.calls.length = 0;
+      const resumedDb = openDatabase(path);
+      try {
+        const resumedIndexer = new Indexer(
+          resumedDb,
+          fakeRpc(chain),
+          net({ startLedger: 1_000, batchSize: 500 }),
+        );
+        await resumedIndexer.ready;
+        const resumed = await resumedIndexer.tick();
+
+        assert.equal(chain.calls[0]?.startLedger, 1_500, "restart begins at the saved next ledger");
+        assert.equal(resumed.cursor, 2_000);
+        assert.equal(cursorOf(resumedDb), 2_000);
+        assert.deepEqual(planRows(resumedDb), [1, 2]);
+        assert.equal(count(resumedDb, "events"), 2, "the prior event is not fetched or duplicated");
+      } finally {
+        resumedDb.close();
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  test("a failed first fetch preserves the initial start and detects a later RPC gap", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "payflow-indexer-checkpoint-failure-"));
+    const path = join(directory, "indexer.db");
+    const chain: FakeChain = { latest: 200, oldest: 100, events: [], calls: [] };
+    const baseRpc = fakeRpc(chain);
+    let failEvents = true;
+    const flakyRpc: IndexerRpc = {
+      ...baseRpc,
+      async getEvents(request) {
+        if (failEvents) throw new Error("temporary RPC outage");
+        return baseRpc.getEvents(request);
+      },
+    };
+
+    try {
+      const firstDb = openDatabase(path);
+      try {
+        const firstIndexer = new Indexer(firstDb, flakyRpc, net({ startLedger: 0 }));
+        await firstIndexer.ready;
+        await assert.rejects(firstIndexer.tick(), /temporary RPC outage/);
+        assert.equal(cursorOf(firstDb), 100, "the initial RPC start is checkpointed before fetching");
+      } finally {
+        firstDb.close();
+      }
+
+      chain.oldest = 150;
+      chain.latest = 250;
+      failEvents = false;
+      chain.calls.length = 0;
+      const resumedDb = openDatabase(path);
+      try {
+        const resumedIndexer = new Indexer(resumedDb, flakyRpc, net({ startLedger: 0 }));
+        await resumedIndexer.ready;
+        await assert.rejects(
+          resumedIndexer.tick(),
+          /will not advance indexer cursor past missing ledgers \[100, 150\)/,
+        );
+        assert.equal(cursorOf(resumedDb), 100, "the cursor never skips the unindexed range");
+        assert.equal(chain.calls.length, 0, "the later RPC range is not fetched across the gap");
+      } finally {
+        resumedDb.close();
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("per-ledger batched writes (#247)", () => {
   test("one transaction commits a whole batch, cursor included", async () => {
     const db = openDatabase(":memory:");
@@ -199,8 +303,8 @@ describe("per-ledger batched writes (#247)", () => {
     assert.equal(cursorOf(db), 2_000);
     assert.equal(
       spy.statements.filter((sql) => sql.startsWith("INSERT INTO cursor")).length,
-      1,
-      "the cursor is written once per batch",
+      2,
+      "the initial checkpoint and completed batch are both persisted",
     );
   });
 
@@ -248,7 +352,7 @@ describe("per-ledger batched writes (#247)", () => {
       0,
       "staged events remain pending",
     );
-    assert.equal(cursorOf(db), 0, "the cursor did not advance");
+    assert.equal(cursorOf(db), 1_000, "the start checkpoint remains for the failed batch");
   });
 
   test("a replayed batch does not duplicate retained events", async () => {

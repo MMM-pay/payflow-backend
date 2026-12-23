@@ -739,7 +739,7 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         description:
           "Every attempt the keeper made to charge this mandate in the last 90 days, newest first: when, how it ended, the error code, the transaction hash and the backoff that followed. `skipped` means the vault could not cover the charge, so nothing was submitted.",
         operationId: `listChargeAttempts${operationSuffix(root)}`,
-        parameters: [idParameter(), limitParameter()],
+        parameters: [idParameter(), limitParameter(), cursorParameter()],
         responses: {
           "200": {
             description: "The attempts.",
@@ -749,8 +749,12 @@ function apiPaths(root: string): Record<string, PathItemObject> {
                   type: "object",
                   properties: {
                     attempts: { type: "array", items: { $ref: "#/components/schemas/ChargeAttempt" } },
+                    nextCursor: {
+                      type: ["string", "null"],
+                      description: "Opaque cursor to fetch the next page; null when this is the final page.",
+                    },
                   },
-                  required: ["attempts"],
+                  required: ["attempts", "nextCursor"],
                 },
               },
             },
@@ -1092,7 +1096,7 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         description:
           "Active mandates whose next charge has come due. `funded` says whether the last known vault balance covers the charge, so a caller can tell a mandate that is merely due from one the keeper would skip.",
         operationId: `listDueMandates${operationSuffix(root)}`,
-        parameters: [limitParameter()],
+        parameters: [limitParameter(), cursorParameter()],
         responses: {
           "200": {
             description: "The due mandates.",
@@ -1103,8 +1107,12 @@ function apiPaths(root: string): Record<string, PathItemObject> {
                   properties: {
                     now: { type: "integer", description: "The instant the list was built, in unix seconds." },
                     due: { type: "array", items: { $ref: "#/components/schemas/DueMandate" } },
+                    nextCursor: {
+                      type: ["string", "null"],
+                      description: "Opaque cursor to fetch the next page; null when this is the final page.",
+                    },
                   },
-                  required: ["now", "due"],
+                  required: ["now", "due", "nextCursor"],
                 },
               },
             },
@@ -1260,7 +1268,7 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         summary: "A merchant's subscribers",
         description: "The merchant's distinct subscribers, grouped by lifetime value.",
         operationId: `listMerchantSubscribers${operationSuffix(root)}`,
-        parameters: [addressParameter(), limitParameter()],
+        parameters: [addressParameter(), limitParameter(), cursorParameter()],
         responses: {
           "200": {
             description: "The subscribers.",
@@ -1279,9 +1287,20 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         tags: ["merchants"],
         summary: "A merchant's churn",
         description:
-          "How the mandate base moved over time: mandates started, cancelled by the subscriber, ended by the merchant and completed, plus the net, per calendar bucket.",
+          "How the mandate base moved over time: mandates started, cancelled by the subscriber, ended by the merchant and completed, plus the net, per calendar bucket. Also reports the subscriber cancellations in the trailing `days` window divided by mandates active at the start of that window (zero when none were active).",
         operationId: `getMerchantChurn${operationSuffix(root)}`,
-        parameters: [addressParameter(), bucketParameter(), limitParameter()],
+        parameters: [
+          addressParameter(),
+          bucketParameter(),
+          limitParameter(),
+          {
+            name: "days",
+            in: "query",
+            required: false,
+            description: "Trailing churn-rate window in days (default 30; maximum 3,650).",
+            schema: { type: "integer", minimum: 1, maximum: 3_650 },
+          },
+        ],
         responses: {
           "200": {
             description: "The churn report.",
@@ -1346,6 +1365,26 @@ function apiPaths(root: string): Record<string, PathItemObject> {
             },
           },
           "400": invalidRequest(),
+        },
+      },
+    },
+    [p("/merchants/{address}/revenue/tokens")]: {
+      get: {
+        tags: ["merchants"],
+        summary: "A merchant's revenue broken down by token",
+        description:
+          "Revenue split per settlement token for merchants running multi-token catalogues. Returns the total collected amount and MRR broken down by token, drawn from settled charges and active mandates.",
+        operationId: `getMerchantTokenRevenue${operationSuffix(root)}`,
+        parameters: [addressParameter()],
+        responses: {
+          "200": {
+            description: "The revenue breakdown by token.",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/TokenRevenue" },
+              },
+            },
+          },
         },
       },
     },
@@ -1520,6 +1559,28 @@ function apiPaths(root: string): Record<string, PathItemObject> {
               "The subscriber's full data export. The response carries `Content-Disposition: attachment; filename=\"payflow-export-{address}.json\"` so it saves directly in a browser.",
             content: {
               "application/json": { schema: { $ref: "#/components/schemas/SubscriberExport" } },
+            },
+          },
+          "400": invalidRequest(),
+          "401": { description: "No valid SEP-10 bearer token supplied." },
+          "403": { description: "The token's subject does not match the requested address." },
+        },
+      },
+    },
+    [p("/subscribers/{address}/data")]: {
+      delete: {
+        tags: ["subscribers"],
+        summary: "Erase a subscriber's personal data from the projection",
+        description:
+          "Right-to-erasure (#459). Soft-deletes the subscriber's rows in the read-side projection by stamping `erased_at`, so subscriber-facing read routes no longer expose them. Aggregate totals and counts used by merchant revenue, plan statistics and protocol statistics are retained, and nothing is changed on chain. Requires a valid SEP-10 JWT whose subject matches the `:address` path parameter. A repeat call is idempotent and keeps the original timestamp.",
+        operationId: `eraseSubscriberData${operationSuffix(root)}`,
+        parameters: [addressParameter()],
+        security: [{ bearerAuth: [] }],
+        responses: {
+          "200": {
+            description: "The erasure result, with the timestamp and soft-deleted row counts.",
+            content: {
+              "application/json": { schema: { $ref: "#/components/schemas/SubscriberErasure" } },
             },
           },
           "400": invalidRequest(),
@@ -2897,8 +2958,12 @@ function componentSchemas(): Record<string, SchemaObject> {
           type: "array",
           items: { $ref: "#/components/schemas/MerchantSubscriber" },
         },
+        nextCursor: {
+          type: ["string", "null"],
+          description: "Opaque cursor to fetch the next page; null when this is the final page.",
+        },
       },
-      required: ["merchant", "subscribers"],
+      required: ["merchant", "subscribers", "nextCursor"],
     },
     ChurnBucket: {
       type: "object",
@@ -2929,10 +2994,22 @@ function componentSchemas(): Record<string, SchemaObject> {
       properties: {
         merchant: { type: "string", description: ADDRESS_DESCRIPTION },
         bucket: { type: "string", enum: ["day", "week", "month"] },
+        rate: {
+          type: "object",
+          description:
+            "Subscriber cancellations in the trailing window divided by mandates active at its start; zero when no mandates were active.",
+          properties: {
+            days: { type: "integer", minimum: 1, maximum: 3_650 },
+            cancelled: { type: "integer", description: "Subscriber cancellations in the trailing window." },
+            active: { type: "integer", description: "Mandates active at the start of the trailing window." },
+            value: { type: "number", minimum: 0, description: "Cancelled ÷ active." },
+          },
+          required: ["days", "cancelled", "active", "value"],
+        },
         buckets: { type: "array", items: { $ref: "#/components/schemas/ChurnBucket" } },
         totals: { $ref: "#/components/schemas/ChurnTotals" },
       },
-      required: ["merchant", "bucket", "buckets", "totals"],
+      required: ["merchant", "bucket", "rate", "buckets", "totals"],
     },
     Cohort: {
       type: "object",
@@ -3032,6 +3109,43 @@ function componentSchemas(): Record<string, SchemaObject> {
         totalPaid: amount(),
       },
       required: ["subscriber", "exportedAt", "mandates", "charges", "chargeAttempts", "totalPaid"],
+    },
+    SubscriberErasure: {
+      type: "object",
+      description: "Result of erasing a subscriber's data from the read-side projection (GDPR right-to-erasure).",
+      properties: {
+        subscriber: { type: "string", description: ADDRESS_DESCRIPTION },
+        erasedAt: { type: "string", format: "date-time", description: "When the erasure was recorded, ISO 8601 UTC. Repeat calls keep the original timestamp." },
+        erased: {
+          type: "object",
+          description: "Rows soft-deleted by this call; zero on a repeat call.",
+          properties: {
+            mandates: { type: "integer", description: "Mandate rows marked with erased_at." },
+            charges: { type: "integer", description: "Charge rows marked with erased_at." },
+            vaultEvents: { type: "integer", description: "Vault event rows marked with erased_at." },
+            chargeAttempts: { type: "integer", description: "Keeper charge attempt rows marked with erased_at." },
+            planActiveSubscribers: { type: "integer", description: "Plan active-subscriber membership rows marked with erased_at." },
+            mandateEvents: { type: "integer", description: "Churn log rows marked with erased_at." },
+            mandateTimeline: { type: "integer", description: "Timeline rows marked with erased_at." },
+          },
+          required: [
+            "mandates",
+            "charges",
+            "vaultEvents",
+            "chargeAttempts",
+            "planActiveSubscribers",
+            "mandateEvents",
+            "mandateTimeline",
+          ],
+        },
+        alreadyErased: { type: "boolean", description: "True when the subscriber had already been erased before this call." },
+        retained: {
+          type: "array",
+          items: { type: "string" },
+          description: "What was deliberately kept for accounting.",
+        },
+      },
+      required: ["subscriber", "erasedAt", "erased", "alreadyErased", "retained"],
     },
     UpcomingCharge: {
       type: "object",

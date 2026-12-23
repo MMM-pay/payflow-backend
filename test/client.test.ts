@@ -183,9 +183,12 @@ describe("typed api client", () => {
   });
 
   test("fetches the merchant churn report", async () => {
-    const churn = await client.merchantChurn(MERCHANT, { bucket: "month" });
+    const churn = await client.merchantChurn(MERCHANT, { bucket: "month", days: 7 });
     assert.equal(churn.merchant, MERCHANT);
     assert.equal(churn.bucket, "month");
+    assert.equal(churn.rate.days, 7);
+    assert.equal(churn.rate.active, 1);
+    assert.equal(churn.rate.value, 0);
     assert.equal(churn.buckets.length, 1);
     assert.equal(churn.buckets[0]?.started, 1);
     assert.equal(churn.totals.started, 1);

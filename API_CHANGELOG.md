@@ -72,6 +72,16 @@ release that ships them numbers them here.
 
 ### Added
 
+- `DELETE /api/subscribers/:address/data` (also under `/api/v1`, `/api/v2` and
+  the network aliases) — GDPR right to erasure in the read-side projection.
+  Requires a SEP-10 JWT whose subject equals `:address`. Soft-deletes the
+  subscriber's rows with an `erased_at` timestamp, excludes them from
+  subscriber-facing reads, and keeps aggregate totals for merchant revenue.
+  Repeat calls are idempotent and keep the original timestamp (#459).
+- `rate` on `GET /api/merchants/:address/churn` — subscriber cancellations
+  divided by mandates active at the start of the selected trailing window.
+  `?days=` selects 1–3,650 days (default 30); a zero active base reports a
+  rate of zero.
 - `POST /api/mandates/batch` — look up up to 50 mandates in one request. The
   body is `{ "ids": ["1", "2"] }`; the response is `{ "mandates": { "1": {...} },
   "errors": { "999": { "code": "mandate_not_found", "message": "..." } } }`.

@@ -544,6 +544,19 @@ export class Indexer {
   }
 
   /**
+   * Persist the next ledger to fetch. The initial checkpoint is written
+   * before the first RPC window, and later checkpoints commit with their
+   * projected window.
+   */
+  private async checkpoint(nextLedger: number, storage: Storage = this.db): Promise<void> {
+    await storage.run(
+      `INSERT INTO cursor (id, last_ledger) VALUES (1, ?)
+       ON CONFLICT(id) DO UPDATE SET last_ledger = excluded.last_ledger`,
+      [nextLedger],
+    );
+  }
+
+  /**
    * Re-apply every contract event in [start, end) from the full-history
    * archive, then advance the cursor to `end`. Writes are idempotent, so a
    * backfill interrupted mid-range is replayed from the saved cursor on the
@@ -576,11 +589,7 @@ export class Indexer {
     }
     // Only advance after the whole gap is applied, so a retry replays it
     // safely: every apply path is idempotent.
-    await this.db.run(
-      `INSERT INTO cursor (id, last_ledger) VALUES (1, ?)
-       ON CONFLICT(id) DO UPDATE SET last_ledger = excluded.last_ledger`,
-      [end],
-    );
+    await this.checkpoint(end);
     this.status.cursor = end;
     return applied;
   }
@@ -687,9 +696,14 @@ export class Indexer {
       "SELECT last_ledger FROM cursor WHERE id = 1",
     );
     const start = await this.firstLedger(savedCursor?.last_ledger ?? 0);
+    // Record the chosen starting point before fetching. If the first RPC
+    // request fails and the node's retention window moves before the retry,
+    // firstLedger can now detect the gap instead of silently choosing a newer
+    // oldest ledger.
+    if (start > 0 && savedCursor?.last_ledger !== start) await this.checkpoint(start);
 
     this.status.latest = latest;
-    if (start > latest) {
+    if (start >= latest) {
       this.status.cursor = start;
       this.updateFreshness(latestCloseTime, null, start, latest);
       await this.refreshEventsLedger();
@@ -700,23 +714,28 @@ export class Indexer {
     // endLedger is exclusive. Including `latest` would read a ledger that is
     // still being ingested and could miss part of it.
     const batchSize = this.batchSize;
-    const end = Math.min(start + batchSize, latest);
-    if (end <= start) {
-      this.status.cursor = start;
-      this.updateFreshness(latestCloseTime, null, start, latest);
-      await this.refreshEventsLedger();
-      await this.publishMetrics(0);
-      return { applied: 0, mismatched: 0, cursor: start, latest };
-    }
 
     const filters: rpc.Api.EventFilter[] = [
       { type: "contract", contractIds: this.contractIds() },
     ];
-    const concurrencySetting =
-      "INDEXER_FETCH_CONCURRENCY" in this.config
-        ? this.config.INDEXER_FETCH_CONCURRENCY
-        : undefined;
-    const concurrency = Math.max(1, concurrencySetting ?? 1);
+    let concurrencySetting: number | undefined;
+    if (
+      "INDEXER_CONCURRENCY" in this.config &&
+      typeof this.config.INDEXER_CONCURRENCY === "number"
+    ) {
+      concurrencySetting = this.config.INDEXER_CONCURRENCY;
+    } else if (
+      "indexerConcurrency" in this.config &&
+      typeof this.config.indexerConcurrency === "number"
+    ) {
+      concurrencySetting = this.config.indexerConcurrency;
+    } else if (
+      "INDEXER_FETCH_CONCURRENCY" in this.config &&
+      typeof this.config.INDEXER_FETCH_CONCURRENCY === "number"
+    ) {
+      concurrencySetting = this.config.INDEXER_FETCH_CONCURRENCY;
+    }
+    const concurrency = Math.max(1, Math.min(8, concurrencySetting ?? 1));
     const windows: Array<{ start: number; end: number }> = [];
     for (let s = start; s < latest && windows.length < concurrency; s += batchSize) {
       windows.push({ start: s, end: Math.min(s + batchSize, latest) });
@@ -764,11 +783,7 @@ export class Indexer {
           await this.markProjected([...pendingEvents], storage);
         }
 
-        await storage.run(
-          `INSERT INTO cursor (id, last_ledger) VALUES (1, ?)
-           ON CONFLICT(id) DO UPDATE SET last_ledger = excluded.last_ledger`,
-          [nextCursor],
-        );
+        await this.checkpoint(nextCursor, storage);
         return { applied: wApplied, mismatched: wMismatched, lastSeenCloseTime: wLastSeenCloseTime, notifications };
       });
 
@@ -1272,9 +1287,13 @@ export class Indexer {
       details.fee = big(e.data.fee);
       details.chargesMade = String(e.data.charges_made);
     }
+    const erased = await storage.get<{ erased_at: number | null }>(
+      "SELECT erased_at FROM mandates WHERE id = ?",
+      [mandateId],
+    );
     await storage.run(
-      "INSERT OR IGNORE INTO mandate_timeline (mandate_id, tx_hash, kind, ledger, at, details) VALUES (?, ?, ?, ?, ?, ?)",
-      [mandateId, e.txHash, e.name, e.ledger, e.closeTime ?? null, JSON.stringify(details)],
+      "INSERT OR IGNORE INTO mandate_timeline (mandate_id, tx_hash, kind, ledger, at, details, erased_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      [mandateId, e.txHash, e.name, e.ledger, e.closeTime ?? null, JSON.stringify(details), erased?.erased_at ?? null],
     );
   }
 
@@ -1296,9 +1315,19 @@ export class Indexer {
     );
   }
 
+  /** The erasure timestamp recorded for a subscriber, or null if none. */
+  private async erasedAtOf(storage: Storage, subscriber: string): Promise<number | null> {
+    const row = await storage.get<{ erased_at: number }>(
+      "SELECT erased_at FROM subscriber_erasures WHERE subscriber = ?",
+      [subscriber],
+    );
+    return row?.erased_at ?? null;
+  }
+
   private async onSubscribed(e: SubscribedEvent, storage: Storage): Promise<void> {
     const [mandateId, subscriber, merchant] = e.topics;
     const id = num(mandateId);
+    const erasedAt = await this.erasedAtOf(storage, str(subscriber));
     const previous = await storage.get<ActivePlanSubscriber>(
       "SELECT plan_id, subscriber, status FROM mandates WHERE id = ?",
       [id],
@@ -1334,6 +1363,12 @@ export class Indexer {
     );
     if (!row) return;
     await updateActivePlanSubscriber(storage, previous, row);
+    if (erasedAt !== null) {
+      await storage.run(
+        "UPDATE mandates SET erased_at = ? WHERE id = ? AND erased_at IS NULL",
+        [erasedAt, id],
+      );
+    }
     // A `subscribed` event that arrives after its mandate's later events must
     // not reset the projection to its opening state: the charge rows and the
     // lifecycle timeline already hold what happened on chain. Both helpers
@@ -1416,6 +1451,7 @@ export class Indexer {
   private async onCharged(e: ChargedEvent, storage: Storage): Promise<void> {
     const [mandateId, subscriber, merchant] = e.topics;
     const id = num(mandateId);
+    const erasedAt = await this.erasedAtOf(storage, str(subscriber));
     await this.merchantCache.invalidate(str(merchant));
 
     await storage.run(
@@ -1456,6 +1492,16 @@ export class Indexer {
         num(e.data.charges_made),
       ],
     );
+    if (erasedAt !== null) {
+      await storage.run(
+        "UPDATE charges SET erased_at = ?, deleted_at = ? WHERE tx_hash = ? AND mandate_id = ? AND erased_at IS NULL",
+        [erasedAt, erasedAt, e.txHash, id],
+      );
+      await storage.run(
+        "UPDATE mandates SET erased_at = ? WHERE id = ? AND erased_at IS NULL",
+        [erasedAt, id],
+      );
+    }
   }
 
   /** `endedBy` records which side cancelled; completion leaves it null. */
@@ -1511,9 +1557,13 @@ export class Indexer {
     const at = e.closeTime;
     if (at === undefined || at === null) return;
     const [mandateId] = e.topics;
+    const erased = await storage.get<{ erased_at: number | null }>(
+      "SELECT erased_at FROM mandates WHERE id = ?",
+      [num(mandateId)],
+    );
     await storage.run(
-      `INSERT OR IGNORE INTO mandate_events (mandate_id, slot, merchant, kind, at, ledger)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+      `INSERT OR IGNORE INTO mandate_events (mandate_id, slot, merchant, kind, at, ledger, erased_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
       [
         num(mandateId),
         kind === "started" ? "start" : "departure",
@@ -1521,6 +1571,7 @@ export class Indexer {
         kind,
         at,
         e.ledger,
+        erased?.erased_at ?? null,
       ],
     );
   }
@@ -1549,6 +1600,8 @@ export class Indexer {
 
   private async onVaultEvent(e: DepositEvent | WithdrawEvent | DebitEvent, storage: Storage): Promise<void> {
     const [user, token, counterparty] = e.topics;
+    const subscriber = str(user);
+    const erasedAt = await this.erasedAtOf(storage, subscriber);
     await storage.run(
       `INSERT INTO vault_events
            (tx_hash, kind, "user", token, counterparty, amount, balance, ledger)
@@ -1557,7 +1610,7 @@ export class Indexer {
       [
         e.txHash,
         e.name,
-        str(user),
+        subscriber,
         str(token),
         counterparty === undefined ? null : str(counterparty),
         big(e.data.amount),
@@ -1565,6 +1618,13 @@ export class Indexer {
         e.ledger,
       ],
     );
+    if (erasedAt !== null) {
+      await storage.run(
+        `UPDATE vault_events SET erased_at = ?
+          WHERE tx_hash = ? AND kind = ? AND "user" = ? AND amount = ? AND erased_at IS NULL`,
+        [erasedAt, e.txHash, e.name, subscriber, big(e.data.amount)],
+      );
+    }
   }
 
   private async onFeeChanged(e: FeeChangedEvent, storage: Storage): Promise<void> {

@@ -6,19 +6,28 @@ import {
   getMandatesByIds,
   isFunded,
   lastKnownBalances,
-  listChargeAttempts,
-  listDueMandates,
   listMandateChargePage,
   listMandateTimeline,
   listMandates,
   planTokensByIds,
 } from "../lib/queries.ts";
+import { listChargeAttemptsPage, listDueMandatesPage } from "../lib/pagination.ts";
 import type { TokenMetadataService } from "../lib/tokens.ts";
-import { encodeChargeCursor, limitOf, nextCursorOf, tokenFields, withPagination } from "./helpers.ts";
+import {
+  decodeSortCursor,
+  encodeChargeCursor,
+  encodeCursor,
+  encodeSortCursor,
+  limitOf,
+  nextCursorOf,
+  tokenFields,
+  withPagination,
+} from "./helpers.ts";
 import { sendApiError } from "./errors.ts";
 import {
   addressSchema,
   chargeCursorSchema,
+  cursorSchema,
   dateBoundSchema,
   idSchema,
   limitSchema,
@@ -53,6 +62,18 @@ const batchIdSchema = z
     (value) => Number.isSafeInteger(value) && value > 0,
     "must be a positive integer",
   );
+
+const INVALID_CURSOR = "must be a cursor returned by the API";
+
+/** Cursor for the due list: the last row's (next_charge, id). */
+const dueCursorSchema = z.string().transform((value, ctx) => {
+  const d = decodeSortCursor(value);
+  if (!d || !Number.isSafeInteger(d.next_charge) || !Number.isSafeInteger(d.id)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: INVALID_CURSOR });
+    return z.NEVER;
+  }
+  return { next_charge: d.next_charge as number, id: d.id as number };
+});
 
 /**
  * Parse `?ids=1,2,3`. Returns null when any token is not a positive integer
@@ -329,19 +350,29 @@ export function mandatesRouter(db: Storage, tokens: TokenMetadataService): Route
    * ended, the error code and transaction hash, and the backoff that
    * followed. Answers "why wasn't I charged?" for 90 days back.
    */
-  r.get("/mandates/:id/attempts", queryOnly("limit"), async (req, res) => {
+  r.get("/mandates/:id/attempts", queryOnly("limit", "cursor"), async (req, res) => {
     const id = validate(req, res, "id", idSchema, req.params.id);
     if (!id.ok) return;
     const limit = validate(req, res, "limit", limitSchema.optional(), present(req.query.limit));
     if (!limit.ok) return;
+    const cursor = validate(
+      req,
+      res,
+      "cursor",
+      cursorSchema.optional(),
+      present(req.query.cursor),
+    );
+    if (!cursor.ok) return;
 
     if (!(await getMandateById(db, id.value))) {
       sendApiError(res, req, 404, "mandate_not_found");
       return;
     }
 
+    const page = await listChargeAttemptsPage(db, id.value, limitOf(limit.value), cursor.value);
     const body: ChargeAttemptPage = {
-      attempts: await listChargeAttempts(db, id.value, limitOf(limit.value)),
+      attempts: page.rows,
+      nextCursor: page.nextCursorId === null ? null : encodeCursor(page.nextCursorId),
     };
     res.json(body);
   });
@@ -355,12 +386,21 @@ export function mandatesRouter(db: Storage, tokens: TokenMetadataService): Route
    * settles — but it is enough to tell a mandate that is merely due from one
    * that is waiting for a top-up.
    */
-  r.get("/due", queryOnly("limit"), async (req, res) => {
+  r.get("/due", queryOnly("limit", "cursor"), async (req, res) => {
     const limit = validate(req, res, "limit", limitSchema.optional(), present(req.query.limit));
     if (!limit.ok) return;
+    const cursor = validate(
+      req,
+      res,
+      "cursor",
+      dueCursorSchema.optional(),
+      present(req.query.cursor),
+    );
+    if (!cursor.ok) return;
 
     const now = Math.floor(Date.now() / 1000);
-    const rows = await listDueMandates(db, now, limitOf(limit.value));
+    const page = await listDueMandatesPage(db, now, limitOf(limit.value), cursor.value);
+    const rows = page.rows;
     // The vault balance is per (subscriber, token), and a mandate inherits its
     // plan's token; the merchant unpaid report shares this funded test.
     const balances = await lastKnownBalances(db, rows);
@@ -373,7 +413,11 @@ export function mandatesRouter(db: Storage, tokens: TokenMetadataService): Route
       amount: row.amount,
       funded: isFunded(balances[i], row.amount),
     }));
-    const body: DuePage = { now, due };
+    const body: DuePage = {
+      now,
+      due,
+      nextCursor: page.nextCursor === null ? null : encodeSortCursor(page.nextCursor),
+    };
     res.json(body);
   });
 
