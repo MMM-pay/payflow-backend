@@ -303,6 +303,13 @@ export interface TickResult {
 export interface IndexerStatus {
   cursor: number;
   latest: number;
+  /**
+   * Unix seconds when `latest` was last read from the RPC. The lag is computed
+   * from `latest`, so it freezes when the RPC stops answering or the indexer is
+   * paused; this is what tells a frozen lag from a current one. 0 when a pass
+   * has tried and none has succeeded, null when no pass has run.
+   */
+  latestSeenAt?: number | null;
   lastRunAt: number | null;
   lastError: string | null;
   /**
@@ -387,6 +394,7 @@ export class Indexer {
   readonly status: IndexerStatus = {
     cursor: 0,
     latest: 0,
+    latestSeenAt: null,
     lastRunAt: null,
     lastError: null,
     mismatchedEvents: 0,
@@ -1220,6 +1228,7 @@ export class Indexer {
       return { applied: 0, mismatched: 0, cursor: this.status.cursor, latest: this.status.latest };
     }
     const startedAt = Date.now();
+    this.status.latestSeenAt ??= 0;
     const latestRes = await this.server.getLatestLedger();
     const latest = latestRes.sequence;
     const latestCloseTime = parseCloseTime((latestRes as { closeTime?: unknown }).closeTime);
@@ -1262,9 +1271,13 @@ export class Indexer {
     // oldest ledger.
     if (start > 0 && savedCursor !== start) await this.checkpoint(start);
 
+    // Set together, before the fetch below yields: a scrape during the first
+    // pass after a restart would otherwise see the new head against a cursor
+    // of 0 and report the whole chain as lag.
     this.status.latest = latest;
+    this.status.latestSeenAt = Math.floor(startedAt / 1000);
+    this.status.cursor = start;
     if (start >= latest) {
-      this.status.cursor = start;
       this.updateFreshness(latestCloseTime, null, start, latest);
       await this.refreshEventsLedger();
       await this.recordRecentLedgerHashes(start);

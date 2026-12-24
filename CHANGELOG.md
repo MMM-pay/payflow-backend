@@ -7,6 +7,12 @@ All notable changes to payflow-backend. The format follows
 ## [Unreleased]
 
 ### Added
+- **Trustworthy indexer lag metric (#239).** `payflow_indexer_lag` is now absent
+  until the chain head is known instead of reporting `0`, and no longer spikes
+  to the whole chain height during the first pass after a restart. The new
+  `payflow_indexer_latest_ledger_timestamp_seconds` gauge says when the head was
+  last read, and the `PayflowIndexerHeadUnseen` alert fires when the lag is
+  frozen because the RPC is down or the indexer is paused.
 - **Backfill a ledger range on demand (#237).** `npm run cli -- backfill --from
   <ledger> --to <ledger> --yes` reprocesses one range behind the cursor, without
   moving it, to recover from a gap without a full reindex. Ledgers past the

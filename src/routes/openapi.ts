@@ -2148,7 +2148,7 @@ function servicePaths(): Record<string, PathItemObject> {
         tags: ["service"],
         summary: "Prometheus metrics",
         description:
-          "The service's counters and gauges in the Prometheus text format. Only present when METRICS_ENABLED=true.",
+          "The service's counters and gauges in the Prometheus text format. Only present when METRICS_ENABLED=true. `payflow_indexer_lag` is how many ledgers the indexer is behind the chain head, per network; it is absent until the head is known, and `payflow_indexer_latest_ledger_timestamp_seconds` says when the head was last read.",
         operationId: "getMetrics",
         responses: {
           "200": {
