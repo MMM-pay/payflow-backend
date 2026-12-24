@@ -7,9 +7,6 @@ All notable changes to payflow-backend. The format follows
 ## [Unreleased]
 
 ### Added
-- **Daily active subscribers (#456).** `GET /api/merchants/:address/dau` returns
-  the distinct subscribers with an active mandate on each UTC day, for up to 90
-  days. Paused time does not count.
 - **Backfill a ledger range on demand (#237).** `npm run cli -- backfill --from
   <ledger> --to <ledger> --yes` reprocesses one range behind the cursor, without
   moving it, to recover from a gap without a full reindex. Ledgers past the
@@ -25,6 +22,9 @@ All notable changes to payflow-backend. The format follows
   answer, and a paged request no longer sends `startLedger=undefined`.
 - **`axios` is overridden to 1.21 or later**, which fixes GHSA-6746-99mh-37fc;
   `@stellar/stellar-sdk` pins the affected 1.20.0.
+- **Daily active subscribers (#456).** `GET /api/merchants/:address/dau` returns
+  the distinct subscribers with an active mandate on each UTC day, for up to 90
+  days. Paused time does not count.
 - **RFC 3339 timestamps in `/api/v2` (#232).** The v2 serializer writes every
   integer timestamp as an RFC 3339 UTC string, and the OpenAPI document
   describes v2 with its own `…V2` schemas. Both are built from the list in
