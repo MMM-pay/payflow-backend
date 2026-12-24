@@ -284,6 +284,10 @@ const CASES: ErrorCase[] = [
   { method: "GET", path: "/api/v1/plans/999999/stats", status: 404, code: "plan_not_found" },
   { method: "GET", path: "/api/v1/plans/2/stats", status: 410, code: "plan_gone" },
 
+  { method: "POST", path: "/api/v1/plans/batch", body: { ids: ["nope"] }, status: 400, code: "invalid_ids" },
+  { method: "POST", path: "/api/v1/plans/batch", body: { ids: ids101.split(",") }, status: 400, code: "too_many_ids" },
+  { method: "POST", path: "/api/v1/plans/batch?x=1", body: { ids: [1] }, status: 400, code: "invalid_request", detailPath: "query" },
+
   // Mandates: filters, batch ids, absent ids and the date range.
   { method: "GET", path: "/api/v1/mandates?status=Garbage", status: 400, code: "invalid_request", detailPath: "status" },
   { method: "GET", path: "/api/v1/mandates?ids=1,nope", status: 400, code: "invalid_ids" },
@@ -345,6 +349,8 @@ const CASES: ErrorCase[] = [
   { method: "GET", path: "/api/v1/events?after=not-a-cursor", status: 400, code: "invalid_request" },
 
   // Tokens: a malformed id and a contract that cannot be read.
+  { method: "GET", path: "/api/v1/tokens?cursor=not-a-cursor", status: 400, code: "invalid_request", detailPath: "cursor" },
+  { method: "GET", path: "/api/v1/tokens?limit=0", status: 400, code: "invalid_request", detailPath: "limit" },
   { method: "GET", path: "/api/v1/tokens/not-a-token", status: 400, code: "invalid_token_id" },
   { method: "GET", path: `/api/v1/tokens/${UNREADABLE_TOKEN}`, status: 502, code: "token_metadata_unavailable" },
 
@@ -498,9 +504,11 @@ describe("every documented route", () => {
       const expected =
         path.startsWith("/admin")
           ? { status: 401, code: "unauthorized" }
-          : item.delete !== undefined
-            ? { status: 400, code: "invalid_request" }
-            : { status: 404, code: "not_found" };
+          : path.endsWith("/subscribers/{address}/data")
+            ? { status: 401, code: "unauthorized" }
+            : item.delete !== undefined
+              ? { status: 400, code: "invalid_request" }
+              : { status: 404, code: "not_found" };
       await assertErrorEnvelope(res, expected, `DELETE ${path}`);
     }
   });

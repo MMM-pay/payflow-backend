@@ -129,6 +129,7 @@ if (keeper) {
   logger.info(
     {
       keeper: keeper.publicKey,
+      ...(config.KEEPER_FEE_ACCOUNT ? { feeAccount: config.KEEPER_FEE_ACCOUNT } : {}),
       channels: keeper.channelCount,
       concurrency: keeper.concurrency,
       network: defaultRuntime.network.name,

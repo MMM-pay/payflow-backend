@@ -4,6 +4,7 @@ import {
   getPlanById,
   getPlanFunnel,
   getPlanStats,
+  getPlansByIds,
   listPlans,
   listPlansBySubscribers,
   merchantNamesByAddress,
@@ -14,6 +15,7 @@ import { nextCursorOf, tokenFields, withPagination } from "./helpers.ts";
 import { sendApiError } from "./errors.ts";
 import {
   addressSchema,
+  batchIdSchema,
   idSchema,
   present,
   queryOnly,
@@ -21,7 +23,10 @@ import {
   validate,
 } from "./validate.ts";
 import { z } from "zod";
-import type { PlanFunnelResponse, PlanPage, PlanRow, PlanStatsResponse } from "./types.ts";
+import type { BatchPlansResponse, PlanFunnelResponse, PlanPage, PlanRow, PlanStatsResponse } from "./types.ts";
+
+/** Upper bound on ids in one `POST /plans/batch` request. */
+const MAX_BATCH_IDS = 50;
 
 /** The orders `GET /plans?sort=` accepts besides the default, newest first. */
 const planSortSchema = z.enum(["subscribers"]);
@@ -128,6 +133,53 @@ export function plansRouter(db: Storage, tokens: TokenMetadataService): Router {
     res.json(body);
   }));
 
+  /**
+   * `POST /plans/batch`: look up up to 50 plans in one request.
+   *
+   * The body is `{ "ids": ["1", "2"] }`. An unknown id gets an entry in
+   * `errors` rather than failing the batch. A deactivated plan is returned
+   * with `open: false`, as in the list, so a UI can still label the mandates
+   * that belong to it.
+   */
+  r.post("/plans/batch", queryOnly(), async (req, res) => {
+    const rawIds = (req.body as { ids?: unknown } | undefined)?.ids;
+    if (Array.isArray(rawIds) && rawIds.length > MAX_BATCH_IDS) {
+      sendApiError(
+        res,
+        req,
+        400,
+        "too_many_ids",
+        `The \`ids\` field accepts at most ${MAX_BATCH_IDS} plan ids.`,
+      );
+      return;
+    }
+    const parsed = z.array(batchIdSchema).safeParse(rawIds);
+    if (!parsed.success) {
+      sendApiError(
+        res,
+        req,
+        400,
+        "invalid_ids",
+        "The `ids` field must be an array of positive integers.",
+      );
+      return;
+    }
+    const plans = await enrich(await getPlansByIds(db, parsed.data));
+    const found = new Map(plans.map((plan) => [plan.id, plan]));
+    const body: BatchPlansResponse = { plans: {}, errors: {} };
+    for (const id of new Set(parsed.data)) {
+      const plan = found.get(id);
+      if (plan) body.plans[String(id)] = plan;
+      else {
+        body.errors[String(id)] = {
+          code: "plan_not_found",
+          message: "No plan exists with that id.",
+        };
+      }
+    }
+    res.json(body);
+  });
+
   r.get("/plans/:id", queryOnly(), async (req, res) => {
     const id = validate(req, res, "id", idSchema, req.params.id);
     if (!id.ok) return;
@@ -169,6 +221,7 @@ export function plansRouter(db: Storage, tokens: TokenMetadataService): Router {
       totalMandates: stats.totalMandates,
       cancellations: stats.cancellations,
       totalCollected: String(stats.totalCollected),
+      committedMrr: String(stats.committedMrr),
       totalCharges: stats.totalCharges,
       // A plan with no mandates has no average; report 0 rather than NaN.
       averageChargesPerMandate:

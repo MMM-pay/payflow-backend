@@ -50,16 +50,30 @@ route is never removed in the release that deprecates it.
   a client must treat an unknown value as unknown rather than as an error. A
   value that is removed follows the rules above.
 
-Nothing is deprecated today: there are no `Deprecation` or `Sunset` headers in
-any response, and no `deprecated: true` in the OpenAPI document.
+The unversioned `/api/...` alias is deprecated in favour of `/api/v1/...`
+(see the `Deprecated` section for the current notice). Responses from a
+deprecated route carry `Deprecation: @<unix seconds>`, `Sunset: <HTTP date>`
+and `Link: <API_CHANGELOG.md>; rel="deprecation"`, and deprecated operations
+carry `deprecated: true` in the OpenAPI document.
 
 ## Migrating from v1 to v2
 
 The v2 namespace is available alongside v1. To opt in, replace the
 `/api/v1` prefix with `/api/v2`; for example, `/api/v1/plans` becomes
-`/api/v2/plans`. The routes currently return the same response shapes, so
-existing integrations can migrate before any v2-only breaking changes are
-introduced. The unversioned `/api` paths remain aliases of v1.
+`/api/v2/plans`. The unversioned `/api` paths remain aliases of v1.
+
+One thing changes: **every timestamp is an RFC 3339 string in UTC**
+(`2026-10-01T00:00:00.000Z`) instead of a unix integer (#232). Before you
+switch:
+
+- Parse the timestamp fields as strings. In v1 most are unix seconds, and
+  `created_at` is unix milliseconds; in v2 they all have one format.
+- Expect `null` where v1 says `0` for "never", such as `last_charge` on a
+  mandate that was never charged.
+- Requests are unchanged: `from` and `to` still take unix seconds.
+
+[docs/API_CONVENTIONS.md](docs/API_CONVENTIONS.md#timestamps) has the full
+convention.
 
 Use `/api/v2/openapi.yaml` (also available at `/v2/openapi.yaml`) to generate
 or validate a v2 client. Review this guide and the v2 OpenAPI document when
@@ -72,6 +86,45 @@ release that ships them numbers them here.
 
 ### Added
 
+- `POST /api/plans/batch` — look up up to 50 plans in one request. The body is
+  `{ "ids": ["1", "2"] }`; the response is `{ "plans": { "1": {...} }, "errors":
+  { "999": { "code": "plan_not_found", "message": "..." } } }`. Deactivated
+  plans are included with `open: false`. More than 50 ids is `400
+  too_many_ids`; a malformed body or id is `400 invalid_ids` (#233).
+- `GET /api/tokens` — the tokens plans are priced in, ordered by id and paged
+  with `cursor` and `limit`, each with `symbol`, `name` and `decimals`. All
+  three are null while the token contract cannot be read (#234).
+- `next_due_at` on every mandate — when the next charge falls due, as an RFC
+  3339 string in every API version; null when the mandate is not `Active` or
+  has used up `max_charges` (#226).
+- `GET /api/subscribers/:address/dashboard` — active mandates, the next charge
+  of each and the last indexed vault balances in one call (#222).
+- `pausedMandates`, `cancelledMandates`, `completedMandates` and
+  `chargedByToken` on `GET /api/stats` (#228).
+- `committedMrr` on every plan (`GET /api/plans`, `GET /api/plans/:id`, and
+  `GET /api/plans/:id/stats`) — committed monthly recurring revenue computed
+  from the plan's active mandates and normalised to a 30-day month, as a
+  decimal string in the token's smallest unit (#221).
+- `GET /api/dead-letters` — events whose projection threw, newest failure
+  first, with the original XDR payload, error, failure time and attempts. The
+  indexer moves such events to the `dead_letter_events` table and advances the
+  cursor instead of retrying the same ledger forever (#238). `/health` reports
+  `indexer.deadLetteredEvents`.
+- `Deprecation`, `Sunset` and `Link` response headers on endpoints slated for
+  removal, plus `deprecated: true` on their OpenAPI operations (#231).
+- `reorgs` and `lastReorgLedger` on `/health`'s `indexer` object — count of
+  detected ledger reorganisations and the last canonical ledger kept when the
+  projection was reconciled (#236).
+- `DELETE /api/subscribers/:address/data` (also under `/api/v1`, `/api/v2` and
+  the network aliases) — GDPR right to erasure in the read-side projection.
+  Requires a SEP-10 JWT whose subject equals `:address`. Soft-deletes the
+  subscriber's rows with an `erased_at` timestamp, excludes them from
+  subscriber-facing reads, and keeps aggregate totals for merchant revenue.
+  Repeat calls are idempotent and keep the original timestamp (#459).
+- `rate` on `GET /api/merchants/:address/churn` — subscriber cancellations
+  divided by mandates active at the start of the selected trailing window.
+  `?days=` selects 1–3,650 days (default 30); a zero active base reports a
+  rate of zero.
 - `POST /api/mandates/batch` — look up up to 50 mandates in one request. The
   body is `{ "ids": ["1", "2"] }`; the response is `{ "mandates": { "1": {...} },
   "errors": { "999": { "code": "mandate_not_found", "message": "..." } } }`.
@@ -98,8 +151,7 @@ release that ships them numbers them here.
   goes into `/api/v2` rather than altering `/api/v1`.
 - `/api/v2/...` — the v2 namespace is served alongside v1 from the same
   handlers, with response contracts selected by version-specific serializers.
-  It currently returns the same shapes as v1; future breaking changes can be
-  made in v2 without changing v1 or the `/api` alias.
+  It returns the same fields as v1, with timestamps in RFC 3339.
 - `GET /api/v1/merchants/:address/analytics` (also under `/api/v2`) — median
   and p90 mandate tenure, subscriber lifetime value p50 and p90, and the
   30-day cancellation ratio. Values are computed from the current projection
@@ -190,8 +242,21 @@ release that ships them numbers them here.
   `/api/merchants/:address/summary` gained `arr` and per-token totals;
   `/health` reports the active RPC endpoint and the full list.
 
+### Deprecated
+
+- **The unversioned `/api/...` alias** is deprecated in favour of
+  `/api/v1/...` (#231). Announced 2026-12-22 (`Deprecation: @1797897600`), with
+  a `Sunset` date of 2027-06-22; it keeps working until then. Replace the
+  prefix: `/api/plans` becomes `/api/v1/plans`, and the same for network
+  aliases. Responses carry `Deprecation`, `Sunset` and
+  `Link: <https://github.com/MMM-pay/payflow-backend/blob/main/API_CHANGELOG.md>; rel="deprecation"`,
+  and the alias operations are `deprecated: true` in the OpenAPI document.
+
 ### Changed
 
+- **`/api/v2` returns every timestamp as an RFC 3339 string (#232).** `/api/v1`
+  and the `/api` alias are unchanged. See
+  [Migrating from v1 to v2](#migrating-from-v1-to-v2).
 - **`failures` on `GET /api/mandates/:id/attempts` counts only the mandate's
   own failures (#248).** An attempt that failed for a reason outside the
   mandate (the RPC or network, a stale sequence number, a refused keeper

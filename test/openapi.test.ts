@@ -188,6 +188,27 @@ describe("the OpenAPI document", () => {
     );
   });
 
+  test("documents the selectable merchant churn-rate window", async () => {
+    const spec = await getSpec();
+    const churn = spec.paths["/api/v1/merchants/{address}/churn"]?.get;
+    const days = churn?.parameters?.find((parameter) => parameter.name === "days");
+    assert.equal(days?.schema?.minimum, 1);
+    assert.equal(days?.schema?.maximum, 3_650);
+    assert.deepEqual(spec.components?.schemas?.MerchantChurn?.required, [
+      "merchant",
+      "bucket",
+      "rate",
+      "buckets",
+      "totals",
+    ]);
+    assert.deepEqual(spec.components?.schemas?.MerchantChurn?.properties?.rate?.required, [
+      "days",
+      "cancelled",
+      "active",
+      "value",
+    ]);
+  });
+
   test("documents the plan funnel operations and response schema", async () => {
     const spec = await getSpec();
     for (const prefix of ["/api/v1", "/api/v2"]) {
@@ -209,6 +230,19 @@ describe("the OpenAPI document", () => {
     assert.equal(schema?.properties?.views?.type, "integer");
     assert.equal(schema?.properties?.subscribes?.type, "integer");
     assert.equal(schema?.properties?.conversion_rate?.type, "number");
+  });
+
+  test("documents v2 timestamps as RFC 3339 strings and v1's as integers (#232)", async () => {
+    const spec = await getSpec();
+    const mandateOf = (version: string): string | undefined =>
+      spec.paths[`/api/${version}/mandates/{id}`]?.get?.responses["200"]?.content?.["application/json"]?.schema.$ref;
+    assert.equal(mandateOf("v1"), "#/components/schemas/Mandate");
+    assert.equal(mandateOf("v2"), "#/components/schemas/MandateV2");
+    const field = (name: string): SchemaObject | undefined =>
+      spec.components?.schemas?.[name]?.allOf?.[1]?.properties?.next_charge;
+    assert.equal(field("Mandate")?.type, "integer");
+    assert.deepEqual(field("MandateV2")?.type, ["string", "null"]);
+    assert.equal(field("MandateV2")?.format, "date-time");
   });
 
   test("covers every route Express serves", async () => {
@@ -273,6 +307,7 @@ describe("the OpenAPI document", () => {
     const spec = await getSpec();
     for (const path of [
       "/api/plans",
+      "/api/plans/batch",
       "/api/plans/{id}",
       "/api/plans/{id}/stats",
       "/api/mandates",
@@ -289,6 +324,7 @@ describe("the OpenAPI document", () => {
       "/api/subscribers/{address}/upcoming",
       "/api/vault/{address}",
       "/api/vault/{address}/events",
+      "/api/tokens",
       "/api/tokens/{id}",
       "/api/protocol",
       "/api/stats",

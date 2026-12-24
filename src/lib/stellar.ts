@@ -2,6 +2,7 @@ import { rpc, scValToNative, xdr } from "@stellar/stellar-sdk";
 import type { Account, FeeBumpTransaction, Transaction } from "@stellar/stellar-sdk";
 import type { Config, NetworkConfig } from "../config.ts";
 import { logger } from "./logger.ts";
+import { metrics } from "./metrics.ts";
 import { traceRpc } from "./telemetry.ts";
 import eventSpecFile from "./event_spec.json" with { type: "json" };
 
@@ -20,7 +21,8 @@ export type RpcLike = Pick<
   | "simulateTransaction"
   /** Account entries (signers, thresholds) for SEP-10 sign-in. */
   | "getLedgerEntries"
->;
+> &
+  Partial<Pick<rpc.Server, "getLedgers">>;
 
 /**
  * The RPC calls the keeper needs. A subset of {@link RpcLike} with
@@ -117,6 +119,7 @@ export class FailoverRpc implements RpcStatus {
             { op, from: this.endpoints[this.index], to: this.endpoints[i] },
             "rpc endpoint switched",
           );
+          metrics.increment("indexer_rpc_failovers");
           this.index = i;
         }
         return result;
@@ -162,6 +165,7 @@ export class FailoverRpc implements RpcStatus {
         },
         "rpc endpoint is lagging; switched",
       );
+      metrics.increment("indexer_rpc_failovers");
       this.index = bestIndex;
     }
     return best;
@@ -173,6 +177,15 @@ export class FailoverRpc implements RpcStatus {
 
   async getEvents(request: rpc.Api.GetEventsRequest): Promise<rpc.Api.GetEventsResponse> {
     return this.run("getEvents", (server) => server.getEvents(request));
+  }
+
+  async getLedgers(request: rpc.Api.GetLedgersRequest): Promise<rpc.Api.GetLedgersResponse> {
+    return this.run("getLedgers", (server) => {
+      if (typeof server.getLedgers !== "function") {
+        throw new Error("getLedgers is not supported by this RPC endpoint");
+      }
+      return server.getLedgers(request);
+    });
   }
 
   async getAccount(address: string): Promise<Account> {
@@ -240,22 +253,31 @@ export class HttpArchive implements Archive {
 
   async getEvents(request: rpc.Api.GetEventsRequest): Promise<rpc.Api.GetEventsResponse> {
     const url = new URL(this.url);
-    url.searchParams.set("startLedger", String(request.startLedger));
+    // A cursor continues a range, so a paged request carries no start ledger.
+    if (request.startLedger !== undefined) url.searchParams.set("startLedger", String(request.startLedger));
     if (request.endLedger !== undefined) url.searchParams.set("endLedger", String(request.endLedger));
     if (request.limit !== undefined) url.searchParams.set("limit", String(request.limit));
     if (request.cursor) url.searchParams.set("cursor", request.cursor);
     const res = await fetch(url.toString(), { signal: AbortSignal.timeout(RPC_TIMEOUT_MS) });
     if (!res.ok) throw new Error(`archive ${this.url} responded ${res.status}`);
-    return (await res.json()) as rpc.Api.GetEventsResponse;
+    // Topics and values travel as base64 XDR, exactly as in an RPC answer.
+    return rpc.parseRawEvents((await res.json()) as rpc.Api.RawGetEventsResponse);
   }
 }
 
 export function makeRpc(
-  target: Config | NetworkConfig | { SOROBAN_RPC_URL: string[] } | { rpcUrl: string },
+  target:
+    | Config
+    | NetworkConfig
+    | { SOROBAN_RPC_URL: string[] }
+    | { SOROBAN_RPC_URLS: string[] }
+    | { rpcUrl: string },
   dial: Dial = defaultDial,
 ): FailoverRpc {
   let urls: string[] = [];
-  if ("SOROBAN_RPC_URL" in target && Array.isArray(target.SOROBAN_RPC_URL)) {
+  if ("SOROBAN_RPC_URLS" in target && Array.isArray(target.SOROBAN_RPC_URLS)) {
+    urls = target.SOROBAN_RPC_URLS;
+  } else if ("SOROBAN_RPC_URL" in target && Array.isArray(target.SOROBAN_RPC_URL)) {
     urls = target.SOROBAN_RPC_URL;
   } else if ("rpcUrls" in target && Array.isArray((target as { rpcUrls: string[] }).rpcUrls)) {
     urls = (target as { rpcUrls: string[] }).rpcUrls;

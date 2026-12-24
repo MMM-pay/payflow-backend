@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { Storage } from "./store/types.ts";
 import {
   BUCKET_SQL,
@@ -5,11 +6,13 @@ import {
   bucketStart,
   nextBucketStart,
 } from "./churn.ts";
+import { rfc3339 } from "./timestamps.ts";
 import { MAX_CHURN_BUCKETS, SECONDS_PER_MONTH, SECONDS_PER_YEAR } from "../routes/helpers.ts";
 import type {
   ChargeAttemptRow,
   ChargeHistoryRow,
   ChargeRow,
+  DeadLetterRow,
   ChurnBucket,
   ChurnBucketSize,
   CohortRetention,
@@ -22,6 +25,7 @@ import type {
   MerchantProfile,
   MerchantRevenueResponse,
   MerchantSummary,
+  NextCharge,
   PlanRow,
   PlanFunnelResponse,
   ProtocolFeeBucket,
@@ -29,8 +33,11 @@ import type {
   RevenueBucket,
   RevenueBucketSize,
   StatsResponse,
+  SubscriberDashboard,
+  SubscriberErasure,
   SubscriberExport,
   SubscriberSummary,
+  TokenChargeTotal,
   TokenRevenue,
   UnpaidMandateRow,
   VaultBalancePage,
@@ -83,12 +90,47 @@ export interface UpcomingMandateRow {
  * by a primary-key cursor. Fetch one extra row so the caller can tell whether
  * a further page exists.
  */
+/**
+ * Committed monthly recurring revenue per plan: each active mandate's amount
+ * normalised to a 30-day month (the same arithmetic as the merchant summary),
+ * summed per plan. Amounts stay bigint so no precision is lost.
+ */
+async function committedMrrByPlan(
+  db: Storage,
+  planIds: readonly number[],
+): Promise<Map<number, string>> {
+  const result = new Map<number, string>();
+  if (planIds.length === 0) return result;
+  const rows = await db.all<{ plan_id: number; amount: string; period: number }>(
+    `SELECT plan_id, amount, period FROM mandates
+      WHERE status = 'Active' AND period > 0
+        AND plan_id IN (${planIds.map(() => "?").join(", ")})`,
+    planIds,
+  );
+  for (const row of rows) {
+    const id = Number(row.plan_id);
+    const current = BigInt(result.get(id) ?? "0");
+    const contribution = (BigInt(row.amount) * BigInt(SECONDS_PER_MONTH)) / BigInt(row.period);
+    result.set(id, (current + contribution).toString());
+  }
+  for (const id of planIds) {
+    if (!result.has(id)) result.set(id, "0");
+  }
+  return result;
+}
+
+/** Attach each plan's committed MRR to a list of plan rows. */
+async function withCommittedMrr(db: Storage, rows: PlanRow[]): Promise<PlanRow[]> {
+  const mrr = await committedMrrByPlan(db, rows.map((row) => row.id));
+  return rows.map((row) => ({ ...row, committedMrr: mrr.get(row.id) ?? "0" }));
+}
+
 export async function listPlans(
   db: Storage,
   filter: ListPlansFilter,
 ): Promise<{ rows: PlanRow[]; nextCursorId: number | null }> {
   const { where, args } = planFilter(filter);
-  return cursorPage<PlanRow>(
+  const page = await cursorPage<PlanRow>(
     db,
     `FROM (
        SELECT plans.*, COALESCE(plan_subscriber_counts.active_subscribers, 0) AS "activeSubscribers"
@@ -99,6 +141,7 @@ export async function listPlans(
     args,
     filter,
   );
+  return { ...page, rows: await withCommittedMrr(db, page.rows) };
 }
 
 /** The WHERE clause and bound values of the merchant and name filters a plan listing takes. */
@@ -154,7 +197,7 @@ export async function listPlansBySubscribers(
   filter: Omit<ListPlansFilter, "cursor">,
 ): Promise<PlanRow[]> {
   const { where, args } = planFilter(filter);
-  return db.all<PlanRow>(
+  const rows = await db.all<PlanRow>(
       `SELECT plans.*, COALESCE(plan_subscriber_counts.active_subscribers, 0) AS "activeSubscribers"
          FROM plans
          LEFT JOIN plan_subscriber_counts ON plan_subscriber_counts.plan_id = plans.id
@@ -164,6 +207,7 @@ export async function listPlansBySubscribers(
         LIMIT ?`,
     [...args, filter.limit],
   );
+  return withCommittedMrr(db, rows);
 }
 
 /**
@@ -198,13 +242,46 @@ export async function cursorPage<T extends { id: number }>(
 
 /** Look up a single plan by on-chain id. */
 export async function getPlanById(db: Storage, id: number): Promise<PlanRow | undefined> {
-  return db.get<PlanRow>(
+  const row = await db.get<PlanRow>(
     `SELECT plans.*, COALESCE(plan_subscriber_counts.active_subscribers, 0) AS "activeSubscribers"
        FROM plans
        LEFT JOIN plan_subscriber_counts ON plan_subscriber_counts.plan_id = plans.id
       WHERE plans.id = ?`,
     [id],
   );
+  if (!row) return undefined;
+  const [enriched] = await withCommittedMrr(db, [row]);
+  return enriched;
+}
+
+/** Look up a set of plans by on-chain id in one read; unknown ids are absent. */
+export async function getPlansByIds(db: Storage, planIds: readonly number[]): Promise<PlanRow[]> {
+  const ids = [...new Set(planIds)];
+  if (ids.length === 0) return [];
+  const rows = await db.all<PlanRow>(
+    `SELECT plans.*, COALESCE(plan_subscriber_counts.active_subscribers, 0) AS "activeSubscribers"
+       FROM plans
+       LEFT JOIN plan_subscriber_counts ON plan_subscriber_counts.plan_id = plans.id
+      WHERE plans.id IN (${ids.map(() => "?").join(", ")})`,
+    ids,
+  );
+  return withCommittedMrr(db, rows);
+}
+
+/**
+ * The distinct token ids plans are priced in, in ascending order, starting
+ * after `after`. One extra row tells whether a further page exists.
+ */
+export async function listPlanTokens(
+  db: Storage,
+  filter: { after?: string | undefined; limit: number },
+): Promise<{ tokens: string[]; next: string | null }> {
+  const rows = await db.all<{ token: string }>(
+    `SELECT DISTINCT token FROM plans WHERE token > ? ORDER BY token LIMIT ?`,
+    [filter.after ?? "", filter.limit + 1],
+  );
+  const tokens = rows.slice(0, filter.limit).map((row) => row.token);
+  return { tokens, next: rows.length > filter.limit ? tokens[tokens.length - 1]! : null };
 }
 
 /** A merchant's self-declared profile, or undefined when it never set one. */
@@ -243,6 +320,8 @@ export interface PlanStatsAggregate {
   totalMandates: number;
   cancellations: number;
   totalCollected: bigint;
+  /** Committed MRR of the plan's active mandates, token's smallest unit. */
+  committedMrr: bigint;
   totalCharges: number;
   /** Mean lifetime value (net of fee) per subscriber of the plan; floored. */
   averageLtv: bigint;
@@ -269,7 +348,7 @@ export async function getPlanStats(
   db: Storage,
   planId: number,
 ): Promise<PlanStatsAggregate> {
-  const [mandateCounts, revenue] = await Promise.all([
+  const [mandateCounts, revenue, recurring] = await Promise.all([
     db.get<{
       total_mandates: number;
       active_mandates: number;
@@ -288,6 +367,11 @@ export async function getPlanStats(
          FROM charges c
          JOIN mandates m ON m.id = c.mandate_id
         WHERE m.plan_id = ?`,
+      [planId],
+    ),
+    db.all<{ amount: string; period: number }>(
+      `SELECT amount, period FROM mandates
+        WHERE plan_id = ? AND status = 'Active' AND period > 0`,
       [planId],
     ),
   ]);
@@ -322,6 +406,10 @@ export async function getPlanStats(
 
   const total = Number(mandateCounts?.total_mandates ?? 0);
   const totalCollected = BigInt(revenue?.total_collected ?? 0);
+  const committedMrr = recurring.reduce(
+    (sum, row) => sum + (BigInt(row.amount) * BigInt(SECONDS_PER_MONTH)) / BigInt(row.period),
+    0n,
+  );
   const subscribers = BigInt(ltv?.subscribers ?? 0);
   const middleSum = BigInt(ltv?.middle_sum ?? 0);
   const middleCount = BigInt(ltv?.middle_count ?? 0);
@@ -331,6 +419,7 @@ export async function getPlanStats(
     totalMandates: total,
     cancellations: Number(mandateCounts?.cancellations ?? 0),
     totalCollected,
+    committedMrr,
     // Charges settled is a count, never an amount; safe to coerce to a number.
     totalCharges: Number(revenue?.total_charges ?? 0),
     // The subscribers' values sum to the plan's net collected total, so the
@@ -417,7 +506,7 @@ export async function listMandates(
   if (filter.ids !== undefined && filter.ids.length === 0) {
     return { rows: [], nextCursorId: null };
   }
-  const where: string[] = [];
+  const where: string[] = ["erased_at IS NULL"];
   const args: unknown[] = [];
   if (filter.ids !== undefined) {
     where.push(`id IN (${filter.ids.map(() => "?").join(",")})`);
@@ -435,17 +524,42 @@ export async function listMandates(
     where.push("status = ?");
     args.push(filter.status);
   }
-  const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
-  const page = await cursorPage<MandateRow>(db, "FROM mandates", clause, args, filter);
+  const clause = `WHERE ${where.join(" AND ")}`;
+  const page = await cursorPage<StoredMandate>(db, "FROM mandates", clause, args, filter);
   return { ...page, rows: page.rows.map(publicMandate) };
 }
 
+/** A mandate as the projection stores it, before `next_due_at` is computed. */
+type StoredMandate = Omit<MandateRow, "next_due_at"> & {
+  status_ledger?: number;
+  erased_at?: number | null;
+};
+
 /**
- * `status_ledger` only orders lifecycle events inside the indexer; it is not
- * part of the API's mandate shape, so reads drop it before answering.
+ * When a mandate's next charge falls due (#226). The test is the one `/due`
+ * uses to offer a mandate for settlement, without its `next_charge <= now`: an
+ * overdue mandate keeps the time it fell due, so the value does not depend on
+ * when it is read.
  */
-function publicMandate(row: MandateRow): MandateRow {
-  const { status_ledger: _, ...rest } = row as MandateRow & { status_ledger?: number };
+function nextDueAt(row: StoredMandate): string | null {
+  const chargeable =
+    row.status === "Active" && (row.max_charges === 0 || row.charges_made < row.max_charges);
+  return chargeable ? rfc3339(row.next_charge) : null;
+}
+
+/**
+ * `status_ledger` only orders lifecycle events inside the indexer, and
+ * `erased_at` is the soft-delete marker; neither is part of the API's mandate
+ * shape, so reads drop them before answering.
+ */
+function publicMandate(row: StoredMandate): MandateRow {
+  const { status_ledger: _, erased_at: _erased, ...rest } = row;
+  return { ...rest, next_due_at: nextDueAt(row) };
+}
+
+/** Internal soft-delete marker is not part of the public charge shape. */
+function publicCharge(row: ChargeRow & { erased_at?: number | null }): ChargeRow {
+  const { erased_at: _erased, ...rest } = row;
   return rest;
 }
 
@@ -456,8 +570,8 @@ function publicMandate(row: MandateRow): MandateRow {
 export async function getMandatesByIds(db: Storage, ids: number[]): Promise<MandateRow[]> {
   const unique = [...new Set(ids)];
   if (unique.length === 0) return [];
-  const rows = await db.all<MandateRow>(
-    `SELECT * FROM mandates WHERE id IN (${unique.map(() => "?").join(",")})`,
+  const rows = await db.all<StoredMandate>(
+    `SELECT * FROM mandates WHERE erased_at IS NULL AND id IN (${unique.map(() => "?").join(",")})`,
     unique,
   );
   return rows.map(publicMandate);
@@ -468,7 +582,7 @@ export async function getMandateById(
   db: Storage,
   id: number,
 ): Promise<MandateRow | undefined> {
-  const row = await db.get<MandateRow>("SELECT * FROM mandates WHERE id = ?", [id]);
+  const row = await db.get<StoredMandate>("SELECT * FROM mandates WHERE id = ? AND erased_at IS NULL", [id]);
   return row && publicMandate(row);
 }
 
@@ -492,7 +606,7 @@ export async function listMandateCharges(
   from?: number,
   to?: number,
 ): Promise<ChargeRow[]> {
-  const where = ["mandate_id = ?"];
+  const where = ["mandate_id = ?", "erased_at IS NULL"];
   const args: unknown[] = [mandateId];
   if (from !== undefined) {
     // `created_at` is unix milliseconds; the range is in seconds.
@@ -506,10 +620,11 @@ export async function listMandateCharges(
   args.push(limit);
   // The predicates are fixed fragments and the values are bound parameters,
   // so no request data reaches the SQL text.
-  return db.all<ChargeRow>(
+  const rows = await db.all<ChargeRow & { erased_at?: number | null }>(
     `SELECT * FROM charges WHERE ${where.join(" AND ")} ORDER BY ledger DESC LIMIT ?`,
     args,
   );
+  return rows.map(publicCharge);
 }
 
 /** Keyset position in a mandate's charge history: (ledger DESC, tx_hash ASC). */
@@ -533,7 +648,7 @@ export async function listMandateChargePage(
   to?: number,
   cursor?: ChargeHistoryCursor,
 ): Promise<{ charges: ChargeHistoryRow[]; nextCursor: ChargeHistoryCursor | null }> {
-  const where = ["mandate_id = ?"];
+  const where = ["mandate_id = ?", "erased_at IS NULL"];
   const args: unknown[] = [mandateId];
   if (from !== undefined) { where.push("created_at >= ?"); args.push(from * 1000); }
   if (to !== undefined) { where.push("created_at < ?"); args.push((to + 1) * 1000); }
@@ -542,13 +657,13 @@ export async function listMandateChargePage(
     args.push(cursor.ledger, cursor.ledger, cursor.txHash);
   }
   args.push(limit + 1);
-  const rows = await db.all<ChargeRow>(
+  const rows = await db.all<ChargeRow & { erased_at?: number | null }>(
     `SELECT * FROM charges WHERE ${where.join(" AND ")} ORDER BY ledger DESC, tx_hash ASC LIMIT ?`,
     args,
   );
   const page = rows.slice(0, limit);
   const charges = page.map((row) => ({
-    ...row,
+    ...publicCharge(row),
     gross_amount: String(BigInt(row.amount) + BigInt(row.fee)),
     net_amount: row.amount,
   }));
@@ -581,7 +696,7 @@ export async function listChargeAttempts(
   }>(
     `SELECT id, mandate_id, attempted_at, result, error_code, tx_hash, shortfall, failures, retry_at
        FROM charge_attempts
-      WHERE mandate_id = ?
+      WHERE mandate_id = ? AND erased_at IS NULL
       ORDER BY id DESC
       LIMIT ?`,
     [mandateId, limit],
@@ -636,6 +751,7 @@ export async function listMerchantChargesAfter(
       `SELECT tx_hash, mandate_id, subscriber, amount, fee, created_at
          FROM charges
         WHERE merchant = ?
+          AND erased_at IS NULL
           AND created_at >= ? AND created_at < ?
           AND (created_at, tx_hash, mandate_id) > (?, ?, ?)
         ORDER BY created_at, tx_hash, mandate_id
@@ -678,6 +794,7 @@ export async function listSubscriberChargesAfter(
        FROM charges c
        LEFT JOIN mandates m ON m.id = c.mandate_id
       WHERE c.subscriber = ?
+        AND c.erased_at IS NULL
         AND c.created_at >= ? AND c.created_at < ?
         AND (c.created_at, c.tx_hash, c.mandate_id) > (?, ?, ?)
       ORDER BY c.created_at, c.tx_hash, c.mandate_id
@@ -695,9 +812,11 @@ export async function getVaultBalances(
       `SELECT e.token, e.balance, e.ledger
          FROM vault_events e
         WHERE e."user" = ?
+          AND e.erased_at IS NULL
           AND NOT EXISTS (
             SELECT 1 FROM vault_events newer
              WHERE newer."user" = e."user"
+               AND newer.erased_at IS NULL
                AND newer.token = e.token
                AND (newer.ledger > e.ledger OR
                     (newer.ledger = e.ledger AND newer.tx_hash > e.tx_hash))
@@ -716,7 +835,7 @@ export async function listVaultEvents(
   return db.all<VaultEventPage["events"][number]>(
       `SELECT tx_hash, kind, "user", token, counterparty, amount, balance, ledger
          FROM vault_events
-          WHERE "user" = ?
+          WHERE "user" = ? AND erased_at IS NULL
           ORDER BY ledger DESC, tx_hash DESC
         LIMIT ?`,
     [address, limit],
@@ -831,6 +950,7 @@ export async function listDueMandates(
       `SELECT id, subscriber, merchant, plan_id, next_charge, amount
          FROM mandates
         WHERE status = 'Active' AND next_charge <= ?
+          AND erased_at IS NULL
           AND (max_charges = 0 OR charges_made < max_charges)
         ORDER BY next_charge ASC LIMIT ?`,
     [now, limit],
@@ -849,6 +969,7 @@ export async function countDueMandates(db: Storage, now: number): Promise<number
     `SELECT COUNT(*) AS n
        FROM mandates
       WHERE status = 'Active' AND next_charge <= ?
+        AND erased_at IS NULL
         AND (max_charges = 0 OR charges_made < max_charges)`,
     [now],
   );
@@ -886,9 +1007,11 @@ export async function listLatestVaultBalances(
     `SELECT e."user" AS user, e.token AS token, e.balance AS balance
        FROM vault_events e
       WHERE e."user" IN (${placeholders})
+        AND e.erased_at IS NULL
         AND NOT EXISTS (
           SELECT 1 FROM vault_events newer
            WHERE newer."user" = e."user"
+             AND newer.erased_at IS NULL
              AND newer.token = e.token
              AND (newer.ledger > e.ledger OR
                   (newer.ledger = e.ledger AND newer.tx_hash > e.tx_hash))
@@ -960,6 +1083,7 @@ export async function listMerchantUnpaidMandates(
     `SELECT id, subscriber, merchant, next_charge, amount, plan_id
        FROM mandates
       WHERE merchant = ? AND status = 'Active'
+        AND erased_at IS NULL
         AND next_charge BETWEEN ? AND ?
         AND (next_charge > ? OR id > ?)
         AND (max_charges = 0 OR charges_made < max_charges)
@@ -1196,13 +1320,13 @@ export async function getSubscriberExport(
   db: Storage,
   subscriber: string,
 ): Promise<SubscriberExport> {
-  const mandates = await db.all<MandateRow>(
-    "SELECT * FROM mandates WHERE subscriber = ? ORDER BY id ASC",
+  const mandates = await db.all<StoredMandate>(
+    "SELECT * FROM mandates WHERE subscriber = ? AND erased_at IS NULL ORDER BY id ASC",
     [subscriber],
   );
   const charges = await db.all<ChargeRow>(
     `SELECT tx_hash, mandate_id, subscriber, merchant, amount, fee, ledger, created_at
-       FROM charges WHERE subscriber = ? ORDER BY ledger ASC, tx_hash ASC`,
+       FROM charges WHERE subscriber = ? AND erased_at IS NULL ORDER BY ledger ASC, tx_hash ASC`,
     [subscriber],
   );
   const mandateIds = mandates.map((m) => m.id);
@@ -1221,7 +1345,7 @@ export async function getSubscriberExport(
       retry_at: number | null;
     }>(
       `SELECT id, mandate_id, attempted_at, result, error_code, tx_hash, shortfall, failures, retry_at
-         FROM charge_attempts WHERE mandate_id IN (${placeholders})
+         FROM charge_attempts WHERE mandate_id IN (${placeholders}) AND erased_at IS NULL
          ORDER BY mandate_id ASC, id DESC`,
       mandateIds,
     );
@@ -1254,12 +1378,12 @@ export async function getSubscriberSummary(
   db: Storage,
   subscriber: string,
 ): Promise<SubscriberSummary> {
-  const mandates = await db.all<MandateRow>(
-    "SELECT * FROM mandates WHERE subscriber = ? ORDER BY id DESC",
+  const mandates = await db.all<StoredMandate>(
+    "SELECT * FROM mandates WHERE subscriber = ? AND erased_at IS NULL ORDER BY id DESC",
     [subscriber],
   );
   const paid = await db.all<{ amount: string; fee: string }>(
-    "SELECT amount, fee FROM charges WHERE subscriber = ?",
+    "SELECT amount, fee FROM charges WHERE subscriber = ? AND erased_at IS NULL",
     [subscriber],
   );
   return {
@@ -1267,6 +1391,151 @@ export async function getSubscriberSummary(
     mandates: mandates.map(publicMandate),
     totalPaid: paid.reduce((total, charge) => total + BigInt(charge.amount) + BigInt(charge.fee), 0n).toString(),
   };
+}
+
+/**
+ * A subscriber's wallet home screen (#222): active mandates, the next charge
+ * of each, and the last indexed vault balances. `now` is in unix seconds.
+ */
+export async function getSubscriberDashboard(
+  db: Storage,
+  subscriber: string,
+  now: number,
+): Promise<SubscriberDashboard> {
+  const rows = await db.all<StoredMandate>(
+    `SELECT * FROM mandates
+      WHERE subscriber = ? AND status = 'Active' AND erased_at IS NULL
+      ORDER BY next_charge, id`,
+    [subscriber],
+  );
+  const activeMandates = rows.map(publicMandate);
+  const vaultBalances = await getVaultBalances(db, subscriber);
+  const balances = new Map(vaultBalances.map((row) => [row.token, row.balance]));
+  const planTokens = await planTokensByIds(db, activeMandates.map((row) => row.plan_id));
+
+  const nextCharges: NextCharge[] = [];
+  for (const mandate of activeMandates) {
+    if (mandate.next_due_at === null) continue;
+    const token = planTokens.get(mandate.plan_id) ?? null;
+    nextCharges.push({
+      mandateId: mandate.id,
+      planId: mandate.plan_id,
+      merchant: mandate.merchant,
+      token,
+      amount: mandate.amount,
+      dueAt: mandate.next_due_at,
+      overdue: mandate.next_charge < now,
+      funded: token !== null && isFunded(balances.get(token), mandate.amount),
+    });
+  }
+  return {
+    subscriber,
+    generatedAt: new Date(now * 1000).toISOString(),
+    activeMandates,
+    nextCharges,
+    vaultBalances,
+  };
+}
+
+/**
+ * Erase one subscriber from the read-side projection (#459).
+ *
+ * Every row that identifies the subscriber is soft-deleted by stamping
+ * `erased_at`. The rows themselves stay so aggregate accounting (merchant
+ * revenue, protocol totals, charge counts) does not change; read queries
+ * exclude rows whose `erased_at` is set. A registry row in
+ * `subscriber_erasures` makes the erasure durable and idempotent: a repeat
+ * call keeps the original timestamp and reports zero erased rows, and the
+ * indexer reapplies the marker if a rebuild replays the raw events.
+ */
+export async function eraseSubscriberData(
+  db: Storage,
+  subscriber: string,
+  nowSeconds = Math.floor(Date.now() / 1000),
+): Promise<SubscriberErasure> {
+  return db.transaction(async (tx) => {
+    const existing = await tx.get<{ erased_at: number }>(
+      "SELECT erased_at FROM subscriber_erasures WHERE subscriber = ?",
+      [subscriber],
+    );
+    const erasedAt = existing?.erased_at ?? nowSeconds;
+    if (!existing) {
+      await tx.run(
+        "INSERT INTO subscriber_erasures (subscriber, erased_at) VALUES (?, ?)",
+        [subscriber, erasedAt],
+      );
+    }
+
+    const mandateIds = (
+      await tx.all<{ id: number }>("SELECT id FROM mandates WHERE subscriber = ?", [subscriber])
+    ).map((row) => row.id);
+
+    const mandates = await tx.all<{ id: number }>(
+      `UPDATE mandates SET erased_at = ?, deleted_at = ?
+        WHERE subscriber = ? AND erased_at IS NULL RETURNING id`,
+      [erasedAt, erasedAt, subscriber],
+    );
+    const charges = await tx.all<{ tx_hash: string }>(
+      `UPDATE charges SET erased_at = ?, deleted_at = ?
+        WHERE subscriber = ? AND erased_at IS NULL RETURNING tx_hash`,
+      [erasedAt, erasedAt, subscriber],
+    );
+    const vaultEvents = await tx.all<{ tx_hash: string }>(
+      `UPDATE vault_events SET erased_at = ?
+        WHERE "user" = ? AND erased_at IS NULL RETURNING tx_hash`,
+      [erasedAt, subscriber],
+    );
+    // The maintained active-subscriber count must not move with the erasure,
+    // so the membership row is kept and only its address is replaced by a
+    // non-identifying pseudonym.
+    const pseudonym = `erased:${createHash("sha256").update(subscriber).digest("hex")}`;
+    const planMemberships = await tx.all<{ plan_id: number }>(
+      `UPDATE plan_active_subscribers SET subscriber = ?
+        WHERE subscriber = ? RETURNING plan_id`,
+      [pseudonym, subscriber],
+    );
+
+    let chargeAttempts: Array<{ id: number }> = [];
+    let mandateEvents: Array<{ mandate_id: number }> = [];
+    let mandateTimeline: Array<{ mandate_id: number }> = [];
+    if (mandateIds.length > 0) {
+      const placeholders = mandateIds.map(() => "?").join(",");
+      chargeAttempts = await tx.all<{ id: number }>(
+        `UPDATE charge_attempts SET erased_at = ?
+          WHERE mandate_id IN (${placeholders}) AND erased_at IS NULL RETURNING id`,
+        [erasedAt, ...mandateIds],
+      );
+      mandateEvents = await tx.all<{ mandate_id: number }>(
+        `UPDATE mandate_events SET erased_at = ?
+          WHERE mandate_id IN (${placeholders}) AND erased_at IS NULL RETURNING mandate_id`,
+        [erasedAt, ...mandateIds],
+      );
+      mandateTimeline = await tx.all<{ mandate_id: number }>(
+        `UPDATE mandate_timeline SET erased_at = ?
+          WHERE mandate_id IN (${placeholders}) AND erased_at IS NULL RETURNING mandate_id`,
+        [erasedAt, ...mandateIds],
+      );
+    }
+
+    return {
+      subscriber,
+      erasedAt: new Date(erasedAt * 1000).toISOString(),
+      erased: {
+        mandates: mandates.length,
+        charges: charges.length,
+        vaultEvents: vaultEvents.length,
+        chargeAttempts: chargeAttempts.length,
+        planActiveSubscribers: planMemberships.length,
+        mandateEvents: mandateEvents.length,
+        mandateTimeline: mandateTimeline.length,
+      },
+      alreadyErased: existing !== undefined,
+      retained: [
+        "Aggregate counts and monetary totals used for merchant revenue, plan statistics and protocol statistics.",
+        "Raw chain events and the immutable chain itself.",
+      ],
+    };
+  });
 }
 
 /** The lifecycle events a churn report counts, in report order. */
@@ -1299,12 +1568,16 @@ export async function getMerchantChurn(
   merchant: string,
   bucket: ChurnBucketSize,
   limit: number,
+  windowDays = 30,
+  nowSeconds = Math.floor(Date.now() / 1000),
 ): Promise<MerchantChurnResponse> {
-  const rows = await db.all<{
-    kind: ChurnKind;
-    bucket: number;
-    n: number;
-  }>(
+  const windowStart = nowSeconds - windowDays * 86_400;
+  const [rows, rateCounts] = await Promise.all([
+    db.all<{
+      kind: ChurnKind;
+      bucket: number;
+      n: number;
+    }>(
       // The bucket expression is a vetted static fragment chosen by the
       // bucket size, never request data; the address is a bound parameter,
       // so no request data reaches the SQL text.
@@ -1313,7 +1586,22 @@ export async function getMerchantChurn(
         WHERE merchant = ?
         GROUP BY kind, bucket`,
       [merchant],
-    );
+    ),
+    db.get<{ cancelled: number | bigint; active: number | bigint }>(
+      `SELECT
+         (SELECT COUNT(*) FROM mandate_events
+           WHERE merchant = ? AND kind = 'cancelled' AND at >= ? AND at <= ?) AS cancelled,
+         (SELECT COUNT(*)
+            FROM mandate_events s
+            LEFT JOIN mandate_events d
+              ON d.mandate_id = s.mandate_id AND d.slot = 'departure'
+            WHERE s.merchant = ? AND s.kind = 'started'
+             AND s.at <= ? AND (d.at IS NULL OR d.at >= ?)) AS active`,
+      [merchant, windowStart, nowSeconds, merchant, windowStart, windowStart],
+    ),
+  ]);
+  const cancelled = Number(rateCounts?.cancelled ?? 0);
+  const active = Number(rateCounts?.active ?? 0);
 
   const counts = new Map<number, Record<ChurnKind, number>>();
   let min = Number.POSITIVE_INFINITY;
@@ -1366,7 +1654,18 @@ export async function getMerchantChurn(
     { started: 0, cancelled: 0, ended: 0, completed: 0, net: 0 },
   );
 
-  return { merchant, bucket, buckets, totals };
+  return {
+    merchant,
+    bucket,
+    rate: {
+      days: windowDays,
+      cancelled,
+      active,
+      value: active === 0 ? 0 : cancelled / active,
+    },
+    buckets,
+    totals,
+  };
 }
 
 /**
@@ -1615,7 +1914,7 @@ export async function listMerchantSubscribers(
               COALESCE(SUM(CAST(c.amount AS INTEGER)), 0) AS total_collected
          FROM mandates m
          LEFT JOIN charges c ON c.mandate_id = m.id AND c.merchant = m.merchant
-        WHERE m.merchant = ?
+        WHERE m.merchant = ? AND m.erased_at IS NULL
         GROUP BY m.subscriber
         ORDER BY total_collected DESC, m.subscriber
         LIMIT ?`,
@@ -1637,7 +1936,7 @@ export function listSubscriberUpcomingMandates(
 ): Promise<UpcomingMandateRow[]> {
   return db.all<UpcomingMandateRow>(
       `SELECT id, merchant, amount, period, next_charge, charges_made, max_charges
-         FROM mandates WHERE subscriber = ? AND status = 'Active' AND period > 0`,
+         FROM mandates WHERE subscriber = ? AND status = 'Active' AND period > 0 AND erased_at IS NULL`,
     [subscriber],
   );
 }
@@ -1650,24 +1949,47 @@ export async function getProtocolStats(
 ): Promise<StatsResponse> {
   const one = async (sql: string): Promise<number> =>
     (await db.get<{ n: number }>(sql))?.n ?? 0;
-  const [plans, mandates, activeMandates, charges, recentCharges, allCharges, activeMerchants, cursor] = await Promise.all([
+  const [plans, statuses, charges, recentCharges, allCharges, activeMerchants, cursor] = await Promise.all([
     one("SELECT COUNT(*) AS n FROM plans"),
-    one("SELECT COUNT(*) AS n FROM mandates"),
-    one("SELECT COUNT(*) AS n FROM mandates WHERE status = 'Active'"),
+    db.all<{ status: string; n: number }>("SELECT status, COUNT(*) AS n FROM mandates GROUP BY status"),
     one("SELECT COUNT(*) AS n FROM charges"),
     db.all<{ amount: string; fee: string }>("SELECT amount, fee FROM charges WHERE created_at >= ?", [since]),
-    db.all<{ amount: string; fee: string }>("SELECT amount, fee FROM charges"),
+    // The token comes from the mandate's plan: `charges.token` is a column the
+    // indexer does not fill in. Outer joins keep every charge in the totals.
+    db.all<{ amount: string; fee: string; token: string | null }>(
+      `SELECT c.amount, c.fee, p.token AS token
+         FROM charges c
+         LEFT JOIN mandates m ON m.id = c.mandate_id
+         LEFT JOIN plans p ON p.id = m.plan_id`,
+    ),
     one("SELECT COUNT(DISTINCT merchant) AS n FROM mandates WHERE status = 'Active'"),
     db.get<{ last_ledger: number }>("SELECT last_ledger FROM cursor WHERE id = 1"),
   ]);
+  const count = (status: string): number =>
+    Number(statuses.find((row) => row.status === status)?.n ?? 0);
+  const byToken = new Map<string, { total: bigint; charges: number }>();
+  for (const charge of allCharges) {
+    if (charge.token === null) continue;
+    const sums = byToken.get(charge.token) ?? { total: 0n, charges: 0 };
+    sums.total += BigInt(charge.amount) + BigInt(charge.fee);
+    sums.charges += 1;
+    byToken.set(charge.token, sums);
+  }
+  const chargedByToken: TokenChargeTotal[] = [...byToken]
+    .sort(([a], [b]) => (a < b ? -1 : 1))
+    .map(([token, sums]) => ({ token, totalCharged: sums.total.toString(), charges: sums.charges }));
   const volume24h = recentCharges.reduce((sum, charge) => sum + BigInt(charge.amount) + BigInt(charge.fee), 0n);
   const volumeAllTime = allCharges.reduce((sum, charge) => sum + BigInt(charge.amount) + BigInt(charge.fee), 0n);
   const totalFees = allCharges.reduce((sum, charge) => sum + BigInt(charge.fee), 0n);
   return {
     plans,
-    mandates,
-    activeMandates,
+    mandates: statuses.reduce((total, row) => total + Number(row.n), 0),
+    activeMandates: count("Active"),
+    pausedMandates: count("Paused"),
+    cancelledMandates: count("Cancelled"),
+    completedMandates: count("Completed"),
     charges,
+    chargedByToken,
     volume24h: volume24h.toString(),
     volumeAllTime: volumeAllTime.toString(),
     totalFees: totalFees.toString(),
@@ -1711,6 +2033,64 @@ export async function listRawContractEvents(
   );
 }
 
+/**
+ * Dead-lettered events, newest failure first. `cursor` is the opaque
+ * `{ failedAt, eventId }` position of the last row on the previous page.
+ */
+export async function listDeadLetters(
+  db: Storage,
+  limit: number,
+  cursor: { failedAt: number; eventId: string } | null = null,
+): Promise<{ rows: DeadLetterRow[]; nextCursor: { failedAt: number; eventId: string } | null }> {
+  const rows = cursor === null
+    ? await db.all<{
+        event_id: string; contract_id: string; ledger: number; tx_hash: string; event_index: string;
+        topics: string; data: string; close_time: number | null; name: string | null;
+        error: string; failed_at: number; attempts: number;
+      }>(
+        `SELECT event_id, contract_id, ledger, tx_hash, event_index, topics, data, close_time,
+                name, error, failed_at, attempts
+           FROM dead_letter_events
+          ORDER BY failed_at DESC, event_id DESC
+          LIMIT ?`,
+        [limit + 1],
+      )
+    : await db.all<{
+        event_id: string; contract_id: string; ledger: number; tx_hash: string; event_index: string;
+        topics: string; data: string; close_time: number | null; name: string | null;
+        error: string; failed_at: number; attempts: number;
+      }>(
+        `SELECT event_id, contract_id, ledger, tx_hash, event_index, topics, data, close_time,
+                name, error, failed_at, attempts
+           FROM dead_letter_events
+          WHERE (failed_at, event_id) < (?, ?)
+          ORDER BY failed_at DESC, event_id DESC
+          LIMIT ?`,
+        [cursor.failedAt, cursor.eventId, limit + 1],
+      );
+  const hasMore = rows.length > limit;
+  const page = hasMore ? rows.slice(0, limit) : rows;
+  const last = page.at(-1);
+  return {
+    rows: page.map((row) => ({
+      eventId: row.event_id,
+      contract: row.contract_id,
+      ledger: row.ledger,
+      txHash: row.tx_hash,
+      index: row.event_index,
+      name: row.name,
+      topics: JSON.parse(row.topics) as string[],
+      data: row.data,
+      closeTime: row.close_time,
+      error: row.error,
+      failedAt: row.failed_at,
+      attempts: row.attempts,
+    })),
+    nextCursor:
+      hasMore && last ? { failedAt: last.failed_at, eventId: last.event_id } : null,
+  };
+}
+
 /** Full event history, independent of the aggregate mandate_events churn log. */
 export interface MandateTimelineRow {
   mandate_id: number;
@@ -1723,7 +2103,7 @@ export interface MandateTimelineRow {
 
 export function listMandateTimeline(db: Storage, mandateId: number): Promise<MandateTimelineRow[]> {
   return db.all<MandateTimelineRow>(
-    "SELECT mandate_id, tx_hash, kind, ledger, at, details FROM mandate_timeline WHERE mandate_id = ? ORDER BY ledger ASC, tx_hash ASC, kind ASC",
+    "SELECT mandate_id, tx_hash, kind, ledger, at, details FROM mandate_timeline WHERE mandate_id = ? AND erased_at IS NULL ORDER BY ledger ASC, tx_hash ASC, kind ASC",
     [mandateId],
   );
 }

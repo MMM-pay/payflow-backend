@@ -14,9 +14,11 @@
  */
 import type {
   BatchMandatesResponse,
+  BatchPlansResponse,
   AuthTokenResponse,
   ChargeAttemptPage,
   ChargePage,
+  DeadLetterPage,
   ChurnBucketSize,
   DuePage,
   ForecastResponse,
@@ -37,7 +39,11 @@ import type {
   PlanStatsResponse,
   ProtocolResponse,
   StatsResponse,
+  SubscriberDashboard,
+  SubscriberErasure,
   SubscriberSummary,
+  TokenMetadata,
+  TokenPage,
   UpcomingChargesResponse,
   VaultBalancePage,
   VaultEventPage,
@@ -54,6 +60,8 @@ export type {
   ApiErrorResponse,
   BatchMandateError,
   BatchMandatesResponse,
+  BatchPlanError,
+  BatchPlansResponse,
   AuthTokenResponse,
   ApiKeyCreateResponse,
   ApiKeyListResponse,
@@ -63,6 +71,7 @@ export type {
   ChargePage,
   ChargeRow,
   ChurnBucket,
+  DeadLetterPage,
   ChurnBucketSize,
   DueMandateRow,
   DuePage,
@@ -81,6 +90,7 @@ export type {
   MerchantSubscriber,
   MerchantSubscribersResponse,
   MerchantSummary,
+  NextCharge,
   NotificationEvent,
   PlanPage,
   PlanFunnelResponse,
@@ -91,12 +101,19 @@ export type {
   RevenueBucket,
   RevenueBucketSize,
   StatsResponse,
+  SubscriberDashboard,
+  SubscriberErasure,
   SubscriberSummary,
+  TimestampField,
+  TokenChargeTotal,
   TokenFields,
+  KnownToken,
   TokenMetadata,
+  TokenPage,
   TokenRevenue,
   UpcomingCharge,
   UpcomingChargesResponse,
+  V2Response,
   VaultBalance,
   VaultBalancePage,
   VaultEventPage,
@@ -147,6 +164,11 @@ export interface PageQuery {
   limit?: number;
 }
 
+export interface TokensQuery extends PageQuery {
+  /** Opaque cursor from a previous page; fetch the page after it. */
+  cursor?: string;
+}
+
 export interface PlanFunnelQuery {
   /** Inclusive start of the window in Unix seconds. */
   from?: number;
@@ -177,17 +199,53 @@ export interface PayflowClientOptions {
   fetch?: typeof globalThis.fetch;
 }
 
+/** The rate-limit window reported by a response's standard headers. */
+export interface RateLimitInfo {
+  /** Requests left in this window, or null when the header is absent. */
+  remaining: number | null;
+  /** Seconds until the window resets, or null when the header is absent. */
+  resetSeconds: number | null;
+  /** Requests allowed per window, or null when the policy header is absent. */
+  limit: number | null;
+  /** Window length in seconds, or null when the policy header is absent. */
+  windowSeconds: number | null;
+}
+
+/** Read a draft-8 `RateLimit` / `RateLimit-Policy` parameter from the response. */
+function rateLimitOf(headers: Headers): RateLimitInfo {
+  const limit = headers.get("ratelimit") ?? "";
+  const policy = headers.get("ratelimit-policy") ?? "";
+  const policyValue = /;\s*q=(\d+)/.exec(policy)?.[1];
+  const windowValue = /;\s*w=(\d+)/.exec(policy)?.[1];
+  const remainingValue = /;\s*r=(\d+)/.exec(limit)?.[1];
+  const resetValue = /;\s*t=(\d+)/.exec(limit)?.[1];
+  return {
+    remaining: remainingValue === undefined ? null : Number(remainingValue),
+    resetSeconds: resetValue === undefined ? null : Number(resetValue),
+    limit: policyValue === undefined ? null : Number(policyValue),
+    windowSeconds: windowValue === undefined ? null : Number(windowValue),
+  };
+}
+
 /** Raised when the API answers with a non-2xx status. */
 export class PayflowApiError extends Error {
   readonly status: number;
   /** Parsed JSON body when it was valid JSON, otherwise the raw text. */
   readonly body: unknown;
+  /** The rate-limit window the response reported, when it carried the headers. */
+  readonly rateLimit: RateLimitInfo;
 
-  constructor(status: number, body: unknown) {
+  constructor(status: number, body: unknown, rateLimit?: RateLimitInfo) {
     super(`payflow api responded with status ${status}`);
     this.name = "PayflowApiError";
     this.status = status;
     this.body = body;
+    this.rateLimit = rateLimit ?? {
+      remaining: null,
+      resetSeconds: null,
+      limit: null,
+      windowSeconds: null,
+    };
   }
 }
 
@@ -222,7 +280,7 @@ export class PayflowClient {
       }
     }
     if (!res.ok) {
-      throw new PayflowApiError(res.status, body);
+      throw new PayflowApiError(res.status, body, rateLimitOf(res.headers));
     }
     return body as T;
   }
@@ -266,6 +324,21 @@ export class PayflowClient {
 
   plan(id: number): Promise<PlanRow> {
     return this.get<PlanRow>(`${API_PATH}/plans/${id}`);
+  }
+
+  /** Look up up to 50 plans in one request; missing ids carry a per-id error. */
+  batchPlans(ids: (number | string)[]): Promise<BatchPlansResponse> {
+    return this.post<BatchPlansResponse>(`${API_PATH}/plans/batch`, { ids });
+  }
+
+  /** The tokens plans are priced in, with their symbol, name and decimals. */
+  tokens(query: TokensQuery = {}): Promise<TokenPage> {
+    return this.get<TokenPage>(`${API_PATH}/tokens`, query);
+  }
+
+  /** One token's metadata, by contract id or `native`. */
+  token(id: string): Promise<TokenMetadata> {
+    return this.get<TokenMetadata>(`${API_PATH}/tokens/${encodeURIComponent(id)}`);
   }
 
   planStats(id: number): Promise<PlanStatsResponse> {
@@ -314,6 +387,11 @@ export class PayflowClient {
 
   due(query: PageQuery = {}): Promise<DuePage> {
     return this.get<DuePage>(`${API_PATH}/due`, query);
+  }
+
+  /** Events whose projection failed, kept in the dead-letter table for inspection. */
+  deadLetters(query: PageQuery & { cursor?: string } = {}): Promise<DeadLetterPage> {
+    return this.get<DeadLetterPage>(`${API_PATH}/dead-letters`, query);
   }
 
   merchantSummary(address: string): Promise<MerchantSummary> {
@@ -369,7 +447,7 @@ export class PayflowClient {
   /** The merchant's churn report: starts and departures per time bucket. */
   merchantChurn(
     address: string,
-    query: { bucket?: ChurnBucketSize; limit?: number } = {},
+    query: { bucket?: ChurnBucketSize; limit?: number; days?: number } = {},
   ): Promise<MerchantChurnResponse> {
     return this.get<MerchantChurnResponse>(
       `${API_PATH}/merchants/${encodeURIComponent(address)}/churn`,
@@ -398,6 +476,16 @@ export class PayflowClient {
   }
 
   /**
+   * A wallet home screen in one call: the subscriber's active mandates, the
+   * next charge of each, and the last indexed vault balances.
+   */
+  subscriberDashboard(address: string): Promise<SubscriberDashboard> {
+    return this.get<SubscriberDashboard>(
+      `${API_PATH}/subscribers/${encodeURIComponent(address)}/dashboard`,
+    );
+  }
+
+  /**
    * The charges this subscriber will be billed over the next `days`, merged
    * across every active mandate and ordered by when each one falls due.
    *
@@ -409,6 +497,21 @@ export class PayflowClient {
     return this.get<UpcomingChargesResponse>(
       `${API_PATH}/subscribers/${encodeURIComponent(address)}/upcoming`,
       days !== undefined ? { days } : undefined,
+    );
+  }
+
+  /**
+   * Erase this subscriber's personal data from the read-side projection
+   * (GDPR right-to-erasure). Requires the subscriber's SEP-10 bearer token;
+   * the token's subject must equal `address`.
+   */
+  eraseSubscriberData(address: string, bearerToken: string): Promise<SubscriberErasure> {
+    return this.request<SubscriberErasure>(
+      new URL(`${API_PATH}/subscribers/${encodeURIComponent(address)}/data`, this.baseUrl),
+      {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${bearerToken}` },
+      },
     );
   }
 

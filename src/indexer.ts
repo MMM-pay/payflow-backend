@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { rpc, StrKey, xdr } from "@stellar/stellar-sdk";
+import { nativeToScVal, rpc, StrKey, xdr } from "@stellar/stellar-sdk";
 import type { Config, NetworkConfig } from "./config.ts";
 import type { Storage } from "./lib/store/types.ts";
 import { asStorage } from "./lib/store/index.ts";
@@ -81,6 +81,16 @@ function groupByLedger(events: readonly rpc.Api.EventResponse[]): rpc.Api.EventR
     }
     current.push(event);
   }
+  // Apply each ledger's events in the same stable order a local rebuild reads
+  // them back in (`ledger, event_id`). Two events in one ledger can touch the
+  // same row, so the order decides the final projection.
+  for (const ledgerEvents of ledgers) {
+    ledgerEvents.sort((left, right) => {
+      const a = eventIdOf(left);
+      const b = eventIdOf(right);
+      return a < b ? -1 : a > b ? 1 : 0;
+    });
+  }
   return ledgers;
 }
 
@@ -121,6 +131,14 @@ function lifecycleStatus(row: LifecycleRow): { status: string; endedBy: string |
 
 /** RPC caps a single getEvents window; stay well inside it. */
 const LEDGER_WINDOW_MAX = 8_000;
+/**
+ * Recent indexed ledgers whose hashes are kept for reorg detection (#236).
+ * The window bounds both the stored rows and the conservative rollback when
+ * the RPC cannot provide the old chain's hashes for an exact fork point.
+ */
+export const REORG_WINDOW_LEDGERS = 64;
+/** Ledgers requested per `getLedgers` page when tracking hashes. */
+const LEDGER_HASH_PAGE = 200;
 /** Ledgers per batch when `INDEXER_BATCH_SIZE` is not set. */
 const DEFAULT_BATCH_SIZE = LEDGER_WINDOW_MAX;
 const PAGE_LIMIT = 200;
@@ -145,12 +163,127 @@ function eventIdOf(raw: rpc.Api.EventResponse): string {
   );
 }
 
+/** Render a hash value (hex string, bytes, or XDR Hash) as a hex string. */
+function hashToHex(value: unknown): string | undefined {
+  if (typeof value === "string") return value === "" ? undefined : value;
+  if (value instanceof Uint8Array) return Buffer.from(value).toString("hex");
+  if (Array.isArray(value)) return Buffer.from(value as number[]).toString("hex");
+  if (value !== null && typeof value === "object") {
+    const candidate = value as { toXDR?: (encoding?: string) => unknown };
+    if (typeof candidate.toXDR === "function") {
+      try {
+        const encoded = candidate.toXDR("hex");
+        if (typeof encoded === "string" && encoded !== "") return encoded;
+        if (encoded instanceof Uint8Array) return Buffer.from(encoded).toString("hex");
+      } catch {
+        // Fall through to the generic string conversion below.
+      }
+    }
+    try {
+      const rendered = String(value);
+      if (rendered !== "" && rendered !== "[object Object]") return rendered;
+    } catch {
+      // Ignore values whose string conversion fails.
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Ledger hashes carried by `getLatestLedger`: `id` is the hash of the latest
+ * ledger and `headerXdr.previousLedgerHash` (when present) is the hash of the
+ * ledger just below it. Either may be absent in a minimal RPC response.
+ */
+function latestLedgerHashes(response: unknown): { latest?: string; previous?: string } {
+  const res = response as {
+    id?: unknown;
+    sequence?: unknown;
+    headerXdr?: { previousLedgerHash?: unknown } | null;
+  };
+  const latest = typeof res.id === "string" && res.id !== "" ? res.id : hashToHex(res.id);
+  const previous = hashToHex(res.headerXdr?.previousLedgerHash);
+  return {
+    ...(latest === undefined ? {} : { latest }),
+    ...(previous === undefined ? {} : { previous }),
+  };
+}
+
 /** The RPC calls the indexer makes. Narrow so tests can supply a fake. */
-export type IndexerRpc = Pick<rpc.Server, "getLatestLedger" | "getHealth" | "getEvents">;
+export type IndexerRpc = Pick<rpc.Server, "getLatestLedger" | "getHealth" | "getEvents"> &
+  Partial<Pick<rpc.Server, "getLedgers">>;
 
 /** A full-history archive able to re-serve a ledger range the RPC no longer
  * keeps. Only `getEvents` is needed (see `lib/stellar.ts`). */
 export type { Archive };
+
+/** What a targeted ledger-range backfill did. Counts are raw events. */
+export interface BackfillResult {
+  /** Contract events the range holds. */
+  events: number;
+  /** Events the projection was missing before this run. */
+  recovered: number;
+  /** Events that failed contract-spec validation; reported, not projected. */
+  mismatched: number;
+  /** Events whose projection threw; kept in `dead_letter_events`. */
+  deadLettered: number;
+}
+
+/**
+ * The lifecycle events whose effect depends on what is already projected. A
+ * backfill re-applies the retained ones after inserting older history, so an
+ * old event cannot override a newer one (see `replayLifecycle`).
+ */
+const LIFECYCLE_EVENTS: ReadonlySet<string> = new Set([
+  "plan_status_changed",
+  "pause_changed",
+  "cancelled",
+  "mandate_ended",
+  "mandate_completed",
+]);
+
+/** Retained events read per page while replaying lifecycle events. */
+const REPLAY_PAGE = 500;
+
+/** The columns of `events` needed to decode a retained event again. */
+interface StoredEventRow {
+  event_id: string;
+  contract_id: string;
+  ledger: number;
+  tx_hash: string;
+  topics: string;
+  data: string;
+  close_time: number | null;
+}
+
+/** Rebuild the raw RPC event a retained row was written from. */
+function storedEvent(row: StoredEventRow): rpc.Api.EventResponse {
+  return {
+    id: row.event_id,
+    contractId: row.contract_id,
+    ledger: row.ledger,
+    txHash: row.tx_hash,
+    topic: (JSON.parse(row.topics) as string[]).map((topic) => xdr.ScVal.fromXDR(topic, "base64")),
+    value: xdr.ScVal.fromXDR(row.data, "base64"),
+    ledgerClosedAt: row.close_time === null ? undefined : new Date(row.close_time * 1000).toISOString(),
+  } as unknown as rpc.Api.EventResponse;
+}
+
+/** The plan or mandate an event belongs to, or null for any other event. */
+function lifecycleSubject(e: DecodedEvent): string | null {
+  switch (e.name) {
+    case "plan_created":
+    case "plan_status_changed":
+      return `plan:${num(e.topics[1])}`;
+    case "subscribed":
+    case "pause_changed":
+    case "cancelled":
+    case "mandate_ended":
+    case "mandate_completed":
+      return `mandate:${num(e.topics[0])}`;
+    default:
+      return null;
+  }
+}
 
 /** What `apply` did with an event, so a pass can account for every one. */
 export type ApplyOutcome = "applied" | "mismatched" | "unknown";
@@ -216,6 +349,11 @@ export interface IndexerStatus {
    */
   corrections?: number;
   /**
+   * Events whose projection threw and was moved to the dead-letter table
+   * since process start. Reported on `/health`.
+   */
+  deadLetteredEvents?: number;
+  /**
    * How many days raw events are kept before they are pruned. Zero means
    * events are kept indefinitely. Set by the operator via
    * `RAW_EVENT_RETENTION_DAYS` (or `DATA_RETENTION_DAYS` as a fallback).
@@ -228,6 +366,15 @@ export interface IndexerStatus {
    * `events` table completed. Null until the first prune pass has run.
    */
   lastPrunedAt?: number | null;
+  /**
+   * Ledger reorganisations detected and reconciled since process start (#236).
+   * A growing count means the RPC's chain history changed beneath the
+   * projection; the indexer rebuilt from the fork ledger and re-read the
+   * affected ledgers.
+   */
+  reorgs?: number;
+  /** Last ledger kept as canonical when a reorg was reconciled, or null. */
+  lastReorgLedger?: number | null;
 }
 
 export class Indexer {
@@ -248,8 +395,11 @@ export class Indexer {
     paused: false,
     eventsLedger: 0,
     eventsLag: 0,
+    deadLetteredEvents: 0,
     rawEventRetentionDays: undefined,
     lastPrunedAt: null,
+    reorgs: 0,
+    lastReorgLedger: null,
   };
   /** Events since process start that failed spec validation. */
   get mismatchedEvents(): number {
@@ -350,6 +500,8 @@ export class Indexer {
 
   /** The archive used to backfill a gap, if ARCHIVE_URL was configured. */
   private readonly archive: Archive | undefined;
+  /** Oldest ledger the RPC last reported serving; bounds hash tracking. */
+  private oldestLedgerSeen = 0;
 
   /**
    * Where the current progress interval started: the cursor, the wall-clock
@@ -502,6 +654,7 @@ export class Indexer {
   private async firstLedger(saved: number): Promise<number> {
     const health = await this.server.getHealth();
     const oldest = health.oldestLedger;
+    if (oldest > 0) this.oldestLedgerSeen = oldest;
     const startSetting = "startLedger" in this.config ? this.config.startLedger : this.config.INDEXER_START_LEDGER;
     const wanted = saved > 0 ? saved : startSetting;
     if (wanted > 0 && wanted >= oldest) return wanted;
@@ -534,6 +687,257 @@ export class Indexer {
   }
 
   /**
+   * Persist the next ledger to fetch. The initial checkpoint is written
+   * before the first RPC window, and later checkpoints commit with their
+   * projected window.
+   */
+  private async checkpoint(nextLedger: number, storage: Storage = this.db): Promise<void> {
+    await storage.run(
+      `INSERT INTO cursor (id, last_ledger) VALUES (1, ?)
+       ON CONFLICT(id) DO UPDATE SET last_ledger = excluded.last_ledger`,
+      [nextLedger],
+    );
+  }
+
+  /** Where indexing starts when the database has no saved cursor. */
+  private get configuredStartLedger(): number {
+    return "startLedger" in this.config ? this.config.startLedger : this.config.INDEXER_START_LEDGER;
+  }
+
+  /** The oldest ledger the RPC serves, cached after the first read. */
+  private async knownOldestLedger(): Promise<number> {
+    if (this.oldestLedgerSeen > 0) return this.oldestLedgerSeen;
+    try {
+      const health = await this.server.getHealth();
+      const oldest = Number(health.oldestLedger);
+      if (Number.isFinite(oldest) && oldest > 0) {
+        this.oldestLedgerSeen = oldest;
+        return oldest;
+      }
+    } catch {
+      // Fall through: an unknown oldest ledger only widens the conservative
+      // floor used when an exact fork point is unavailable.
+    }
+    return 1;
+  }
+
+  /** Store one indexed ledger's hash for reorg detection (#236). */
+  private async saveLedgerHash(
+    ledger: number,
+    hash: string,
+    storage: Storage = this.db,
+  ): Promise<void> {
+    await storage.run(
+      `INSERT INTO ledger_hashes (ledger, hash) VALUES (?, ?)
+       ON CONFLICT(ledger) DO UPDATE SET hash = excluded.hash`,
+      [ledger, hash],
+    );
+  }
+
+  /**
+   * Read ledger hashes in [start, end) from `getLedgers`. Returns an empty map
+   * when the RPC has no `getLedgers` method or the range is empty. Pagination
+   * uses the response cursor; a page reaching `end` or an empty page ends the
+   * read, so overlapping pages cannot loop.
+   */
+  private async fetchLedgerHashes(
+    start: number,
+    end: number,
+  ): Promise<Map<number, string>> {
+    const hashes = new Map<number, string>();
+    const getLedgers = this.server.getLedgers;
+    if (!getLedgers || end <= start) return hashes;
+    let cursor: string | undefined;
+    for (let guard = 0; guard < 10_000; guard += 1) {
+      const request = cursor
+        ? { pagination: { cursor, limit: LEDGER_HASH_PAGE } }
+        : { startLedger: start, pagination: { limit: Math.min(LEDGER_HASH_PAGE, end - start) } };
+      const response = (await getLedgers.call(this.server, request as rpc.Api.GetLedgersRequest)) as unknown as {
+        ledgers?: Array<{ sequence?: number | string; hash?: string }>;
+        cursor?: unknown;
+      };
+      const ledgers = response.ledgers ?? [];
+      for (const entry of ledgers) {
+        const sequence = Number(entry.sequence);
+        if (
+          Number.isFinite(sequence) &&
+          sequence >= start &&
+          sequence < end &&
+          typeof entry.hash === "string" &&
+          entry.hash !== ""
+        ) {
+          hashes.set(sequence, entry.hash);
+        }
+      }
+      const last = ledgers[ledgers.length - 1];
+      const lastSequence = last ? Number(last.sequence) : Number.NaN;
+      const nextCursor = response.cursor;
+      if (
+        ledgers.length === 0 ||
+        !Number.isFinite(lastSequence) ||
+        lastSequence >= end - 1 ||
+        typeof nextCursor !== "string" ||
+        nextCursor === "" ||
+        nextCursor === cursor
+      ) {
+        break;
+      }
+      cursor = nextCursor;
+    }
+    return hashes;
+  }
+
+  /**
+   * Keep the hashes of the most recent indexed ledgers. Called at the end of
+   * a pass (and while caught up), so the next pass can compare them with the
+   * RPC's current chain. A failure here only logs: reorg detection retries on
+   * the next pass and never breaks indexing.
+   */
+  private async recordRecentLedgerHashes(cursor: number): Promise<void> {
+    if (!this.server.getLedgers || cursor <= 1) return;
+    try {
+      const oldest = await this.knownOldestLedger();
+      const end = cursor;
+      const start = Math.max(oldest, end - REORG_WINDOW_LEDGERS);
+      if (start >= end) return;
+      const hashes = await this.fetchLedgerHashes(start, end);
+      if (hashes.size === 0) return;
+      await this.db.transaction(async (storage) => {
+        for (const [ledger, hash] of hashes) {
+          await this.saveLedgerHash(ledger, hash, storage);
+        }
+        await storage.run("DELETE FROM ledger_hashes WHERE ledger < ?", [
+          end - REORG_WINDOW_LEDGERS,
+        ]);
+      });
+    } catch (err) {
+      logger.warn(
+        { err: err instanceof Error ? err.message : String(err) },
+        "could not record recent ledger hashes; reorg detection will retry",
+      );
+    }
+  }
+
+  /**
+   * Compare stored recent ledger hashes with the RPC's current chain. Returns
+   * the last ledger still canonical before the first mismatch (the fork point),
+   * or null when no stored hash diverged. When the exact predecessor hash is
+   * unavailable, the rollback is conservative: it rewinds one tracking window
+   * below the first mismatch, then re-indexes forward from the RPC, which is
+   * always safe because applies are idempotent.
+   */
+  private async detectReorg(
+    latestRes: rpc.Api.GetLatestLedgerResponse,
+    latest: number,
+    savedCursor: number,
+  ): Promise<number | null> {
+    const stored = await this.db.all<{ ledger: number | string; hash: string }>(
+      "SELECT ledger, hash FROM ledger_hashes ORDER BY ledger ASC",
+    );
+    if (stored.length === 0) return null;
+    const oldest = await this.knownOldestLedger();
+    const chain = new Map<number, string>();
+    const { latest: latestHash, previous: previousHash } = latestLedgerHashes(latestRes);
+    if (latestHash) chain.set(latest, latestHash);
+    if (previousHash && latest > 1) chain.set(latest - 1, previousHash);
+    if (this.server.getLedgers) {
+      const first = Number(stored[0]!.ledger);
+      const last = Number(stored[stored.length - 1]!.ledger);
+      const start = Math.max(oldest, first);
+      const end = Math.min(latest, last) + 1;
+      if (start < end && end > oldest) {
+        try {
+          const fetched = await this.fetchLedgerHashes(start, end);
+          for (const [ledger, hash] of fetched) chain.set(ledger, hash);
+        } catch (err) {
+          logger.warn(
+            { err: err instanceof Error ? err.message : String(err) },
+            "could not read ledger hashes for reorg check; continuing with available hashes",
+          );
+        }
+      }
+    }
+    let firstDivergent: number | null = null;
+    let lastMatched: number | null = null;
+    for (const row of stored) {
+      const sequence = Number(row.ledger);
+      const current = chain.get(sequence);
+      if (current !== undefined) {
+        if (row.hash !== current) {
+          firstDivergent = sequence;
+          break;
+        }
+        lastMatched = sequence;
+        continue;
+      }
+      // A stored ledger above the chain head no longer exists on this chain.
+      if (sequence > latest) {
+        firstDivergent = sequence;
+        break;
+      }
+      // Below the retention window (or unreadable without getLedgers): skip.
+    }
+    if (firstDivergent === null) return null;
+    let fork: number;
+    if (lastMatched !== null && lastMatched < firstDivergent) {
+      fork = lastMatched;
+    } else {
+      fork = firstDivergent - 1 - REORG_WINDOW_LEDGERS;
+    }
+    const floor = Math.max(
+      0,
+      oldest - 1,
+      this.configuredStartLedger > 0 ? this.configuredStartLedger - 1 : 0,
+    );
+    if (fork < floor) fork = floor;
+    if (fork > latest) fork = latest;
+    logger.warn(
+      {
+        forkLedger: fork,
+        firstDivergent,
+        lastMatched,
+        storedFrom: Number(stored[0]!.ledger),
+        storedTo: Number(stored[stored.length - 1]!.ledger),
+        latest,
+        savedCursor,
+      },
+      "ledger reorganisation detected",
+    );
+    return fork;
+  }
+
+  /**
+   * Reconcile the projection after a reorg: drop raw events from orphaned
+   * ledgers, rebuild the projection from the remaining canonical events, and
+   * rewind the cursor to the ledger after the fork so the next read re-indexes
+   * the new chain branch.
+   */
+  private async reconcileReorg(fork: number): Promise<void> {
+    const orphaned = await this.db.get<{ n: number | string }>(
+      "SELECT COUNT(*) AS n FROM events WHERE ledger > ?",
+      [fork],
+    );
+    await this.db.run("DELETE FROM events WHERE ledger > ?", [fork]);
+    await this.db.run("DELETE FROM ledger_hashes WHERE ledger > ?", [fork]);
+    const rebuilt = await this.rebuildProjections();
+    await this.checkpoint(fork + 1);
+    this.status.cursor = fork + 1;
+    this.status.reorgs = (this.status.reorgs ?? 0) + 1;
+    this.status.lastReorgLedger = fork;
+    await this.merchantCache.clear();
+    metrics.increment("indexer_reorgs", 1, { network: this.networkLabel });
+    logger.warn(
+      {
+        forkLedger: fork,
+        cursor: fork + 1,
+        orphanedEvents: Number(orphaned?.n ?? 0),
+        rebuiltEvents: rebuilt,
+      },
+      "projection reconciled after ledger reorganisation",
+    );
+  }
+
+  /**
    * Re-apply every contract event in [start, end) from the full-history
    * archive, then advance the cursor to `end`. Writes are idempotent, so a
    * backfill interrupted mid-range is replayed from the saved cursor on the
@@ -557,8 +961,15 @@ export class Indexer {
         }
         const pending = await this.retain(raw);
         if (!pending) continue;
-        const decoded = decodeEvent(raw);
-        if (decoded && (await this.apply(decoded)) !== "mismatched") applied += 1;
+        try {
+          const decoded = decodeEvent(raw);
+          if (decoded) {
+            if ((await this.apply(decoded)) !== "mismatched") applied += 1;
+          }
+        } catch (err) {
+          await this.recordDeadLetter(raw, null, err);
+          this.status.deadLetteredEvents = (this.status.deadLetteredEvents ?? 0) + 1;
+        }
         await this.markProjected([eventIdOf(raw)]);
       }
       if (pastEnd || (page.events ?? []).length === 0 || !page.cursor) break;
@@ -566,11 +977,7 @@ export class Indexer {
     }
     // Only advance after the whole gap is applied, so a retry replays it
     // safely: every apply path is idempotent.
-    await this.db.run(
-      `INSERT INTO cursor (id, last_ledger) VALUES (1, ?)
-       ON CONFLICT(id) DO UPDATE SET last_ledger = excluded.last_ledger`,
-      [end],
-    );
+    await this.checkpoint(end);
     this.status.cursor = end;
     return applied;
   }
@@ -579,15 +986,18 @@ export class Indexer {
    * Fetch every page of one ledger window from RPC and return all events.
    * Cursor pages cannot carry `endLedger`, so events at or past `end` are
    * dropped here; a short page does not prove the range is exhausted, only an
-   * empty page or the range end does.
+   * empty page or the range end does. `source` defaults to the RPC; `accept`
+   * drops events before they are retained, for a source that ignores filters.
    */
   private async fetchWindow(
     start: number,
     end: number,
     filters: rpc.Api.EventFilter[],
+    source: Archive = this.server,
+    accept: (raw: rpc.Api.EventResponse) => boolean = () => true,
   ): Promise<rpc.Api.EventResponse[]> {
     const collected: rpc.Api.EventResponse[] = [];
-    let page = await this.server.getEvents({
+    let page = await source.getEvents({
       startLedger: start,
       endLedger: end,
       filters,
@@ -602,6 +1012,7 @@ export class Indexer {
           pastEnd = true;
           break;
         }
+        if (!accept(raw)) continue;
         collected.push(raw);
         retained.push(raw);
       }
@@ -609,9 +1020,148 @@ export class Indexer {
         await this.retainAll(ledgerEvents);
       }
       if (pastEnd || (page.events ?? []).length === 0 || !page.cursor) break;
-      page = await this.server.getEvents({ cursor: page.cursor, filters, limit: PAGE_LIMIT });
+      page = await source.getEvents({ cursor: page.cursor, filters, limit: PAGE_LIMIT });
     }
     return collected;
+  }
+
+  /**
+   * Reprocess the inclusive ledger range [from, to] without moving the cursor
+   * (#237), to recover from a gap without a full reindex.
+   *
+   * Every event in the range is applied, including ones already projected:
+   * the writes are idempotent. The range must lie behind the cursor, because
+   * the regular passes have yet to read anything at or past it. Ledgers the
+   * RPC no longer serves are read from the archive when one is configured;
+   * otherwise the range is refused before anything is written.
+   *
+   * Each window commits on its own, so an interrupted run keeps the windows
+   * it finished and can simply be run again.
+   */
+  async backfillRange(from: number, to: number): Promise<BackfillResult> {
+    if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from < 1 || to < from) {
+      throw new Error(`invalid ledger range [${from}, ${to}]: expected 1 <= from <= to`);
+    }
+    const saved = await this.db.get<{ last_ledger: number }>(
+      "SELECT last_ledger FROM cursor WHERE id = 1",
+    );
+    const cursor = Number(saved?.last_ledger ?? 0);
+    if (to >= cursor) {
+      throw new Error(
+        `ledger ${to} has not been indexed yet (the next ledger to read is ${cursor}); only ledgers behind the cursor can be backfilled`,
+      );
+    }
+    const oldest = Number((await this.server.getHealth()).oldestLedger);
+    if (from < oldest && !this.archive) {
+      throw new Error(
+        `the RPC only serves ledgers from ${oldest}; configure ARCHIVE_URL to backfill from ${from}`,
+      );
+    }
+
+    const contracts = new Set(this.contractIds());
+    const filters: rpc.Api.EventFilter[] = [{ type: "contract", contractIds: [...contracts] }];
+    // The archive ignores filters, so other contracts' events are dropped here.
+    const ours = (raw: rpc.Api.EventResponse): boolean =>
+      contracts.has(raw.contractId?.toString() ?? "");
+    const total: BackfillResult = { events: 0, recovered: 0, mismatched: 0, deadLettered: 0 };
+    const stop = to + 1;
+    for (let start = from; start < stop; ) {
+      const archived = start < oldest;
+      const end = Math.min(start + this.batchSize, stop, archived ? oldest : stop);
+      const source = archived && this.archive ? this.archive : this.server;
+      const events = await this.fetchWindow(start, end, filters, source, ours);
+      const window = await this.db.transaction((storage) =>
+        this.applyBackfill(events, start, storage),
+      );
+      total.events += window.events;
+      total.recovered += window.recovered;
+      total.mismatched += window.mismatched;
+      total.deadLettered += window.deadLettered;
+      logger.info({ network: this.networkLabel, from: start, to: end - 1, ...window }, "backfilled ledger range");
+      start = end;
+    }
+    this.status.deadLetteredEvents = (this.status.deadLetteredEvents ?? 0) + total.deadLettered;
+    return total;
+  }
+
+  /** Apply one backfilled window inside the caller's transaction. */
+  private async applyBackfill(
+    events: readonly rpc.Api.EventResponse[],
+    start: number,
+    storage: Storage,
+  ): Promise<BackfillResult> {
+    const result: BackfillResult = { events: 0, recovered: 0, mismatched: 0, deadLettered: 0 };
+    const seen = new Set<string>();
+    const subjects = new Set<string>();
+    // Recovered history is not news: collect the notifications and drop them.
+    const notifications: DecodedEvent[] = [];
+    for (const ledgerEvents of groupByLedger(events)) {
+      result.recovered += (await this.pendingEventIds(ledgerEvents, storage)).size;
+      for (const raw of ledgerEvents) {
+        const eventId = eventIdOf(raw);
+        if (seen.has(eventId)) continue;
+        seen.add(eventId);
+        result.events += 1;
+        let decoded: DecodedEvent | null = null;
+        try {
+          decoded = decodeEvent(raw);
+          if (!decoded) continue;
+          if ((await this.apply(decoded, storage, notifications)) === "mismatched") {
+            result.mismatched += 1;
+            continue;
+          }
+          const subject = lifecycleSubject(decoded);
+          if (subject !== null) subjects.add(subject);
+        } catch (err) {
+          await this.recordDeadLetter(raw, decoded, err, storage);
+          result.deadLettered += 1;
+        }
+      }
+      await this.markProjected(ledgerEvents.map(eventIdOf), storage);
+    }
+    if (subjects.size > 0) await this.replayLifecycle(start, subjects, storage);
+    return result;
+  }
+
+  /**
+   * Re-apply, in ledger order, the retained lifecycle events from `start` on
+   * that belong to `subjects`. A backfill inserts history older than what is
+   * already projected: without this an old `plan_status_changed` would
+   * override a newer one, and a plan or mandate recovered after its own later
+   * events would miss them. Only plans and mandates the backfill touched are
+   * replayed, from the local `events` table.
+   */
+  private async replayLifecycle(
+    start: number,
+    subjects: ReadonlySet<string>,
+    storage: Storage,
+  ): Promise<void> {
+    // Topic 0 is the event name, so its encoding is a fixed prefix of `topics`.
+    const prefixes = [...LIFECYCLE_EVENTS].map(
+      (name) => `["${nativeToScVal(name, { type: "symbol" }).toXDR("base64")}"%`,
+    );
+    const names = prefixes.map(() => "topics LIKE ?").join(" OR ");
+    let ledger = start;
+    let eventId = "";
+    for (;;) {
+      const rows = await storage.all<StoredEventRow>(
+        `SELECT event_id, contract_id, ledger, tx_hash, topics, data, close_time FROM events
+          WHERE projected = 1 AND (ledger > ? OR (ledger = ? AND event_id > ?)) AND (${names})
+          ORDER BY ledger, event_id
+          LIMIT ?`,
+        [ledger, ledger, eventId, ...prefixes, REPLAY_PAGE],
+      );
+      for (const row of rows) {
+        const decoded = decodeEvent(storedEvent(row));
+        if (!decoded || !LIFECYCLE_EVENTS.has(decoded.name)) continue;
+        const subject = lifecycleSubject(decoded);
+        if (subject !== null && subjects.has(subject)) await this.apply(decoded, storage, []);
+      }
+      const last = rows[rows.length - 1];
+      if (!last || rows.length < REPLAY_PAGE) return;
+      ledger = Number(last.ledger);
+      eventId = last.event_id;
+    }
   }
 
   /**
@@ -673,16 +1223,51 @@ export class Indexer {
     const latestRes = await this.server.getLatestLedger();
     const latest = latestRes.sequence;
     const latestCloseTime = parseCloseTime((latestRes as { closeTime?: unknown }).closeTime);
-    const savedCursor = await this.db.get<{ last_ledger: number }>(
+    const savedRow = await this.db.get<{ last_ledger: number }>(
       "SELECT last_ledger FROM cursor WHERE id = 1",
     );
-    const start = await this.firstLedger(savedCursor?.last_ledger ?? 0);
+    let savedCursor = savedRow?.last_ledger ?? 0;
+    // A reorg can invalidate already-projected ledgers. Compare the stored
+    // recent ledger hashes with the RPC's current chain before reading new
+    // ledgers, reconcile the projection from the fork point, and continue from
+    // the rewritten branch in this same pass (#236).
+    if (savedCursor > 0) {
+      const fork = await this.detectReorg(latestRes, latest, savedCursor);
+      if (fork !== null) {
+        await this.reconcileReorg(fork);
+        savedCursor = fork + 1;
+      }
+    }
+    // When the RPC cannot list ledger hashes (`getLedgers`), keep the latest
+    // ledger id from `getLatestLedger` while caught up; this still detects a
+    // halted head whose hash changes or a chain head that moved backwards.
+    const topHash = latestLedgerHashes(latestRes).latest;
+    if (topHash && latest > 0 && (savedCursor === 0 || latest <= savedCursor + 1)) {
+      try {
+        await this.saveLedgerHash(latest, topHash);
+        await this.db.run("DELETE FROM ledger_hashes WHERE ledger < ?", [
+          Math.max(0, latest - REORG_WINDOW_LEDGERS),
+        ]);
+      } catch (err) {
+        logger.warn(
+          { err: err instanceof Error ? err.message : String(err) },
+          "could not record latest ledger hash; reorg detection will retry",
+        );
+      }
+    }
+    const start = await this.firstLedger(savedCursor);
+    // Record the chosen starting point before fetching. If the first RPC
+    // request fails and the node's retention window moves before the retry,
+    // firstLedger can now detect the gap instead of silently choosing a newer
+    // oldest ledger.
+    if (start > 0 && savedCursor !== start) await this.checkpoint(start);
 
     this.status.latest = latest;
-    if (start > latest) {
+    if (start >= latest) {
       this.status.cursor = start;
       this.updateFreshness(latestCloseTime, null, start, latest);
       await this.refreshEventsLedger();
+      await this.recordRecentLedgerHashes(start);
       await this.publishMetrics(0);
       return { applied: 0, mismatched: 0, cursor: start, latest };
     }
@@ -690,23 +1275,28 @@ export class Indexer {
     // endLedger is exclusive. Including `latest` would read a ledger that is
     // still being ingested and could miss part of it.
     const batchSize = this.batchSize;
-    const end = Math.min(start + batchSize, latest);
-    if (end <= start) {
-      this.status.cursor = start;
-      this.updateFreshness(latestCloseTime, null, start, latest);
-      await this.refreshEventsLedger();
-      await this.publishMetrics(0);
-      return { applied: 0, mismatched: 0, cursor: start, latest };
-    }
 
     const filters: rpc.Api.EventFilter[] = [
       { type: "contract", contractIds: this.contractIds() },
     ];
-    const concurrencySetting =
-      "INDEXER_FETCH_CONCURRENCY" in this.config
-        ? this.config.INDEXER_FETCH_CONCURRENCY
-        : undefined;
-    const concurrency = Math.max(1, concurrencySetting ?? 1);
+    let concurrencySetting: number | undefined;
+    if (
+      "INDEXER_CONCURRENCY" in this.config &&
+      typeof this.config.INDEXER_CONCURRENCY === "number"
+    ) {
+      concurrencySetting = this.config.INDEXER_CONCURRENCY;
+    } else if (
+      "indexerConcurrency" in this.config &&
+      typeof this.config.indexerConcurrency === "number"
+    ) {
+      concurrencySetting = this.config.indexerConcurrency;
+    } else if (
+      "INDEXER_FETCH_CONCURRENCY" in this.config &&
+      typeof this.config.INDEXER_FETCH_CONCURRENCY === "number"
+    ) {
+      concurrencySetting = this.config.INDEXER_FETCH_CONCURRENCY;
+    }
+    const concurrency = Math.max(1, Math.min(8, concurrencySetting ?? 1));
     const windows: Array<{ start: number; end: number }> = [];
     for (let s = start; s < latest && windows.length < concurrency; s += batchSize) {
       windows.push({ start: s, end: Math.min(s + batchSize, latest) });
@@ -733,6 +1323,7 @@ export class Indexer {
       const windowResult = await this.db.transaction(async (storage) => {
         let wApplied = 0;
         let wMismatched = 0;
+        let wDeadLettered = 0;
         let wLastSeenCloseTime: number | null = null;
         const notifications: DecodedEvent[] = [];
         const seenEventIds = new Set<string>();
@@ -746,30 +1337,41 @@ export class Indexer {
             if (!pendingEvents.has(eventId)) continue;
             const closeTime = parseCloseTime((raw as { ledgerClosedAt?: unknown }).ledgerClosedAt);
             if (closeTime !== null) wLastSeenCloseTime = closeTime;
-            const decoded = decodeEvent(raw);
-            if (!decoded) continue;
-            if ((await this.apply(decoded, storage, notifications)) !== "mismatched") wApplied += 1;
-            else wMismatched += 1;
+            let decoded: DecodedEvent | null = null;
+            try {
+              decoded = decodeEvent(raw);
+              if (!decoded) continue;
+              if ((await this.apply(decoded, storage, notifications)) !== "mismatched") wApplied += 1;
+              else wMismatched += 1;
+            } catch (err) {
+              await this.recordDeadLetter(raw, decoded, err, storage);
+              wDeadLettered += 1;
+            }
           }
           await this.markProjected([...pendingEvents], storage);
         }
 
-        await storage.run(
-          `INSERT INTO cursor (id, last_ledger) VALUES (1, ?)
-           ON CONFLICT(id) DO UPDATE SET last_ledger = excluded.last_ledger`,
-          [nextCursor],
-        );
-        return { applied: wApplied, mismatched: wMismatched, lastSeenCloseTime: wLastSeenCloseTime, notifications };
+        await this.checkpoint(nextCursor, storage);
+        return {
+          applied: wApplied,
+          mismatched: wMismatched,
+          deadLettered: wDeadLettered,
+          lastSeenCloseTime: wLastSeenCloseTime,
+          notifications,
+        };
       });
 
       applied += windowResult.applied;
       mismatched += windowResult.mismatched;
+      this.status.deadLetteredEvents =
+        (this.status.deadLetteredEvents ?? 0) + windowResult.deadLettered;
       if (windowResult.lastSeenCloseTime !== null) lastSeenCloseTime = windowResult.lastSeenCloseTime;
       for (const n of windowResult.notifications) this.events.emit("applied", n);
       cursor = nextCursor;
     }
 
     this.status.cursor = cursor;
+    await this.recordRecentLedgerHashes(cursor);
     this.updateFreshness(latestCloseTime, lastSeenCloseTime, cursor, latest);
     await this.refreshEventsLedger();
     // Windows applied before a failed fetch are real progress, so they count.
@@ -855,6 +1457,55 @@ export class Indexer {
     return pendingEvents;
   }
 
+  /**
+   * Move an event whose projection threw into the dead-letter table so the
+   * indexer can keep going instead of crashing the loop on the same event.
+   * The row keeps the original XDR payload and the error, and a replay updates
+   * the error and attempt count rather than duplicating it.
+   */
+  private async recordDeadLetter(
+    raw: rpc.Api.EventResponse,
+    decoded: DecodedEvent | null,
+    error: unknown,
+    storage: Storage = this.db,
+  ): Promise<void> {
+    const eventId = eventIdOf(raw);
+    const message = error instanceof Error ? error.message : String(error);
+    const failedAt = Math.floor(Date.now() / 1000);
+    logger.error(
+      { eventId, ledger: raw.ledger, txHash: raw.txHash, name: decoded?.name ?? null, err: error },
+      "event failed to project; dead-lettered",
+    );
+    try {
+      await storage.run(
+        `INSERT INTO dead_letter_events
+           (event_id, contract_id, ledger, tx_hash, event_index, topics, data, close_time, name, error, failed_at, attempts)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+         ON CONFLICT(event_id) DO UPDATE SET
+           error = excluded.error,
+           failed_at = excluded.failed_at,
+           name = excluded.name,
+           attempts = dead_letter_events.attempts + 1`,
+        [
+          eventId,
+          raw.contractId?.toString() ?? "",
+          raw.ledger,
+          raw.txHash,
+          raw.id ?? "",
+          JSON.stringify(raw.topic.map((topic) => topic.toXDR("base64"))),
+          raw.value.toXDR("base64"),
+          parseCloseTime((raw as { ledgerClosedAt?: unknown }).ledgerClosedAt),
+          decoded?.name ?? null,
+          message,
+          failedAt,
+        ],
+      );
+    } catch (deadLetterError) {
+      // A dead-letter write must not bring the indexer loop down either.
+      logger.error({ err: deadLetterError, eventId }, "failed to record dead-letter event");
+    }
+  }
+
   private async markProjected(eventIds: readonly string[], storage: Storage = this.db): Promise<void> {
     for (let i = 0; i < eventIds.length; i += RETAIN_CHUNK) {
       const chunk = eventIds.slice(i, i + RETAIN_CHUNK);
@@ -903,8 +1554,13 @@ export class Indexer {
           value: xdr.ScVal.fromXDR(row.data, "base64"),
           ledgerClosedAt: row.close_time === null ? undefined : new Date(row.close_time * 1000).toISOString(),
         } as unknown as rpc.Api.EventResponse;
-        const decoded = decodeEvent(raw);
-        if (decoded && (await this.apply(decoded, storage)) === "applied") applied += 1;
+        try {
+          const decoded = decodeEvent(raw);
+          if (decoded && (await this.apply(decoded, storage)) === "applied") applied += 1;
+        } catch (err) {
+          await this.recordDeadLetter(raw, null, err, storage);
+          this.status.deadLetteredEvents = (this.status.deadLetteredEvents ?? 0) + 1;
+        }
       }
       return applied;
     });
@@ -1262,9 +1918,13 @@ export class Indexer {
       details.fee = big(e.data.fee);
       details.chargesMade = String(e.data.charges_made);
     }
+    const erased = await storage.get<{ erased_at: number | null }>(
+      "SELECT erased_at FROM mandates WHERE id = ?",
+      [mandateId],
+    );
     await storage.run(
-      "INSERT OR IGNORE INTO mandate_timeline (mandate_id, tx_hash, kind, ledger, at, details) VALUES (?, ?, ?, ?, ?, ?)",
-      [mandateId, e.txHash, e.name, e.ledger, e.closeTime ?? null, JSON.stringify(details)],
+      "INSERT OR IGNORE INTO mandate_timeline (mandate_id, tx_hash, kind, ledger, at, details, erased_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      [mandateId, e.txHash, e.name, e.ledger, e.closeTime ?? null, JSON.stringify(details), erased?.erased_at ?? null],
     );
   }
 
@@ -1286,9 +1946,19 @@ export class Indexer {
     );
   }
 
+  /** The erasure timestamp recorded for a subscriber, or null if none. */
+  private async erasedAtOf(storage: Storage, subscriber: string): Promise<number | null> {
+    const row = await storage.get<{ erased_at: number }>(
+      "SELECT erased_at FROM subscriber_erasures WHERE subscriber = ?",
+      [subscriber],
+    );
+    return row?.erased_at ?? null;
+  }
+
   private async onSubscribed(e: SubscribedEvent, storage: Storage): Promise<void> {
     const [mandateId, subscriber, merchant] = e.topics;
     const id = num(mandateId);
+    const erasedAt = await this.erasedAtOf(storage, str(subscriber));
     const previous = await storage.get<ActivePlanSubscriber>(
       "SELECT plan_id, subscriber, status FROM mandates WHERE id = ?",
       [id],
@@ -1324,6 +1994,12 @@ export class Indexer {
     );
     if (!row) return;
     await updateActivePlanSubscriber(storage, previous, row);
+    if (erasedAt !== null) {
+      await storage.run(
+        "UPDATE mandates SET erased_at = ? WHERE id = ? AND erased_at IS NULL",
+        [erasedAt, id],
+      );
+    }
     // A `subscribed` event that arrives after its mandate's later events must
     // not reset the projection to its opening state: the charge rows and the
     // lifecycle timeline already hold what happened on chain. Both helpers
@@ -1406,6 +2082,7 @@ export class Indexer {
   private async onCharged(e: ChargedEvent, storage: Storage): Promise<void> {
     const [mandateId, subscriber, merchant] = e.topics;
     const id = num(mandateId);
+    const erasedAt = await this.erasedAtOf(storage, str(subscriber));
     await this.merchantCache.invalidate(str(merchant));
 
     await storage.run(
@@ -1446,6 +2123,16 @@ export class Indexer {
         num(e.data.charges_made),
       ],
     );
+    if (erasedAt !== null) {
+      await storage.run(
+        "UPDATE charges SET erased_at = ?, deleted_at = ? WHERE tx_hash = ? AND mandate_id = ? AND erased_at IS NULL",
+        [erasedAt, erasedAt, e.txHash, id],
+      );
+      await storage.run(
+        "UPDATE mandates SET erased_at = ? WHERE id = ? AND erased_at IS NULL",
+        [erasedAt, id],
+      );
+    }
   }
 
   /** `endedBy` records which side cancelled; completion leaves it null. */
@@ -1501,9 +2188,13 @@ export class Indexer {
     const at = e.closeTime;
     if (at === undefined || at === null) return;
     const [mandateId] = e.topics;
+    const erased = await storage.get<{ erased_at: number | null }>(
+      "SELECT erased_at FROM mandates WHERE id = ?",
+      [num(mandateId)],
+    );
     await storage.run(
-      `INSERT OR IGNORE INTO mandate_events (mandate_id, slot, merchant, kind, at, ledger)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+      `INSERT OR IGNORE INTO mandate_events (mandate_id, slot, merchant, kind, at, ledger, erased_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
       [
         num(mandateId),
         kind === "started" ? "start" : "departure",
@@ -1511,6 +2202,7 @@ export class Indexer {
         kind,
         at,
         e.ledger,
+        erased?.erased_at ?? null,
       ],
     );
   }
@@ -1539,6 +2231,8 @@ export class Indexer {
 
   private async onVaultEvent(e: DepositEvent | WithdrawEvent | DebitEvent, storage: Storage): Promise<void> {
     const [user, token, counterparty] = e.topics;
+    const subscriber = str(user);
+    const erasedAt = await this.erasedAtOf(storage, subscriber);
     await storage.run(
       `INSERT INTO vault_events
            (tx_hash, kind, "user", token, counterparty, amount, balance, ledger)
@@ -1547,7 +2241,7 @@ export class Indexer {
       [
         e.txHash,
         e.name,
-        str(user),
+        subscriber,
         str(token),
         counterparty === undefined ? null : str(counterparty),
         big(e.data.amount),
@@ -1555,6 +2249,13 @@ export class Indexer {
         e.ledger,
       ],
     );
+    if (erasedAt !== null) {
+      await storage.run(
+        `UPDATE vault_events SET erased_at = ?
+          WHERE tx_hash = ? AND kind = ? AND "user" = ? AND amount = ? AND erased_at IS NULL`,
+        [erasedAt, e.txHash, e.name, subscriber, big(e.data.amount)],
+      );
+    }
   }
 
   private async onFeeChanged(e: FeeChangedEvent, storage: Storage): Promise<void> {

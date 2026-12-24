@@ -113,6 +113,18 @@ export const METRIC_DEFINITIONS: MetricDefinition[] = [
     type: "gauge",
   },
   {
+    key: "indexer_rpc_failovers",
+    name: "payflow_indexer_rpc_failovers_total",
+    help: "Times the active Soroban RPC endpoint switched since the process started.",
+    type: "counter",
+  },
+  {
+    key: "indexer_reorgs",
+    name: "payflow_indexer_reorgs_total",
+    help: "Ledger reorganisations detected and reconciled by the indexer.",
+    type: "counter",
+  },
+  {
     key: "active_mandates",
     name: "payflow_active_mandates",
     help: "Mandates whose status is active in the projection.",
@@ -176,6 +188,12 @@ export const METRIC_DEFINITIONS: MetricDefinition[] = [
     key: "keeper_low_fee_balance",
     name: "payflow_keeper_low_fee_balance_total",
     help: "Times a keeper signing account XLM balance was observed below the configured minimum threshold.",
+    type: "counter",
+  },
+  {
+    key: "keeper_preflight_skips",
+    name: "payflow_keeper_preflight_skips_total",
+    help: "Mandates skipped before submission because the subscriber's vault balance was below the charge amount.",
     type: "counter",
   },
   {

@@ -270,10 +270,13 @@ test("SQLite and PostgreSQL return identical projection responses", { skip: !DAT
     DATABASE_URL!,
     `parity_${process.pid}_${randomBytes(4).toString("hex")}`,
   );
+  const originalNow = Date.now;
+  Date.now = () => 1_700_000_000_000;
   try {
     assert.deepEqual(await project(postgres), await project(sqlite));
     assert.deepEqual(await apiResponses(postgres), await apiResponses(sqlite));
   } finally {
+    Date.now = originalNow;
     await Promise.all([sqlite.close(), postgres.close()]);
   }
 });
