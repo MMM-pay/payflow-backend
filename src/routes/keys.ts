@@ -104,6 +104,7 @@ export function keysRouter(db: Storage, auth: Sep10Auth | undefined): Router {
       createdAt: now,
       lastUsedAt: null,
     };
+    res.locals.auditResourceId = inserted!.id;
     res.status(201).json(response);
   });
 

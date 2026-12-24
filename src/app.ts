@@ -26,6 +26,7 @@ import type { RpcStatus } from "./lib/stellar.ts";
 import type { WebhookDispatcher } from "./lib/webhooks.ts";
 import type { Sep10Auth } from "./routes/auth.ts";
 import { logger, requestForLog } from "./lib/logger.ts";
+import { auditWrites } from "./lib/audit.ts";
 import { queryOnly, rejectReadBody } from "./routes/validate.ts";
 import { metrics, publishBuildInfo, publishBusinessMetrics, publishIndexerMetrics } from "./lib/metrics.ts";
 import { withSpan } from "./lib/telemetry.ts";
@@ -823,7 +824,7 @@ export function createApp(
     ...((config.ADMIN_TOKENS ?? []) as AdminToken[]),
   ];
   if (adminTokens.length > 0 && admin) {
-    app.use("/admin", buildAdminRoutes(adminTokens, admin));
+    app.use("/admin", auditWrites(asStorage(defaultRuntime.db)), buildAdminRoutes(adminTokens, admin));
   }
 
   if (config.KEEPER_ENABLED && admin?.keeperHistory) {
