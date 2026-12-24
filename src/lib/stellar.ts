@@ -253,13 +253,15 @@ export class HttpArchive implements Archive {
 
   async getEvents(request: rpc.Api.GetEventsRequest): Promise<rpc.Api.GetEventsResponse> {
     const url = new URL(this.url);
-    url.searchParams.set("startLedger", String(request.startLedger));
+    // A cursor continues a range, so a paged request carries no start ledger.
+    if (request.startLedger !== undefined) url.searchParams.set("startLedger", String(request.startLedger));
     if (request.endLedger !== undefined) url.searchParams.set("endLedger", String(request.endLedger));
     if (request.limit !== undefined) url.searchParams.set("limit", String(request.limit));
     if (request.cursor) url.searchParams.set("cursor", request.cursor);
     const res = await fetch(url.toString(), { signal: AbortSignal.timeout(RPC_TIMEOUT_MS) });
     if (!res.ok) throw new Error(`archive ${this.url} responded ${res.status}`);
-    return (await res.json()) as rpc.Api.GetEventsResponse;
+    // Topics and values travel as base64 XDR, exactly as in an RPC answer.
+    return rpc.parseRawEvents((await res.json()) as rpc.Api.RawGetEventsResponse);
   }
 }
 

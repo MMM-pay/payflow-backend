@@ -7,6 +7,30 @@ All notable changes to payflow-backend. The format follows
 ## [Unreleased]
 
 ### Added
+- **Trustworthy indexer lag metric (#239).** `payflow_indexer_lag` is now absent
+  until the chain head is known instead of reporting `0`, and no longer spikes
+  to the whole chain height during the first pass after a restart. The new
+  `payflow_indexer_latest_ledger_timestamp_seconds` gauge says when the head was
+  last read, and the `PayflowIndexerHeadUnseen` alert fires when the lag is
+  frozen because the RPC is down or the indexer is paused.
+- **Backfill a ledger range on demand (#237).** `npm run cli -- backfill --from
+  <ledger> --to <ledger> --yes` reprocesses one range behind the cursor, without
+  moving it, to recover from a gap without a full reindex. Ledgers past the
+  RPC's retention are read from `ARCHIVE_URL`. Later lifecycle events are
+  re-applied afterwards, so recovered history never overrides newer state.
+- **Token list (#234).** `GET /api/tokens` lists the tokens plans are priced in
+  with their symbol, name and decimals, next to the existing
+  `GET /api/tokens/:id`.
+- **Bulk plan lookup (#233).** `POST /api/plans/batch` returns up to 50 plans in
+  one call, with a per-id error for ids that do not exist.
+- **`HttpArchive` decodes what it reads.** Archive answers carry base64 XDR,
+  which was handed to the indexer unparsed; it is now parsed like an RPC
+  answer, and a paged request no longer sends `startLedger=undefined`.
+- **`axios` is overridden to 1.21 or later**, which fixes GHSA-6746-99mh-37fc;
+  `@stellar/stellar-sdk` pins the affected 1.20.0.
+- **Daily active subscribers (#456).** `GET /api/merchants/:address/dau` returns
+  the distinct subscribers with an active mandate on each UTC day, for up to 90
+  days. Paused time does not count.
 - **RFC 3339 timestamps in `/api/v2` (#232).** The v2 serializer writes every
   integer timestamp as an RFC 3339 UTC string, and the OpenAPI document
   describes v2 with its own `…V2` schemas. Both are built from the list in

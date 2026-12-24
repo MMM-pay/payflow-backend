@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { rpc, StrKey, xdr } from "@stellar/stellar-sdk";
+import { nativeToScVal, rpc, StrKey, xdr } from "@stellar/stellar-sdk";
 import type { Config, NetworkConfig } from "./config.ts";
 import type { Storage } from "./lib/store/types.ts";
 import { asStorage } from "./lib/store/index.ts";
@@ -216,6 +216,75 @@ export type IndexerRpc = Pick<rpc.Server, "getLatestLedger" | "getHealth" | "get
  * keeps. Only `getEvents` is needed (see `lib/stellar.ts`). */
 export type { Archive };
 
+/** What a targeted ledger-range backfill did. Counts are raw events. */
+export interface BackfillResult {
+  /** Contract events the range holds. */
+  events: number;
+  /** Events the projection was missing before this run. */
+  recovered: number;
+  /** Events that failed contract-spec validation; reported, not projected. */
+  mismatched: number;
+  /** Events whose projection threw; kept in `dead_letter_events`. */
+  deadLettered: number;
+}
+
+/**
+ * The lifecycle events whose effect depends on what is already projected. A
+ * backfill re-applies the retained ones after inserting older history, so an
+ * old event cannot override a newer one (see `replayLifecycle`).
+ */
+const LIFECYCLE_EVENTS: ReadonlySet<string> = new Set([
+  "plan_status_changed",
+  "pause_changed",
+  "cancelled",
+  "mandate_ended",
+  "mandate_completed",
+]);
+
+/** Retained events read per page while replaying lifecycle events. */
+const REPLAY_PAGE = 500;
+
+/** The columns of `events` needed to decode a retained event again. */
+interface StoredEventRow {
+  event_id: string;
+  contract_id: string;
+  ledger: number;
+  tx_hash: string;
+  topics: string;
+  data: string;
+  close_time: number | null;
+}
+
+/** Rebuild the raw RPC event a retained row was written from. */
+function storedEvent(row: StoredEventRow): rpc.Api.EventResponse {
+  return {
+    id: row.event_id,
+    contractId: row.contract_id,
+    ledger: row.ledger,
+    txHash: row.tx_hash,
+    topic: (JSON.parse(row.topics) as string[]).map((topic) => xdr.ScVal.fromXDR(topic, "base64")),
+    value: xdr.ScVal.fromXDR(row.data, "base64"),
+    ledgerClosedAt: row.close_time === null ? undefined : new Date(row.close_time * 1000).toISOString(),
+  } as unknown as rpc.Api.EventResponse;
+}
+
+/** The plan or mandate an event belongs to, or null for any other event. */
+function lifecycleSubject(e: DecodedEvent): string | null {
+  switch (e.name) {
+    case "plan_created":
+    case "plan_status_changed":
+      return `plan:${num(e.topics[1])}`;
+    case "subscribed":
+    case "pause_changed":
+    case "cancelled":
+    case "mandate_ended":
+    case "mandate_completed":
+      return `mandate:${num(e.topics[0])}`;
+    default:
+      return null;
+  }
+}
+
 /** What `apply` did with an event, so a pass can account for every one. */
 export type ApplyOutcome = "applied" | "mismatched" | "unknown";
 
@@ -234,6 +303,13 @@ export interface TickResult {
 export interface IndexerStatus {
   cursor: number;
   latest: number;
+  /**
+   * Unix seconds when `latest` was last read from the RPC. The lag is computed
+   * from `latest`, so it freezes when the RPC stops answering or the indexer is
+   * paused; this is what tells a frozen lag from a current one. 0 when a pass
+   * has tried and none has succeeded, null when no pass has run.
+   */
+  latestSeenAt?: number | null;
   lastRunAt: number | null;
   lastError: string | null;
   /**
@@ -318,6 +394,7 @@ export class Indexer {
   readonly status: IndexerStatus = {
     cursor: 0,
     latest: 0,
+    latestSeenAt: null,
     lastRunAt: null,
     lastError: null,
     mismatchedEvents: 0,
@@ -917,15 +994,18 @@ export class Indexer {
    * Fetch every page of one ledger window from RPC and return all events.
    * Cursor pages cannot carry `endLedger`, so events at or past `end` are
    * dropped here; a short page does not prove the range is exhausted, only an
-   * empty page or the range end does.
+   * empty page or the range end does. `source` defaults to the RPC; `accept`
+   * drops events before they are retained, for a source that ignores filters.
    */
   private async fetchWindow(
     start: number,
     end: number,
     filters: rpc.Api.EventFilter[],
+    source: Archive = this.server,
+    accept: (raw: rpc.Api.EventResponse) => boolean = () => true,
   ): Promise<rpc.Api.EventResponse[]> {
     const collected: rpc.Api.EventResponse[] = [];
-    let page = await this.server.getEvents({
+    let page = await source.getEvents({
       startLedger: start,
       endLedger: end,
       filters,
@@ -940,6 +1020,7 @@ export class Indexer {
           pastEnd = true;
           break;
         }
+        if (!accept(raw)) continue;
         collected.push(raw);
         retained.push(raw);
       }
@@ -947,9 +1028,148 @@ export class Indexer {
         await this.retainAll(ledgerEvents);
       }
       if (pastEnd || (page.events ?? []).length === 0 || !page.cursor) break;
-      page = await this.server.getEvents({ cursor: page.cursor, filters, limit: PAGE_LIMIT });
+      page = await source.getEvents({ cursor: page.cursor, filters, limit: PAGE_LIMIT });
     }
     return collected;
+  }
+
+  /**
+   * Reprocess the inclusive ledger range [from, to] without moving the cursor
+   * (#237), to recover from a gap without a full reindex.
+   *
+   * Every event in the range is applied, including ones already projected:
+   * the writes are idempotent. The range must lie behind the cursor, because
+   * the regular passes have yet to read anything at or past it. Ledgers the
+   * RPC no longer serves are read from the archive when one is configured;
+   * otherwise the range is refused before anything is written.
+   *
+   * Each window commits on its own, so an interrupted run keeps the windows
+   * it finished and can simply be run again.
+   */
+  async backfillRange(from: number, to: number): Promise<BackfillResult> {
+    if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from < 1 || to < from) {
+      throw new Error(`invalid ledger range [${from}, ${to}]: expected 1 <= from <= to`);
+    }
+    const saved = await this.db.get<{ last_ledger: number }>(
+      "SELECT last_ledger FROM cursor WHERE id = 1",
+    );
+    const cursor = Number(saved?.last_ledger ?? 0);
+    if (to >= cursor) {
+      throw new Error(
+        `ledger ${to} has not been indexed yet (the next ledger to read is ${cursor}); only ledgers behind the cursor can be backfilled`,
+      );
+    }
+    const oldest = Number((await this.server.getHealth()).oldestLedger);
+    if (from < oldest && !this.archive) {
+      throw new Error(
+        `the RPC only serves ledgers from ${oldest}; configure ARCHIVE_URL to backfill from ${from}`,
+      );
+    }
+
+    const contracts = new Set(this.contractIds());
+    const filters: rpc.Api.EventFilter[] = [{ type: "contract", contractIds: [...contracts] }];
+    // The archive ignores filters, so other contracts' events are dropped here.
+    const ours = (raw: rpc.Api.EventResponse): boolean =>
+      contracts.has(raw.contractId?.toString() ?? "");
+    const total: BackfillResult = { events: 0, recovered: 0, mismatched: 0, deadLettered: 0 };
+    const stop = to + 1;
+    for (let start = from; start < stop; ) {
+      const archived = start < oldest;
+      const end = Math.min(start + this.batchSize, stop, archived ? oldest : stop);
+      const source = archived && this.archive ? this.archive : this.server;
+      const events = await this.fetchWindow(start, end, filters, source, ours);
+      const window = await this.db.transaction((storage) =>
+        this.applyBackfill(events, start, storage),
+      );
+      total.events += window.events;
+      total.recovered += window.recovered;
+      total.mismatched += window.mismatched;
+      total.deadLettered += window.deadLettered;
+      logger.info({ network: this.networkLabel, from: start, to: end - 1, ...window }, "backfilled ledger range");
+      start = end;
+    }
+    this.status.deadLetteredEvents = (this.status.deadLetteredEvents ?? 0) + total.deadLettered;
+    return total;
+  }
+
+  /** Apply one backfilled window inside the caller's transaction. */
+  private async applyBackfill(
+    events: readonly rpc.Api.EventResponse[],
+    start: number,
+    storage: Storage,
+  ): Promise<BackfillResult> {
+    const result: BackfillResult = { events: 0, recovered: 0, mismatched: 0, deadLettered: 0 };
+    const seen = new Set<string>();
+    const subjects = new Set<string>();
+    // Recovered history is not news: collect the notifications and drop them.
+    const notifications: DecodedEvent[] = [];
+    for (const ledgerEvents of groupByLedger(events)) {
+      result.recovered += (await this.pendingEventIds(ledgerEvents, storage)).size;
+      for (const raw of ledgerEvents) {
+        const eventId = eventIdOf(raw);
+        if (seen.has(eventId)) continue;
+        seen.add(eventId);
+        result.events += 1;
+        let decoded: DecodedEvent | null = null;
+        try {
+          decoded = decodeEvent(raw);
+          if (!decoded) continue;
+          if ((await this.apply(decoded, storage, notifications)) === "mismatched") {
+            result.mismatched += 1;
+            continue;
+          }
+          const subject = lifecycleSubject(decoded);
+          if (subject !== null) subjects.add(subject);
+        } catch (err) {
+          await this.recordDeadLetter(raw, decoded, err, storage);
+          result.deadLettered += 1;
+        }
+      }
+      await this.markProjected(ledgerEvents.map(eventIdOf), storage);
+    }
+    if (subjects.size > 0) await this.replayLifecycle(start, subjects, storage);
+    return result;
+  }
+
+  /**
+   * Re-apply, in ledger order, the retained lifecycle events from `start` on
+   * that belong to `subjects`. A backfill inserts history older than what is
+   * already projected: without this an old `plan_status_changed` would
+   * override a newer one, and a plan or mandate recovered after its own later
+   * events would miss them. Only plans and mandates the backfill touched are
+   * replayed, from the local `events` table.
+   */
+  private async replayLifecycle(
+    start: number,
+    subjects: ReadonlySet<string>,
+    storage: Storage,
+  ): Promise<void> {
+    // Topic 0 is the event name, so its encoding is a fixed prefix of `topics`.
+    const prefixes = [...LIFECYCLE_EVENTS].map(
+      (name) => `["${nativeToScVal(name, { type: "symbol" }).toXDR("base64")}"%`,
+    );
+    const names = prefixes.map(() => "topics LIKE ?").join(" OR ");
+    let ledger = start;
+    let eventId = "";
+    for (;;) {
+      const rows = await storage.all<StoredEventRow>(
+        `SELECT event_id, contract_id, ledger, tx_hash, topics, data, close_time FROM events
+          WHERE projected = 1 AND (ledger > ? OR (ledger = ? AND event_id > ?)) AND (${names})
+          ORDER BY ledger, event_id
+          LIMIT ?`,
+        [ledger, ledger, eventId, ...prefixes, REPLAY_PAGE],
+      );
+      for (const row of rows) {
+        const decoded = decodeEvent(storedEvent(row));
+        if (!decoded || !LIFECYCLE_EVENTS.has(decoded.name)) continue;
+        const subject = lifecycleSubject(decoded);
+        if (subject !== null && subjects.has(subject)) await this.apply(decoded, storage, []);
+      }
+      const last = rows[rows.length - 1];
+      if (!last || rows.length < REPLAY_PAGE) return;
+      ledger = Number(last.ledger);
+      eventId = last.event_id;
+    }
   }
 
   /**
@@ -1008,6 +1228,7 @@ export class Indexer {
       return { applied: 0, mismatched: 0, cursor: this.status.cursor, latest: this.status.latest };
     }
     const startedAt = Date.now();
+    this.status.latestSeenAt ??= 0;
     const latestRes = await this.server.getLatestLedger();
     const latest = latestRes.sequence;
     const latestCloseTime = parseCloseTime((latestRes as { closeTime?: unknown }).closeTime);
@@ -1050,9 +1271,13 @@ export class Indexer {
     // oldest ledger.
     if (start > 0 && savedCursor !== start) await this.checkpoint(start);
 
+    // Set together, before the fetch below yields: a scrape during the first
+    // pass after a restart would otherwise see the new head against a cursor
+    // of 0 and report the whole chain as lag.
     this.status.latest = latest;
+    this.status.latestSeenAt = Math.floor(startedAt / 1000);
+    this.status.cursor = start;
     if (start >= latest) {
-      this.status.cursor = start;
       this.updateFreshness(latestCloseTime, null, start, latest);
       await this.refreshEventsLedger();
       await this.recordRecentLedgerHashes(start);

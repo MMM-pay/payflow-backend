@@ -293,6 +293,36 @@ const COMMAND_LIST: CommandSpec[] = [
     ],
   },
   {
+    name: "backfill",
+    summary: "Reprocess a ledger range without moving the cursor",
+    usage: "backfill --from <ledger> --to <ledger>",
+    positionals: [],
+    options: [
+      {
+        name: "from",
+        value: true,
+        placeholder: "<ledger>",
+        description: "First ledger to reprocess (required)",
+      },
+      {
+        name: "to",
+        value: true,
+        placeholder: "<ledger>",
+        description: "Last ledger to reprocess, inclusive (required)",
+      },
+      { name: "yes", description: "Confirm: re-apply the range's events to the projection" },
+    ],
+    notes: [
+      "Recovers events a gap left out, without a full reindex. The range must",
+      "lie behind the cursor, which is not moved. Every write is idempotent,",
+      "so running the same range twice leaves the projection unchanged.",
+      "Ledgers the RPC no longer serves are read from ARCHIVE_URL; without it",
+      "such a range is refused.",
+      "Uses the network's configured store, PostgreSQL included, unless",
+      "--database names a SQLite file. No webhook is sent for recovered events.",
+    ],
+  },
+  {
     name: "backup",
     summary: "Back up the SQLite database to a file",
     usage: "backup <path>",
@@ -1469,6 +1499,49 @@ async function reindexCommand(context: CommandContext): Promise<number> {
   }
 }
 
+/** A required, positive ledger option. */
+function ledgerOption(options: Record<string, string | true>, name: string): number {
+  const raw = optionValue(options, name);
+  if (raw === undefined) throw new CliError(`--${name} <ledger> is required`);
+  return positiveInt(raw, `--${name}`);
+}
+
+/** `backfill`: reprocess one ledger range, leaving the cursor where it is. */
+async function backfillCommand(context: CommandContext): Promise<number> {
+  const { deps, args, write, network } = context;
+  const from = ledgerOption(args.options, "from");
+  const to = ledgerOption(args.options, "to");
+  if (from > to) throw new CliError(`--from (${from}) must not be after --to (${to})`);
+  if (!flag(args.options, "yes")) {
+    throw new CliError(
+      "refusing to backfill without --yes: the range's events are re-applied to the projection",
+    );
+  }
+  const usePostgres =
+    network.databaseUrl !== undefined && optionValue(args.options, "database") === undefined;
+  const sqlite = usePostgres
+    ? undefined
+    : (deps.openDb ?? openDatabase)(databasePath(network, args.options));
+  const db = sqlite ? asStorage(sqlite) : await (deps.openStore ?? openStorage)(network);
+  try {
+    const rpc = (deps.rpc ?? makeRpc)(network);
+    const archive = network.archiveUrl ? new HttpArchive(network.archiveUrl) : undefined;
+    const indexer = new Indexer(db, rpc, network, undefined, archive);
+    const result = await indexer.backfillRange(from, to);
+    if (flag(args.options, "json")) {
+      emitJson(context, { network: network.name, from, to, ...result });
+    } else {
+      write(
+        `backfilled ${network.name} ledgers ${from}-${to}: ${result.events} event(s) read, ${result.recovered} recovered, ${result.mismatched} mismatched, ${result.deadLettered} dead-lettered`,
+      );
+    }
+    // An event that could not be projected leaves the gap partly open.
+    return result.mismatched + result.deadLettered > 0 ? 1 : 0;
+  } finally {
+    await db.close();
+  }
+}
+
 async function backupCommand(context: CommandContext): Promise<number> {
   const { deps, args, write } = context;
   const openDb = deps.openDb ?? openDatabase;
@@ -1548,6 +1621,8 @@ async function runCommand(context: CommandContext): Promise<number> {
       return chargeCommand(context);
     case "reindex":
       return reindexCommand(context);
+    case "backfill":
+      return backfillCommand(context);
     case "backup":
       return backupCommand(context);
     case "export":

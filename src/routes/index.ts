@@ -121,7 +121,7 @@ export function buildRoutes(
   r.use(notificationPreferencesRouter(db, auth));
   r.use(subscribersRouter(db, tokens, auth));
   r.use(statsRouter(db));
-  r.use(tokensRouter(tokens));
+  r.use(tokensRouter(db, tokens));
   r.use(keysRouter(db, auth));
   if (events) r.use(streamRouter(events, db));
   if (auth) r.use(authRouter(auth));

@@ -510,6 +510,32 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         },
       },
     },
+    [p("/plans/batch")]: {
+      post: {
+        tags: ["plans"],
+        summary: "Batch plan lookup",
+        description:
+          "Look up up to 50 plans by id in one request. The body is `{ \"ids\": [\"1\", \"2\"] }`. Plans that exist are returned in `plans`, keyed by their decimal id, including deactivated ones (`open: false`); ids that do not exist get an entry in `errors`. Repeated ids are de-duped. Public read endpoint: no authentication is required.",
+        operationId: `batchPlans${operationSuffix(root)}`,
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": { schema: { $ref: "#/components/schemas/BatchPlanRequest" } },
+          },
+        },
+        responses: {
+          "200": {
+            description: "The found plans and the per-id errors.",
+            content: {
+              "application/json": { schema: { $ref: "#/components/schemas/BatchPlansResponse" } },
+            },
+          },
+          "400": errorResponse(
+            'More than 50 ids (error.code = "too_many_ids"), a malformed body or id (error.code = "invalid_ids"), or an unknown query parameter (error.code = "invalid_request").',
+          ),
+        },
+      },
+    },
     [p("/plans/{id}")]: {
       get: {
         tags: ["plans"],
@@ -1368,6 +1394,48 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         },
       },
     },
+    [p("/merchants/{address}/dau")]: {
+      get: {
+        tags: ["merchants"],
+        summary: "A merchant's daily active subscribers",
+        description:
+          "Distinct subscribers with at least one mandate active for any part of each UTC day, oldest first. Paused, cancelled, ended and completed mandates do not count from the day after they stopped. Every day of the range is present, zeros included, except days that have not begun. The range is half-open and at most 90 days long; a longer one is a 400.",
+        operationId: `getMerchantDailyActiveSubscribers${operationSuffix(root)}`,
+        parameters: [
+          addressParameter(),
+          {
+            name: "from",
+            in: "query",
+            required: false,
+            description:
+              "Start of the range, in unix seconds or as an ISO 8601 date or date-time. The whole UTC day it falls in is counted. Defaults to 30 days ending with the day of `to`.",
+            schema: { type: "string" },
+          },
+          {
+            name: "to",
+            in: "query",
+            required: false,
+            description:
+              "End of the range (exclusive), in unix seconds or as an ISO 8601 date or date-time. A date without a time includes that day. Defaults to now.",
+            schema: { type: "string" },
+          },
+        ],
+        responses: {
+          "200": {
+            description: "One entry per day.",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "array",
+                  items: { $ref: "#/components/schemas/DailyActiveSubscribers" },
+                },
+              },
+            },
+          },
+          "400": invalidRequest(),
+        },
+      },
+    },
     [p("/merchants/{address}/revenue")]: {
       get: {
         tags: ["merchants"],
@@ -1651,6 +1719,34 @@ function apiPaths(root: string): Record<string, PathItemObject> {
             description: "The vault events.",
             content: {
               "application/json": { schema: { $ref: "#/components/schemas/VaultEvents" } },
+            },
+          },
+          "400": invalidRequest(),
+        },
+      },
+    },
+    [p("/tokens")]: {
+      get: {
+        tags: ["tokens"],
+        summary: "The tokens plans are priced in",
+        description:
+          "Every distinct token a plan is priced in, ordered by id, with its symbol, name and decimals. When a token contract cannot be read its three metadata fields are null and the rest of the list is unaffected.",
+        operationId: `listTokens${operationSuffix(root)}`,
+        parameters: [
+          {
+            name: "cursor",
+            in: "query",
+            required: false,
+            description: "Opaque cursor from the previous page's `nextCursor`.",
+            schema: { type: "string" },
+          },
+          limitParameter(),
+        ],
+        responses: {
+          "200": {
+            description: "A page of tokens.",
+            content: {
+              "application/json": { schema: { $ref: "#/components/schemas/TokenPage" } },
             },
           },
           "400": invalidRequest(),
@@ -2094,7 +2190,7 @@ function servicePaths(): Record<string, PathItemObject> {
         tags: ["service"],
         summary: "Prometheus metrics",
         description:
-          "The service's counters and gauges in the Prometheus text format. Only present when METRICS_ENABLED=true.",
+          "The service's counters and gauges in the Prometheus text format. Only present when METRICS_ENABLED=true. `payflow_indexer_lag` is how many ledgers the indexer is behind the chain head, per network; it is absent until the head is known, and `payflow_indexer_latest_ledger_timestamp_seconds` says when the head was last read.",
         operationId: "getMetrics",
         responses: {
           "200": {
@@ -2766,6 +2862,47 @@ function componentSchemas(): Record<string, SchemaObject> {
         },
       ],
     },
+    BatchPlanRequest: {
+      type: "object",
+      properties: {
+        ids: {
+          type: "array",
+          description: "Up to 50 plan ids, each a positive integer string (or integer).",
+          maxItems: 50,
+          items: {
+            oneOf: [
+              { type: "string", pattern: "^[0-9]+$" },
+              { type: "integer", minimum: 1 },
+            ],
+          },
+        },
+      },
+      required: ["ids"],
+    },
+    BatchPlanError: {
+      type: "object",
+      properties: {
+        code: { type: "string", example: "plan_not_found" },
+        message: { type: "string" },
+      },
+      required: ["code", "message"],
+    },
+    BatchPlansResponse: {
+      type: "object",
+      properties: {
+        plans: {
+          type: "object",
+          description: "Found plans, keyed by their decimal id.",
+          additionalProperties: { $ref: "#/components/schemas/Plan" },
+        },
+        errors: {
+          type: "object",
+          description: "Ids that do not exist, keyed by their decimal id.",
+          additionalProperties: { $ref: "#/components/schemas/BatchPlanError" },
+        },
+      },
+      required: ["plans", "errors"],
+    },
     BatchMandateRequest: {
       type: "object",
       properties: {
@@ -3121,6 +3258,18 @@ function componentSchemas(): Record<string, SchemaObject> {
         },
       },
       required: ["cohort", "size", "retention"],
+    },
+    DailyActiveSubscribers: {
+      type: "object",
+      properties: {
+        date: { type: "string", format: "date", description: "The UTC day, `YYYY-MM-DD`." },
+        active_subscribers: {
+          type: "integer",
+          minimum: 0,
+          description: "Distinct subscribers with a mandate active for any part of the day.",
+        },
+      },
+      required: ["date", "active_subscribers"],
     },
     MerchantCohorts: {
       type: "object",
@@ -3527,6 +3676,28 @@ function componentSchemas(): Record<string, SchemaObject> {
         events: { type: "array", items: { $ref: "#/components/schemas/VaultEvent" } },
       },
       required: ["address", "events"],
+    },
+    KnownToken: {
+      type: "object",
+      description: "The metadata fields are all null when the token contract could not be read.",
+      properties: {
+        token: { type: "string", description: "The token id exactly as plans carry it." },
+        symbol: { type: ["string", "null"] },
+        name: { type: ["string", "null"] },
+        decimals: { type: ["integer", "null"], description: "Digits after the decimal point." },
+      },
+      required: ["token", "symbol", "name", "decimals"],
+    },
+    TokenPage: {
+      type: "object",
+      properties: {
+        tokens: { type: "array", items: { $ref: "#/components/schemas/KnownToken" } },
+        nextCursor: {
+          type: ["string", "null"],
+          description: "Opaque cursor to fetch the next page; null when this is the final page.",
+        },
+      },
+      required: ["tokens", "nextCursor"],
     },
     TokenMetadata: {
       type: "object",
