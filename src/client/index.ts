@@ -20,6 +20,7 @@ import type {
   ChargePage,
   DeadLetterPage,
   ChurnBucketSize,
+  DailyActiveSubscribers,
   DuePage,
   ForecastResponse,
   HealthResponse,
@@ -73,6 +74,7 @@ export type {
   ChurnBucket,
   DeadLetterPage,
   ChurnBucketSize,
+  DailyActiveSubscribers,
   DueMandateRow,
   DuePage,
   ForecastResponse,
@@ -451,6 +453,22 @@ export class PayflowClient {
   ): Promise<MerchantChurnResponse> {
     return this.get<MerchantChurnResponse>(
       `${API_PATH}/merchants/${encodeURIComponent(address)}/churn`,
+      query,
+    );
+  }
+
+  /**
+   * Distinct subscribers with an active mandate on each UTC day, oldest first.
+   *
+   * `from` and `to` are unix seconds or ISO 8601 dates, at most 90 days apart;
+   * without them the report covers the last 30 days.
+   */
+  merchantDailyActiveSubscribers(
+    address: string,
+    query: { from?: number | string; to?: number | string } = {},
+  ): Promise<DailyActiveSubscribers[]> {
+    return this.get<DailyActiveSubscribers[]>(
+      `${API_PATH}/merchants/${encodeURIComponent(address)}/dau`,
       query,
     );
   }

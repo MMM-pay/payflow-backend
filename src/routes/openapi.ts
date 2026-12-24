@@ -1394,6 +1394,48 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         },
       },
     },
+    [p("/merchants/{address}/dau")]: {
+      get: {
+        tags: ["merchants"],
+        summary: "A merchant's daily active subscribers",
+        description:
+          "Distinct subscribers with at least one mandate active for any part of each UTC day, oldest first. Paused, cancelled, ended and completed mandates do not count from the day after they stopped. Every day of the range is present, zeros included, except days that have not begun. The range is half-open and at most 90 days long; a longer one is a 400.",
+        operationId: `getMerchantDailyActiveSubscribers${operationSuffix(root)}`,
+        parameters: [
+          addressParameter(),
+          {
+            name: "from",
+            in: "query",
+            required: false,
+            description:
+              "Start of the range, in unix seconds or as an ISO 8601 date or date-time. The whole UTC day it falls in is counted. Defaults to 30 days ending with the day of `to`.",
+            schema: { type: "string" },
+          },
+          {
+            name: "to",
+            in: "query",
+            required: false,
+            description:
+              "End of the range (exclusive), in unix seconds or as an ISO 8601 date or date-time. A date without a time includes that day. Defaults to now.",
+            schema: { type: "string" },
+          },
+        ],
+        responses: {
+          "200": {
+            description: "One entry per day.",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "array",
+                  items: { $ref: "#/components/schemas/DailyActiveSubscribers" },
+                },
+              },
+            },
+          },
+          "400": invalidRequest(),
+        },
+      },
+    },
     [p("/merchants/{address}/revenue")]: {
       get: {
         tags: ["merchants"],
@@ -3216,6 +3258,18 @@ function componentSchemas(): Record<string, SchemaObject> {
         },
       },
       required: ["cohort", "size", "retention"],
+    },
+    DailyActiveSubscribers: {
+      type: "object",
+      properties: {
+        date: { type: "string", format: "date", description: "The UTC day, `YYYY-MM-DD`." },
+        active_subscribers: {
+          type: "integer",
+          minimum: 0,
+          description: "Distinct subscribers with a mandate active for any part of the day.",
+        },
+      },
+      required: ["date", "active_subscribers"],
     },
     MerchantCohorts: {
       type: "object",

@@ -7,6 +7,9 @@ All notable changes to payflow-backend. The format follows
 ## [Unreleased]
 
 ### Added
+- **Daily active subscribers (#456).** `GET /api/merchants/:address/dau` returns
+  the distinct subscribers with an active mandate on each UTC day, for up to 90
+  days. Paused time does not count.
 - **Backfill a ledger range on demand (#237).** `npm run cli -- backfill --from
   <ledger> --to <ledger> --yes` reprocesses one range behind the cursor, without
   moving it, to recover from a gap without a full reindex. Ledgers past the

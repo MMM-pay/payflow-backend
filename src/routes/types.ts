@@ -776,6 +776,14 @@ export interface Cohort {
   retention: CohortRetention[];
 }
 
+/** One day of `GET /merchants/:address/dau`; the response is an array of these. */
+export interface DailyActiveSubscribers {
+  /** The UTC day, `YYYY-MM-DD`. */
+  date: string;
+  /** Distinct subscribers with a mandate active for any part of the day. */
+  active_subscribers: number;
+}
+
 export interface MerchantCohortsResponse {
   merchant: string;
   /** The bucket size cohorts and periods are measured in. */

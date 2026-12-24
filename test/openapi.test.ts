@@ -318,6 +318,7 @@ describe("the OpenAPI document", () => {
       "/api/merchants/{address}/analytics",
       "/api/merchants/{address}/subscribers",
       "/api/merchants/{address}/churn",
+      "/api/merchants/{address}/dau",
       "/api/merchants/{address}/revenue",
       "/api/merchants/{address}/forecast",
       "/api/subscribers/{address}/summary",

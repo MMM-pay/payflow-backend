@@ -212,6 +212,15 @@ describe("typed api client", () => {
     assert.equal(churn.totals.net, 1);
   });
 
+  test("fetches the merchant's daily active subscribers", async () => {
+    const days = await client.merchantDailyActiveSubscribers(MERCHANT, {
+      from: "2025-01-01",
+      to: "2025-01-03",
+    });
+    assert.deepEqual(days.map((d) => d.date), ["2025-01-01", "2025-01-02", "2025-01-03"]);
+    assert.ok(days.every((d) => Number.isInteger(d.active_subscribers)));
+  });
+
   test("fetches the merchant revenue report", async () => {
     const revenue = await client.merchantRevenue(MERCHANT, { bucket: "day" });
     assert.equal(revenue.merchant, MERCHANT);
