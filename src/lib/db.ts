@@ -581,9 +581,16 @@ export function migrate(db: DatabaseSync): void {
     }
   }
 
-  db.exec(`UPDATE audit_logs SET timestamp = created_at WHERE timestamp = 0;
+  // A database created before audit_logs existed has nothing to backfill;
+  // the SCHEMA run on first open creates the table with its current columns.
+  const hasAuditLogs = db
+    .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'audit_logs'")
+    .get();
+  if (hasAuditLogs) {
+    db.exec(`UPDATE audit_logs SET timestamp = created_at WHERE timestamp = 0;
     UPDATE audit_logs SET result = CASE WHEN success != 0 THEN 'success' ELSE 'error' END
       WHERE result = 'success' AND success = 0;`);
+  }
 
   for (const [table, name, columns] of ADDED_INDEXES) {
     const exists = db
