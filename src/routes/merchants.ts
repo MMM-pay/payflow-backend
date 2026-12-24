@@ -13,9 +13,11 @@ import {
   listMerchantTokenRevenue,
 } from "../lib/queries.ts";
 import { listMerchantSubscribersPage } from "../lib/pagination.ts";
+import { DAY_S, getDailyActiveSubscribers } from "../lib/active-subscribers.ts";
 import { churnBucketSize } from "../lib/churn.ts";
 import { sendApiError } from "./errors.ts";
 import type {
+  DailyActiveSubscribers,
   ForecastResponse,
   MerchantChurnResponse,
   MerchantCohortsResponse,
@@ -38,6 +40,7 @@ import { z } from "zod";
 import {
   addressSchema,
   bucketSchema,
+  dateBoundSchema,
   daysSchema,
   limitSchema,
   present,
@@ -91,7 +94,6 @@ export class MerchantSummaryCache {
 
 export const defaultMerchantSummaryCache = new MerchantSummaryCache();
 
-const DAY_S = 86_400;
 /** Rows read per query while streaming the charges CSV. */
 const CSV_PAGE = 500;
 /** Every token Payflow settles in has seven decimals, as XLM does. */
@@ -128,6 +130,10 @@ const MAX_FORECAST_DAYS = 365;
 const MAX_CHURN_WINDOW_DAYS = 3_650;
 /** Buckets reported by the churn endpoint, and cohorts by the cohort endpoint, when the caller does not say. */
 const DEFAULT_CHURN_BUCKETS = 12;
+/** Longest range the daily active subscriber report covers. */
+const MAX_DAU_DAYS = 90;
+/** Days it reports when the caller gives no `from`. */
+const DEFAULT_DAU_DAYS = 30;
 const churnWindowDaysSchema = daysSchema.refine(
   (days) => days <= MAX_CHURN_WINDOW_DAYS,
   `must be at most ${MAX_CHURN_WINDOW_DAYS}`,
@@ -286,6 +292,49 @@ export function merchantsRouter(
       churnBucketSize(bucket.value),
       Math.min(limitOf(limit.value, DEFAULT_CHURN_BUCKETS), MAX_CHURN_BUCKETS),
       Math.floor(Date.now() / 1000),
+    );
+    res.json(body);
+  });
+
+  /**
+   * `GET /merchants/:address/dau?from=&to=`: distinct subscribers with an
+   * active mandate on each UTC day, oldest first, days without any included.
+   *
+   * The range is half-open and at most 90 days long. `to` defaults to now and
+   * `from` to 30 days ending with `to`'s day. Days that have not begun are
+   * left out: nobody knows yet who will be active on them.
+   */
+  r.get("/merchants/:address/dau", queryOnly("from", "to"), async (req, res) => {
+    const address = validate(req, res, "address", addressSchema, req.params.address);
+    if (!address.ok) return;
+    const from = validate(req, res, "from", dateBoundSchema("from").optional(), present(req.query.from));
+    if (!from.ok) return;
+    const to = validate(req, res, "to", dateBoundSchema("to").optional(), present(req.query.to));
+    if (!to.ok) return;
+
+    const now = Math.floor(Date.now() / 1000);
+    const end = to.value ?? now;
+    const start =
+      from.value ?? Math.max(0, (Math.floor((end - 1) / DAY_S) - DEFAULT_DAU_DAYS + 1) * DAY_S);
+    // A `from` in the future without a `to` is a valid, empty range.
+    if (to.value !== undefined && end <= start) {
+      sendApiError(res, req, 400, "invalid_request", undefined, [
+        { path: "to", message: "must be after from" },
+      ]);
+      return;
+    }
+    if (end - start > MAX_DAU_DAYS * DAY_S) {
+      sendApiError(res, req, 400, "invalid_request", undefined, [
+        { path: "from", message: `the range must be at most ${MAX_DAU_DAYS} days` },
+      ]);
+      return;
+    }
+
+    const body: DailyActiveSubscribers[] = await getDailyActiveSubscribers(
+      db,
+      address.value,
+      start,
+      Math.min(end, now),
     );
     res.json(body);
   });

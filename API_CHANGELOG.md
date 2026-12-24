@@ -86,6 +86,11 @@ release that ships them numbers them here.
 
 ### Added
 
+- `GET /api/merchants/:address/dau?from=&to=` — distinct subscribers with an
+  active mandate on each UTC day, as an array of `{ date, active_subscribers }`,
+  oldest first. `from` and `to` take unix seconds or ISO 8601 dates; the range
+  defaults to the last 30 days and a range over 90 days is `400
+  invalid_request` (#456).
 - `POST /api/plans/batch` — look up up to 50 plans in one request. The body is
   `{ "ids": ["1", "2"] }`; the response is `{ "plans": { "1": {...} }, "errors":
   { "999": { "code": "plan_not_found", "message": "..." } } }`. Deactivated

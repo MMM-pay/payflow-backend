@@ -76,7 +76,7 @@ List endpoints return rows **newest first**: descending by the internal `id`,
 which monotonically increases with on-chain order. The sort is total and
 stable: a tie on `id` is impossible because it is a primary key.
 
-Time-based endpoints (`/revenue`, `/churn`, `/cohorts`) sort their buckets
+Time-based endpoints (`/revenue`, `/churn`, `/cohorts`, `/dau`) sort their buckets
 **oldest first** within the response window so they can be rendered directly
 as a time series.
 

@@ -154,6 +154,7 @@ describe("every route answers", () => {
     { name: "a merchant's summary", path: `/api/merchants/${MERCHANT}/summary`, status: 200 },
     { name: "a merchant's subscribers", path: `/api/merchants/${MERCHANT}/subscribers`, status: 200 },
     { name: "a merchant's churn", path: `/api/merchants/${MERCHANT}/churn`, status: 200 },
+    { name: "a merchant's daily active subscribers", path: `/api/merchants/${MERCHANT}/dau`, status: 200 },
     { name: "a merchant's revenue", path: `/api/merchants/${MERCHANT}/revenue`, status: 200 },
     { name: "a merchant's forecast", path: `/api/merchants/${MERCHANT}/forecast`, status: 200 },
     { name: "a subscriber's summary", path: `/api/subscribers/${SUBSCRIBER}/summary`, status: 200 },

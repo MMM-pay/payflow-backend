@@ -650,6 +650,7 @@ unversioned `/api/<network>/...` paths remain as aliases.
 | `GET` | `/api/merchants/:address/subscribers?limit=` | The merchant's distinct subscribers, grouped by lifetime value, each with `ltv` net of fee |
 | `GET` | `/api/merchants/:address/churn?bucket=month&limit=` | Per-bucket churn: mandates started, cancelled, ended and completed, and the net |
 | `GET` | `/api/merchants/:address/cohorts?bucket=month&limit=` | Cohort retention: per signup bucket, the share of mandates still active after 1, 2, 3... buckets |
+| `GET` | `/api/merchants/:address/dau?from=&to=` | Distinct subscribers with an active mandate on each UTC day, as an array of `{date, active_subscribers}`; at most 90 days, the last 30 by default |
 | `GET` | `/api/merchants/:address/revenue?bucket=day&from=&to=` | Revenue over time: gross, fee and net per bucket |
 | `GET` | `/api/merchants/:address/forecast?days=30` | Projected charges over the next N days, net of fees |
 | `GET` | `/api/subscribers/:address/summary` | Mandates and total paid |
@@ -1225,7 +1226,7 @@ try {
 
 Every endpoint is covered: `health`, `plans`, `plan`, `planStats`, `mandates`,
 `mandate`, `charges`, `chargeAttempts`, `due`, `merchantSummary`,
-`merchantForecast`, `merchantSubscribers`, `merchantChurn`, `merchantRevenue`,
+`merchantForecast`, `merchantSubscribers`, `merchantChurn`, `merchantDailyActiveSubscribers`, `merchantRevenue`,
 `subscriberSummary`, `subscriberUpcoming`, `stats`, `protocol`, `vault`,
 `vaultEvents`, and `keeper`.
 The client calls the versioned `/api/v1` paths; `health` stays at the service
