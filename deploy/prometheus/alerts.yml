@@ -9,6 +9,9 @@
 #   projection "catching up" above the same 120-ledger limit (MAX_LAG in
 #   src/app.ts), so the alert fires when the API has already stopped reporting
 #   itself ready for traffic.
+# - Indexer head unseen: the latest ledger not read for 10 minutes, for 5 more.
+#   The lag is computed from that ledger, so it freezes, possibly at zero, when
+#   the RPC stops answering or the indexer is paused; the lag alert cannot fire.
 # - Keeper failure rate: more than 20% of settlement attempts failing over 15
 #   minutes, with at least 5 attempts in the window so one transient failure
 #   does not page. A failed charge is a subscriber not charged; a fifth of a
@@ -56,6 +59,21 @@ groups:
             RPC node's health; replay from an earlier ledger only if the cursor
             is stuck (see the runbook).
           runbook_url: https://github.com/MMM-pay/payflow-backend/blob/main/docs/RUNBOOK.md#2-incident-1-indexer-stuck-or-lagging
+
+      - alert: PayflowIndexerHeadUnseen
+        expr: >-
+          time() - max by (network) (payflow_indexer_latest_ledger_timestamp_seconds) > 600
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The Payflow indexer cannot see the chain head on {{ $labels.network }}"
+          description: >-
+            The indexer has not read the network's latest ledger for more than
+            10 minutes, so payflow_indexer_lag is frozen or absent and says
+            nothing about the real lag. Check whether the indexer is paused and
+            /health for its last error, then the RPC node's health.
+          runbook_url: https://github.com/MMM-pay/payflow-backend/blob/main/docs/RUNBOOK.md#3-incident-2-soroban-rpc-outage
 
       - alert: PayflowKeeperFailing
         expr: >-

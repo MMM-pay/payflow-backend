@@ -776,7 +776,8 @@ deployment that does not scrape them should not expose them.
 | `payflow_indexer_cursor` | gauge | The ledger up to which events have been projected |
 | `payflow_indexer_reorgs_total` | counter | Ledger reorganisations detected and reconciled by the indexer |
 | `payflow_indexer_latest_ledger` | gauge | The latest ledger the RPC node reported |
-| `payflow_indexer_lag` | gauge | How many ledgers the projection trails the network by |
+| `payflow_indexer_lag` | gauge | How many ledgers the projection trails the network by; absent until the latest ledger is known |
+| `payflow_indexer_latest_ledger_timestamp_seconds` | gauge | When the latest ledger was last read (unix seconds); `0` when no read has succeeded yet. An old value means the lag is frozen, not current |
 | `payflow_active_mandates` | gauge | Mandates currently active in the projection |
 | `payflow_active_merchants` | gauge | Merchants with at least one active mandate |
 | `payflow_mrr` | gauge | Monthly recurring revenue of the active mandates, normalised to a 30-day month |
