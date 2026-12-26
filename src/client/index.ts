@@ -48,6 +48,8 @@ import type {
   UpcomingChargesResponse,
   VaultBalancePage,
   VaultEventPage,
+  VolumeGranularity,
+  VolumePoint,
   WebhookDeliveriesResponse,
   WebhookListResponse,
   WebhookRegistration,
@@ -120,6 +122,8 @@ export type {
   VaultBalancePage,
   VaultEventPage,
   VaultEventRow,
+  VolumeGranularity,
+  VolumePoint,
   WebhookDeliveriesResponse,
   WebhookListResponse,
   WebhookRegistration,
@@ -485,6 +489,26 @@ export class PayflowClient {
   ): Promise<MerchantRevenueResponse> {
     return this.get<MerchantRevenueResponse>(
       `${API_PATH}/merchants/${encodeURIComponent(address)}/revenue`,
+      query,
+    );
+  }
+
+  /**
+   * How much of each token the merchant billed over time: one `{ date, token,
+   * volume }` point per bucket and token that holds a charge, oldest first.
+   */
+  merchantVolume(
+    address: string,
+    query: {
+      token?: string;
+      from?: number;
+      to?: number;
+      granularity?: VolumeGranularity;
+      limit?: number;
+    } = {},
+  ): Promise<VolumePoint[]> {
+    return this.get<VolumePoint[]>(
+      `${API_PATH}/merchants/${encodeURIComponent(address)}/volume`,
       query,
     );
   }

@@ -1473,6 +1473,66 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         },
       },
     },
+    [p("/merchants/{address}/volume")]: {
+      get: {
+        tags: ["merchants"],
+        summary: "A merchant's billed volume per token over time",
+        description:
+          "How much of each token the merchant billed, as a time series: for every bucket and token that holds a settled charge, the gross amount (the charge amount plus the protocol fee, what the subscribers paid) in the token's smallest unit. Buckets are UTC calendar periods of the ledger close time and only buckets with charges appear, oldest first and by token within a bucket. The range is half-open: a charge exactly at `to` is excluded.",
+        operationId: `getMerchantVolume${operationSuffix(root)}`,
+        parameters: [
+          addressParameter(),
+          {
+            name: "token",
+            in: "query",
+            required: false,
+            description: "Only this token, by contract id. Every token when absent.",
+            schema: { type: "string" },
+          },
+          {
+            name: "from",
+            in: "query",
+            required: false,
+            description: "Start of the range, in unix seconds. Unbounded when absent.",
+            schema: { type: "integer", minimum: 0 },
+          },
+          {
+            name: "to",
+            in: "query",
+            required: false,
+            description:
+              "End of the range (exclusive), in unix seconds; must be after `from`. Unbounded when absent.",
+            schema: { type: "integer", minimum: 0 },
+          },
+          {
+            name: "granularity",
+            in: "query",
+            required: false,
+            description:
+              "The calendar period the series is grouped by: `hour`, `day` or `week` (weeks start on Monday, UTC).",
+            schema: { type: "string", enum: ["hour", "day", "week"], default: "day" },
+          },
+          {
+            name: "limit",
+            in: "query",
+            required: false,
+            description: "How many of the most recent points to return. Capped at 1000, which is also the default.",
+            schema: { type: "integer", minimum: 1, maximum: 1000, default: 1000 },
+          },
+        ],
+        responses: {
+          "200": {
+            description: "The volume series; an empty array when the merchant billed nothing in the range.",
+            content: {
+              "application/json": {
+                schema: { type: "array", items: { $ref: "#/components/schemas/VolumePoint" } },
+              },
+            },
+          },
+          "400": invalidRequest(),
+        },
+      },
+    },
     [p("/merchants/{address}/revenue/tokens")]: {
       get: {
         tags: ["merchants"],
@@ -2755,6 +2815,13 @@ function componentSchemas(): Record<string, SchemaObject> {
               description:
                 "The merchant's self-declared display name (see `/merchants/{address}/profile`); not verified. Null when the merchant has not set a profile.",
             },
+            charge_success_rate_30d: {
+              type: ["number", "null"],
+              minimum: 0,
+              maximum: 1,
+              description:
+                "settled / (settled + failed) over the keeper's charge attempts on this plan's mandates in the last 30 days, as a fraction between 0 and 1. Attempts skipped because the vault could not cover the charge count as neither. Null when the window has no settled or failed attempt.",
+            },
           },
           required: ["id", "merchant", "name", "token", "amount", "period", "active", "activeSubscribers", "committedMrr", "ledger"],
         },
@@ -3301,6 +3368,20 @@ function componentSchemas(): Record<string, SchemaObject> {
         charges: { type: "integer" },
       },
       required: ["gross", "fee", "net", "charges"],
+    },
+    VolumePoint: {
+      type: "object",
+      description: "How much of one token a merchant billed in one bucket.",
+      properties: {
+        date: {
+          type: "string",
+          description:
+            "The start of the bucket, in UTC: `2025-01-15` for a day, the Monday's date for a week, `2025-01-15T09:00:00Z` for an hour.",
+        },
+        token: { type: "string", description: "The token's contract id." },
+        volume: amount(),
+      },
+      required: ["date", "token", "volume"],
     },
     MerchantRevenue: {
       type: "object",

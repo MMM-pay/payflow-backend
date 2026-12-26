@@ -67,6 +67,20 @@ All notable changes to payflow-backend. The format follows
   50 ids in one request and returns a map of id to mandate object, with a
   per-id error for ids that do not exist; more than 50 ids is
   `400 too_many_ids`. Documented in the OpenAPI spec.
+- **Merchant volume per token (#486).** `GET /api/merchants/:address/volume`
+  returns `{ date, token, volume }` points of the gross amount billed per
+  `hour`, `day` or `week` bucket, optionally for one `token` and a `from`/`to`
+  range. It is in the OpenAPI document and the typed client.
+- **Per-plan charge success rate (#482).** Plans carry
+  `charge_success_rate_30d`, the share of the keeper's charge attempts that
+  settled over the last 30 days (`null` when there were none).
+- **Response-time SLO in CI (#480).** A `perf` job runs
+  `benchmarks/slo.ts` against a seeded database and fails when the p99 of
+  `/plans`, `/mandates` or a merchant's revenue report exceeds the limits in
+  `benchmarks/slo.json`.
+- **Keeper stall runbook (#478).** `docs/KEEPER_RUNBOOK.md` gains a
+  `Keeper stall` section: how to spot a stalled keeper, how to restart it
+  without double-charging and how to check that no mandate was missed.
 - **Graceful keeper shutdown finishes in-flight charges (#255).** `Keeper.stop()`
   now returns a promise that resolves once every running pass — scheduled or
   triggered from `/admin` — has finished, and the API process's shutdown waits

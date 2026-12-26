@@ -635,7 +635,7 @@ unversioned `/api/<network>/...` paths remain as aliases.
 | `GET` | `/api/docs` | Human-readable API reference, rendered by a self-hosted ReDoc bundle |
 | `GET` | `/api/plans?merchant=&limit=` | Published plans, each with `activeSubscribers` and `committedMrr` (active mandates normalised to a 30-day month) |
 | `GET` | `/api/plans?merchant=&limit=&sort=` | Published plans, each with its merchant's self-declared `merchantName`, distinct `activeSubscribers` and `committedMrr`; `sort=subscribers` ranks them by that maintained count (ties by plan id) |
-| `GET` | `/api/plans/:id` | One plan, including `committedMrr` |
+| `GET` | `/api/plans/:id` | One plan, including `committedMrr`. Every plan, here and in the list, carries `charge_success_rate_30d`: settled / (settled + failed) of the keeper's charge attempts over the last 30 days (0 to 1), or `null` when there were none |
 | `GET` | `/api/plans/:id/stats` | Per-plan statistics: active and total mandates, cancellations, total collected, `committedMrr`, average charges per mandate, average and median lifetime value per subscriber net of fee |
 | `GET` | `/api/dead-letters?limit=&cursor=` | Events whose projection failed, kept in the dead-letter table for inspection |
 | `POST` | `/api/plans/batch` | Look up up to 50 plan ids in one request; returns found plans and per-id errors, keyed by id |
@@ -671,6 +671,7 @@ unversioned `/api/<network>/...` paths remain as aliases.
 | `GET` | `/api/merchants/:address/cohorts?bucket=month&limit=` | Cohort retention: per signup bucket, the share of mandates still active after 1, 2, 3... buckets |
 | `GET` | `/api/merchants/:address/dau?from=&to=` | Distinct subscribers with an active mandate on each UTC day, as an array of `{date, active_subscribers}`; at most 90 days, the last 30 by default |
 | `GET` | `/api/merchants/:address/revenue?bucket=day&from=&to=` | Revenue over time: gross, fee and net per bucket |
+| `GET` | `/api/merchants/:address/volume?token=&from=&to=&granularity=day` | Billed volume per token over time: an array of `{date, token, volume}` per `hour`, `day` or `week` bucket |
 | `GET` | `/api/merchants/:address/forecast?days=30` | Projected charges over the next N days, net of fees |
 | `GET` | `/api/subscribers/:address/summary` | Mandates and total paid |
 | `GET` | `/api/subscribers/:address/dashboard` | A wallet home screen in one call: active mandates, the next charge of each (`dueAt`, `overdue`, `funded`) and the last indexed vault balances |
@@ -967,6 +968,43 @@ lifetime totals of `/summary`.
 - The buckets are taken from the **ledger close time** of each charge, not
   from when the indexer saw it, so the report is the chain's own history and
   replaying a ledger range leaves it unchanged.
+
+### Merchant volume per token
+
+`GET /api/merchants/:address/volume` shows how much of each token a merchant
+billed over time, as an array of points:
+
+```json
+[
+  { "date": "2025-01-15", "token": "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC", "volume": "10000000" }
+]
+```
+
+- `granularity` is `hour`, `day` (the default) or `week`. Buckets are UTC
+  calendar periods of the charge's ledger close time. `date` is the bucket
+  start: `2025-01-15` for a day, the Monday's date for a week and
+  `2025-01-15T09:00:00Z` for an hour.
+- `volume` is the gross amount billed in the bucket, the charge amount plus
+  the protocol fee (what the subscribers paid), as a decimal string in the
+  token's smallest unit. A charge's token is its plan's token.
+- `token` keeps one token (a `C...` contract id); without it every token the
+  merchant billed in appears, one point per bucket and token. `from` and `to`
+  bound the range in unix seconds, half-open, and `to` must be after `from`.
+- Only buckets that hold a charge appear, oldest first and by token within a
+  bucket; there is no zero-filling, so an hourly series stays small. `limit`
+  keeps the most recent points (1000 by default and at most).
+
+### Plan charge success rate
+
+Every plan from `GET /api/plans` and `GET /api/plans/:id` carries
+`charge_success_rate_30d`: `settled / (settled + failed)` over the keeper's
+charge attempts (`charge_attempts`) on the plan's mandates in the last 30
+days, a number from 0 to 1. Each attempt counts, so a mandate that fails and
+is retried is counted for each try; an attempt skipped because the vault could
+not cover the charge counts as neither. It is `null` when the window holds no
+settled or failed attempt. The attempts are recorded by the keeper that
+shares this database, and are kept for `CHARGE_ATTEMPT_RETENTION_DAYS`
+(90 by default), longer than the window.
 
 ### Error responses
 

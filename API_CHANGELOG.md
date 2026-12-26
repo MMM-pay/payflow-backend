@@ -138,6 +138,13 @@ release that ships them numbers them here.
   "errors": { "999": { "code": "mandate_not_found", "message": "..." } } }`.
   More than 50 ids is `400` with `error.code = "too_many_ids"`; a malformed
   body or id is `400` with `error.code = "invalid_ids"`.
+- `charge_success_rate_30d` on every plan in `/api/plans` and
+  `/api/plans/:id` — `settled / (settled + failed)` of the keeper's charge
+  attempts on the plan's mandates over the last 30 days, between 0 and 1;
+  `null` when there were none.
+- `GET /api/merchants/:address/volume?token=&from=&to=&granularity=` — the
+  gross amount billed per token as an array of `{ date, token, volume }`
+  points, grouped by `hour`, `day` (the default) or `week`.
 - `events` on webhook registration — `POST /api/webhooks` accepts an optional
   `events` array (`charged`, `charge.failing`, `charge.recovered`) so a
   webhook can subscribe to specific event types instead of every one (#271).
