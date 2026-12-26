@@ -1,0 +1,51 @@
+{
+  "subscriber": "GAIJKXL3Q45ZR32QRDVPUDD4DPLT5GYCHJFESQPHHWJRYX4YZCG25JJR",
+  "generatedAt": "2025-06-15T15:06:40.000Z",
+  "activeMandates": [
+    {
+      "id": 1,
+      "subscriber": "GAIJKXL3Q45ZR32QRDVPUDD4DPLT5GYCHJFESQPHHWJRYX4YZCG25JJR",
+      "merchant": "GB343X4K4TIYARSAAQZ55RIZY2YLFNOQCM3LNQSRBV56TMVGIF55WCOH",
+      "plan_id": 1,
+      "amount": "10000000",
+      "period": 2592000,
+      "next_charge": 1752592000,
+      "last_charge": 1750000000,
+      "charges_made": 1,
+      "max_charges": 0,
+      "fee_bps": 0,
+      "status": "Active",
+      "ended_by": null,
+      "ledger": 1,
+      "created_at": 0,
+      "updated_at": 0,
+      "deleted_at": 0,
+      "next_due_at": "2025-07-15T15:06:40.000Z",
+      "tokenSymbol": null,
+      "decimals": null
+    }
+  ],
+  "nextCharges": [
+    {
+      "mandateId": 1,
+      "planId": 1,
+      "merchant": "GB343X4K4TIYARSAAQZ55RIZY2YLFNOQCM3LNQSRBV56TMVGIF55WCOH",
+      "token": "C",
+      "amount": "10000000",
+      "dueAt": "2025-07-15T15:06:40.000Z",
+      "overdue": false,
+      "funded": false,
+      "tokenSymbol": null,
+      "decimals": null
+    }
+  ],
+  "vaultBalances": [
+    {
+      "token": "C",
+      "balance": "1000000",
+      "ledger": 1,
+      "tokenSymbol": null,
+      "decimals": null
+    }
+  ]
+}

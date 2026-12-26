@@ -23,7 +23,7 @@ function testConfig(adminToken?: string): Config {
 async function startApp(
   config: Config,
   hooks?: AdminHooks,
-): Promise<{ base: string; stop: () => void }> {
+): Promise<{ base: string; db: ReturnType<typeof openDatabase>; stop: () => void }> {
   const db = openDatabase(":memory:");
   const app = createApp(db, config, undefined, hooks);
   const server: Server = await new Promise((resolve) => {
@@ -33,6 +33,7 @@ async function startApp(
   const port = typeof addr === "object" && addr ? addr.port : 0;
   return {
     base: `http://127.0.0.1:${port}`,
+    db,
     stop: () => {
       server.close();
       db.close();
@@ -54,6 +55,48 @@ const call = async (
 };
 
 describe("admin routes", () => {
+  test("audit write attempts with structured fields and without private request params", async () => {
+    const app = await startApp(testConfig(TOKEN), { reindex: async () => ({ applied: 0 }) });
+    const privateKey = "S".repeat(56);
+    try {
+      const response = await fetch(`${app.base}/admin/reindex?private_key=${privateKey}`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ private_key: privateKey }),
+      });
+      assert.equal(response.status, 400);
+      await new Promise((resolve) => setImmediate(resolve));
+
+      const rows = app.db.prepare(
+        `SELECT action, actor, resource, timestamp, ip_address, result, details, error_msg
+           FROM audit_logs`,
+      ).all() as Record<string, unknown>[];
+      assert.equal(rows.length, 1);
+      const [row] = rows as [{
+        action: string;
+        actor: string;
+        resource: string;
+        timestamp: number;
+        ip_address: string;
+        result: string;
+        details: string;
+        error_msg: string | null;
+      }];
+      assert.equal(row.action, "POST /admin/reindex");
+      assert.equal(row.actor, "internal");
+      assert.deepEqual(JSON.parse(row.resource), { type: "reindex", id: null });
+      assert.ok(row.timestamp > 0);
+      assert.ok(row.ip_address);
+      assert.equal(row.result, "invalid_request");
+      assert.ok(!JSON.stringify(row).includes(privateKey));
+    } finally {
+      app.stop();
+    }
+  });
+
   test("are absent unless ADMIN_TOKEN is set", async () => {
     const app = await startApp(testConfig(), {
       reindex: async () => ({}),

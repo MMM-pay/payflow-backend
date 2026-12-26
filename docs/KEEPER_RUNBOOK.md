@@ -65,6 +65,35 @@ metrics are process-local counters/gauges, not durable history:
 | `payflow_charges_failed_total` | Whether attempts are failing |
 | `payflow_keeper_in_flight` | Transactions currently awaiting completion |
 
+## Liveness probe
+
+The `/healthz` endpoint answers `200 OK` while the keeper loop is running
+and `503` if the loop has not completed a tick within `KEEPER_LIVENESS_TIMEOUT`
+seconds (default 120). This allows orchestrators (Kubernetes, Fly.io) to detect
+when the keeper has stalled.
+
+```bash
+# The /healthz endpoint
+curl -fsS http://localhost:8080/healthz
+```
+
+Set `KEEPER_LIVENESS_TIMEOUT` to adjust the stall detection threshold.
+
+| Variable | Default | Description |
+|---|---|---|
+| `KEEPER_LIVENESS_TIMEOUT` | `120` | Seconds without a completed keeper pass before `/healthz` reports
+the keeper as stalled. |
+
+`/metrics` is available only when `METRICS_ENABLED=true`. The keeper-related
+metrics are process-local counters/gauges, not durable history:
+
+| Metric | What to check |
+|---|---|
+| `payflow_keeper_passes_total` | Whether passes are running |
+| `payflow_charges_settled_total` | Whether charges are completing |
+| `payflow_charges_failed_total` | Whether attempts are failing |
+| `payflow_keeper_in_flight` | Transactions currently awaiting completion |
+
 For Compose deployments, inspect the combined service logs:
 
 ```bash

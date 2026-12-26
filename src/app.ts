@@ -26,6 +26,7 @@ import type { RpcStatus } from "./lib/stellar.ts";
 import type { WebhookDispatcher } from "./lib/webhooks.ts";
 import type { Sep10Auth } from "./routes/auth.ts";
 import { logger, requestForLog } from "./lib/logger.ts";
+import { auditWrites } from "./lib/audit.ts";
 import { queryOnly, rejectReadBody } from "./routes/validate.ts";
 import { metrics, publishBuildInfo, publishBusinessMetrics, publishIndexerMetrics } from "./lib/metrics.ts";
 import { withSpan } from "./lib/telemetry.ts";
@@ -643,7 +644,9 @@ export function createApp(
     queryOnly(),
     (_req, res) => {
       res.setHeader("Cache-Control", "public, max-age=60");
-      res.json(openApiDocument);
+      // Not `res.json`: the version serializers rewrite response bodies, and
+      // the document's own examples must reach every version untouched.
+      res.type("application/json").send(JSON.stringify(openApiDocument));
     },
   );
   app.get(
@@ -694,9 +697,24 @@ export function createApp(
     });
   }
 
-  // Liveness: the process answers, nothing else is checked.
+  // Liveness: the process answers, nothing else is checked, unless the keeper
+  // has stalled. Check the keeper's last successful pass against the timeout.
   app.get("/healthz", queryOnly(), (_req, res) => {
-    res.json({ status: "ok" });
+    const keeper = defaultRuntime.keeper;
+    const timeout = config.KEEPER_LIVENESS_TIMEOUT;
+    let status = "ok";
+    if (keeper && keeper.lastSuccessfulRunAt !== null) {
+      const now = Math.floor(Date.now() / 1000);
+      const secondsSinceLastRun = now - keeper.lastSuccessfulRunAt;
+      if (secondsSinceLastRun > timeout) {
+        status = "stalled";
+      }
+    }
+    if (status === "stalled") {
+      res.status(503).json({ status: "stalled" });
+    } else {
+      res.json({ status: "ok" });
+    }
   });
 
   // Readiness: the database and the RPC both answer.
@@ -806,7 +824,7 @@ export function createApp(
     ...((config.ADMIN_TOKENS ?? []) as AdminToken[]),
   ];
   if (adminTokens.length > 0 && admin) {
-    app.use("/admin", buildAdminRoutes(adminTokens, admin));
+    app.use("/admin", auditWrites(asStorage(defaultRuntime.db)), buildAdminRoutes(adminTokens, admin));
   }
 
   if (config.KEEPER_ENABLED && admin?.keeperHistory) {
