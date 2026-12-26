@@ -21,7 +21,7 @@ import { buildOpenApiDocument, DOCS_HTML, DOCS_INIT_SCRIPT } from "./routes/open
 import { serializeApiResponses } from "./routes/serializers.ts";
 import { asReader, TokenMetadataService } from "./lib/tokens.ts";
 import { sendApiError } from "./routes/errors.ts";
-import type { HealthResponse, SyncResponse } from "./routes/types.ts";
+import type { HealthResponse, ServerInfoResponse, SyncResponse } from "./routes/types.ts";
 import type { RpcStatus } from "./lib/stellar.ts";
 import type { WebhookDispatcher } from "./lib/webhooks.ts";
 import type { Sep10Auth } from "./routes/auth.ts";
@@ -812,6 +812,20 @@ export function createApp(
         subscription: config.SUBSCRIPTION_ID,
       },
     });
+  });
+
+  app.get(["/v1/info", `${API_V1}/info`, `${API_ALIAS}/info`], queryOnly(), (_req, res) => {
+    const body: ServerInfoResponse = {
+      version: getVersionInfo().version,
+      network: defaultRuntime.config.name,
+      contracts: {
+        planRegistry: defaultRuntime.config.planRegistryId,
+        vault: defaultRuntime.config.vaultId,
+        subscription: defaultRuntime.config.subscriptionId,
+      },
+      indexer_lag_ledgers: lagOf(defaultRuntime.indexer),
+    };
+    res.json(body);
   });
 
   // Operator endpoints are opt-in. Without ADMIN_TOKEN — or without hooks —

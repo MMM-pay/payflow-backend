@@ -1000,6 +1000,19 @@ export interface StatsResponse {
 
 export type HealthStatus = "starting" | "ok" | "catching_up";
 
+/** `GET /v1/info`: release, network wiring and indexer progress. */
+export interface ServerInfoResponse {
+  version: string;
+  network: string;
+  contracts: {
+    planRegistry: string;
+    vault: string;
+    subscription: string;
+  };
+  /** Null until the indexer has received its first latest-ledger value. */
+  indexer_lag_ledgers: number | null;
+}
+
 export interface HealthResponse {
   status: HealthStatus;
   network: string;

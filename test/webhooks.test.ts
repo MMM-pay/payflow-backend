@@ -123,6 +123,7 @@ describe("webhooks", () => {
 
     dispatcher = new WebhookDispatcher({
       db,
+      encryptionKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
       events: ix.events,
       fetchImpl: captured as unknown as typeof globalThis.fetch,
       lookupImpl: async (hostname) => [{
@@ -190,12 +191,45 @@ describe("webhooks", () => {
     assert.ok(body.id > 0);
 
     const row = db.prepare("SELECT * FROM webhooks WHERE id = ?").get(body.id) as {
-      merchant: string; url: string; active: number; failed: number;
+      merchant: string; url: string; active: number; failed: number; secret: string;
     };
     assert.equal(row.merchant, merchant);
     assert.equal(row.url, url);
     assert.equal(row.active, 1);
     assert.equal(row.failed, 0);
+    assert.match(row.secret, /^enc:v1:/);
+    assert.notEqual(row.secret, secret);
+  });
+
+  test("startup migrates legacy plaintext webhook secrets", async () => {
+    const hook = await dispatcher.register(
+      merchant,
+      "https://payflow.example/legacy",
+      "legacy-secret",
+      [],
+    );
+    db.prepare("UPDATE webhooks SET secret = ?, previous_secret = ? WHERE id = ?")
+      .run("legacy-secret", "legacy-previous", hook.id);
+
+    const wrongKeyDispatcher = new WebhookDispatcher({
+      db,
+      encryptionKey: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+    });
+    await assert.rejects(wrongKeyDispatcher.initialize(), /verify WEBHOOK_ENCRYPTION_KEY/);
+
+    const migratedDispatcher = new WebhookDispatcher({
+      db,
+      encryptionKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    });
+    await migratedDispatcher.initialize();
+    const stored = db.prepare("SELECT secret, previous_secret FROM webhooks WHERE id = ?")
+      .get(hook.id) as { secret: string; previous_secret: string };
+    assert.match(stored.secret, /^enc:v1:/);
+    assert.match(stored.previous_secret, /^enc:v1:/);
+    const migrated = (await migratedDispatcher.listWebhooks(merchant))
+      .find((webhook) => webhook.id === hook.id)!;
+    assert.equal(migrated.secret, "legacy-secret");
+    assert.equal(migrated.previous_secret, "legacy-previous");
   });
 
   test("registration refuses an address the caller cannot sign for", async () => {
@@ -278,6 +312,7 @@ describe("webhooks", () => {
     assert.equal(typeof call.headers["idempotency-key"], "string");
     assert.equal(call.headers["idempotency-key"]!.length, 36);
     assert.match(call.headers["payflow-signature"]!, /^sha256=[0-9a-f]{64}$/);
+    assert.equal(call.headers["x-payflow-signature"], call.headers["payflow-signature"]);
 
     const body = JSON.parse(call.body) as {
       event: string; mandate_id: number; subscriber: string; merchant: string;
@@ -360,9 +395,9 @@ describe("webhooks", () => {
     await dispatcher.deactivate(merchant, errorHook.id);
   });
 
-  test("delivery retries with backoff then opens a circuit after five attempts", async () => {
+  test("delivery retries with configured backoff then records final failure", async () => {
     const failing = Keypair.random().publicKey();
-    await dispatcher.register(failing, "https://payflow.example/failing", "another-secret");
+    const hook = await dispatcher.register(failing, "https://payflow.example/failing", "another-secret");
     calls.length = 0;
 
     const T = nowSec();
@@ -381,14 +416,13 @@ describe("webhooks", () => {
       .get() as { id: number; attempt: number; status: string; retry_at: number };
     assert.equal(row1.attempt, 2, "the failed first attempt is rescheduled");
     assert.equal(row1.status, "pending");
-    assert.ok(row1.retry_at >= T + 119 && row1.retry_at <= T + 121, "first retry in one minute");
+    assert.ok(row1.retry_at >= T + 9 && row1.retry_at <= T + 11, "first retry in ten seconds");
 
-    // Backoff: attempt n schedules its retry at now + 60 * 2^(n-1) seconds,
-    // capped at six hours: 120s, 240s, 480s, 960s for attempts 2..5. The
-    // retry is scheduled from the wall clock, which may have crossed a
-    // second since `T` was read, so the offset is exact to the second.
-    const expectedRetryAt: number[] = [T + 240, T + 480, T + 960]; // attempts 3, 4, 5
-    for (const expected of expectedRetryAt) {
+    // The failed attempt's retry delay follows 10s, 30s, 2m, 10m, 30m.
+    // The retry is scheduled from the wall clock, which may have crossed a
+    // second since `T` was read.
+    const expectedRetryDelays = [30, 120, 600, 1_800];
+    for (const delay of expectedRetryDelays) {
       // Make the delivery due right now so retryDue picks it up.
       db.prepare("UPDATE webhook_deliveries SET retry_at = ? WHERE id = ?")
         .run(T - 1, row1.id);
@@ -399,24 +433,32 @@ describe("webhooks", () => {
       assert.equal(row.status, "pending");
       const offset = row.retry_at - T;
       assert.ok(
-        Math.abs(offset - (expected - T)) <= 1,
-        `retry scheduled ${offset}s out, expected ${expected - T}s`,
+        Math.abs(offset - delay) <= 1,
+        `retry scheduled ${offset}s out, expected ${delay}s`,
       );
     }
-    assert.equal(calls.length, 4, "attempts 2 through 4 happen at their retry times");
+    assert.equal(calls.length, 5, "attempts 2 through 5 happen at their retry times");
 
-    // Attempt 5 opens the per-endpoint circuit and pauses the delivery until
-    // the cooldown expires.
+    // The sixth attempt is the initial attempt plus the five configured
+    // retries, so another failure is terminal.
     db.prepare("UPDATE webhook_deliveries SET retry_at = ? WHERE id = ?")
       .run(T - 1, row1.id);
     await dispatcher.retryDue(T);
-    assert.equal(calls.length, 5, "fifth and final attempt");
+    assert.equal(calls.length, 6, "sixth and final attempt");
     const row = db
       .prepare("SELECT * FROM webhook_deliveries ORDER BY id DESC LIMIT 1")
-      .get() as { attempt: number; status: string; retry_at: number };
-    assert.equal(row.attempt, 5);
-    assert.equal(row.status, "pending");
-    assert.ok(row.retry_at >= T + 899 && row.retry_at <= T + 901);
+      .get() as { id: number; attempt: number; status: string };
+    assert.equal(row.attempt, 6);
+    assert.equal(row.status, "failed");
+    const latestAttempt = db.prepare(
+      "SELECT status, next_retry_at FROM webhook_attempts WHERE delivery_id = ? ORDER BY id DESC LIMIT 1",
+    ).get(row.id) as { status: string; next_retry_at: number | null };
+    assert.equal(latestAttempt.status, "failed");
+    assert.equal(latestAttempt.next_retry_at, null);
+    const history = await dispatcher.history(failing, hook.id, { limit: 100 });
+    assert.equal(history?.deliveries.length, 6);
+    assert.equal(history?.deliveries[0]!.status, "failed");
+    assert.equal(history?.deliveries[0]!.attempt, 6);
 
     const webhook = db.prepare("SELECT * FROM webhooks WHERE merchant = ?").get(failing) as {
       failed: number; failures: number; circuit_open_until: number | null;
@@ -641,7 +683,7 @@ describe("charge streak webhooks", () => {
   const fetchImpl = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     received.push({
       url: String(input),
-      signature: new Headers(init?.headers).get("Payflow-Signature"),
+      signature: new Headers(init?.headers).get("X-Payflow-Signature"),
       raw: String(init?.body),
     });
     return new Response("ok", { status: 200 });
@@ -649,6 +691,7 @@ describe("charge streak webhooks", () => {
   const dispatcherFor = (db: ReturnType<typeof openDatabase>): WebhookDispatcher =>
     new WebhookDispatcher({
       db,
+      encryptionKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
       fetchImpl: fetchImpl as typeof fetch,
       lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
     });

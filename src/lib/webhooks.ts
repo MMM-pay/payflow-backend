@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { lookup as dnsLookup } from "node:dns/promises";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
@@ -23,15 +23,19 @@ import type {
   WebhookTestResult,
 } from "../routes/types.ts";
 import { logger, maskAccount } from "./logger.ts";
+import {
+  decryptWebhookSecret,
+  encryptWebhookSecret,
+  isEncryptedWebhookSecret,
+  parseWebhookEncryptionKey,
+} from "./webhook-secrets.ts";
 
 /** Consecutive failures that open a webhook circuit. */
 const DEFAULT_CIRCUIT_FAILURE_THRESHOLD = 5;
 /** How long an open circuit pauses delivery before one half-open attempt. */
 const DEFAULT_CIRCUIT_COOLDOWN_S = 15 * 60;
-/** First retry delay in seconds; doubles per attempt. */
-const BACKOFF_BASE_S = 60;
-/** Longest delay between attempts. */
-const BACKOFF_MAX_S = 6 * 60 * 60;
+/** Delay after each failed attempt, in seconds; later retries stay at the cap. */
+const RETRY_BACKOFF_S = [10, 30, 2 * 60, 10 * 60, 30 * 60] as const;
 /** How many due deliveries one retry pass touches. */
 const RETRY_BATCH = 25;
 /** Delivery attempts kept per webhook for the history endpoint. */
@@ -218,7 +222,7 @@ function hostOf(url: string): string {
 }
 
 function backoffSeconds(attempt: number): number {
-  return Math.min(BACKOFF_BASE_S * 2 ** (attempt - 1), BACKOFF_MAX_S);
+  return RETRY_BACKOFF_S[Math.min(attempt - 1, RETRY_BACKOFF_S.length - 1)]!;
 }
 
 export interface Webhook {
@@ -316,7 +320,7 @@ function idempotencyKeyFor(webhookId: number, eventId: string): string {
 }
 
 /**
- * The `Payflow-Signature` header: `sha256=<hex>` under the current secret
+ * The `X-Payflow-Signature` header: `sha256=<hex>` under the current secret
  * and, while a rotation's overlap lasts, a second `sha256=<hex>` under the
  * previous one, comma-separated. A receiver accepts the request when any
  * listed signature matches a secret it holds.
@@ -365,11 +369,15 @@ export type ChargeStreakEvent =
 
 export interface WebhookDispatcherOptions {
   db: Storage | DatabaseSync;
+  /** Stable base64-encoded 32-byte key used to encrypt webhook secrets at rest. */
+  encryptionKey: string;
   events?: EventEmitter | undefined;
   fetchImpl?: typeof globalThis.fetch;
   lookupImpl?: WebhookLookup | undefined;
   /** Seconds a rotated secret keeps signing beside the new one; 0 drops it at once. */
   secretOverlapSeconds?: number | undefined;
+  /** Automated retries after the initial delivery attempt. */
+  maxRetries?: number | undefined;
   /** Consecutive failed attempts before pausing this endpoint. */
   circuitFailureThreshold?: number | undefined;
   /** Backward-compatible alias for circuitFailureThreshold. */
@@ -387,7 +395,7 @@ export interface WebhookDispatcherOptions {
  * Delivery is at-least-once: every charge event creates a pending delivery
  * per active webhook, carried by an idempotency key that is reused across
  * retries so a receiver can collapse duplicate attempts. Each POST carries
- * a `Payflow-Signature: sha256=<hex>` HMAC computed with the webhook's
+ * an `X-Payflow-Signature: sha256=<hex>` HMAC computed with the webhook's
  * secret — two of them while a rotated secret's overlap lasts — so the
  * merchant can verify the request came from this service. Failing
  * deliveries retry with exponential backoff. Repeated failures open a
@@ -402,22 +410,89 @@ export class WebhookDispatcher {
   private readonly fetchImpl: typeof globalThis.fetch | undefined;
   private readonly lookupImpl: WebhookLookup;
   private readonly events: EventEmitter;
+  private readonly encryptionKey: Buffer;
+  private initializePromise: Promise<void> | undefined;
   private readonly secretOverlapSeconds: number;
+  private readonly maxRetries: number;
   private readonly circuitFailureThreshold: number;
   private readonly circuitCooldownSeconds: number;
 
   constructor(options: WebhookDispatcherOptions) {
     this.db = asStorage(options.db);
+    this.encryptionKey = parseWebhookEncryptionKey(options.encryptionKey);
     this.fetchImpl = options.fetchImpl;
     this.lookupImpl = options.lookupImpl ?? systemLookup;
     this.events = options.events ?? new EventEmitter();
     this.secretOverlapSeconds = options.secretOverlapSeconds ?? DEFAULT_SECRET_OVERLAP_S;
+    this.maxRetries = Math.max(0, options.maxRetries ?? 5);
     this.circuitFailureThreshold = Math.max(1, options.circuitFailureThreshold
       ?? options.failureThreshold
       ?? DEFAULT_CIRCUIT_FAILURE_THRESHOLD);
     this.circuitCooldownSeconds = Math.max(0, options.circuitCooldownSeconds
       ?? options.cooldownSeconds
       ?? DEFAULT_CIRCUIT_COOLDOWN_S);
+  }
+
+  /** Encrypt any secrets persisted by earlier versions before serving webhooks. */
+  async initialize(): Promise<void> {
+    this.initializePromise ??= this.migrateLegacySecrets();
+    await this.initializePromise;
+  }
+
+  private async migrateLegacySecrets(): Promise<void> {
+    const rows = await this.db.all<{
+      id: number;
+      secret: string;
+      previous_secret: string | null;
+    }>("SELECT id, secret, previous_secret FROM webhooks");
+    for (const row of rows) {
+      if (isEncryptedWebhookSecret(row.secret)) {
+        this.decryptSecret(row.secret);
+      }
+      if (row.previous_secret !== null && isEncryptedWebhookSecret(row.previous_secret)) {
+        this.decryptSecret(row.previous_secret);
+      }
+    }
+    const legacy = rows.filter(
+      (row) => !isEncryptedWebhookSecret(row.secret)
+        || (row.previous_secret !== null && !isEncryptedWebhookSecret(row.previous_secret)),
+    );
+    if (legacy.length === 0) return;
+
+    await this.db.transaction(async (storage) => {
+      for (const row of legacy) {
+        await storage.run(
+          `UPDATE webhooks
+              SET secret = ?, previous_secret = ?
+            WHERE id = ? AND secret = ?`,
+          [
+            isEncryptedWebhookSecret(row.secret)
+              ? row.secret
+              : encryptWebhookSecret(row.secret, this.encryptionKey),
+            row.previous_secret === null || isEncryptedWebhookSecret(row.previous_secret)
+              ? row.previous_secret
+              : encryptWebhookSecret(row.previous_secret, this.encryptionKey),
+            row.id,
+            row.secret,
+          ],
+        );
+      }
+    });
+    logger.info({ webhooks: legacy.length }, "encrypted existing webhook secrets");
+  }
+
+  private decryptSecret(secret: string): string {
+    return decryptWebhookSecret(secret, this.encryptionKey);
+  }
+
+  private decryptWebhookRow(row: WebhookRow): WebhookRow {
+    return {
+      ...row,
+      secret: this.decryptSecret(row.secret),
+      previous_secret: row.previous_secret === null
+        ? null
+        : this.decryptSecret(row.previous_secret),
+    };
   }
 
   /** Resolve and check the URL before accepting a merchant registration. */
@@ -450,7 +525,8 @@ export class WebhookDispatcher {
     secret?: string,
     events: NotificationEvent[] = [...DEFAULT_NOTIFICATION_EVENTS],
   ): Promise<WebhookRegistration> {
-    const value = secret ?? randomUUID();
+    await this.initialize();
+    const value = secret ?? randomBytes(32).toString("hex");
     const now = Math.floor(Date.now() / 1000);
     // Stored and echoed in the canonical order, the same order a later
     // `listForMerchant` reports, so the registration response and the listing
@@ -459,7 +535,7 @@ export class WebhookDispatcher {
     const row = await this.db.get<{ id: number }>(
       `INSERT INTO webhooks (merchant, url, secret, events, active, failed, failures, circuit_open_until, circuit_half_open, created_at)
        VALUES (?, ?, ?, ?, 1, 0, 0, NULL, 0, ?) RETURNING id`,
-      [merchant, url, value, JSON.stringify(selected), now],
+      [merchant, url, encryptWebhookSecret(value, this.encryptionKey), JSON.stringify(selected), now],
     );
     if (!row) throw new Error("webhook registration insert returned no id");
     return {
@@ -474,6 +550,7 @@ export class WebhookDispatcher {
 
   /** The active, non-failed webhooks for a merchant, newest first. */
   async listWebhooks(merchant: string): Promise<Webhook[]> {
+    await this.initialize();
     const rows = await this.db.all<WebhookRow>(
       `SELECT id, merchant, url, secret, previous_secret, previous_secret_expires_at,
               events, active, failed, failures, last_attempt, last_status, circuit_open_until, circuit_half_open
@@ -491,7 +568,10 @@ export class WebhookDispatcher {
         ORDER BY id DESC`,
       [merchant, Math.floor(Date.now() / 1000)],
     );
-    return rows.map((row) => ({ ...row, events: parseWebhookEvents(row.events) }));
+    return rows.map((row) => ({
+      ...this.decryptWebhookRow(row),
+      events: parseWebhookEvents(row.events),
+    }));
   }
 
   /**
@@ -501,6 +581,7 @@ export class WebhookDispatcher {
    * four characters and never leaves this method whole.
    */
   async listForMerchant(merchant: string): Promise<WebhookSummary[]> {
+    await this.initialize();
     const rows = await this.db.all<{
       id: number;
       url: string;
@@ -528,7 +609,7 @@ export class WebhookDispatcher {
         id: row.id,
         merchant,
         url: row.url,
-        secretLast4: row.secret.slice(-4),
+        secretLast4: this.decryptSecret(row.secret).slice(-4),
         events: parseWebhookEvents(row.events),
         failed: row.failed === 1,
         failures: row.failures,
@@ -570,7 +651,8 @@ export class WebhookDispatcher {
    * Null when no active webhook with that id belongs to the merchant.
    */
   async rotateSecret(merchant: string, id: number): Promise<WebhookRotation | null> {
-    const secret = randomUUID();
+    await this.initialize();
+    const secret = randomBytes(32).toString("hex");
     const previousSecretExpiresAt =
       this.secretOverlapSeconds > 0 ? Math.floor(Date.now() / 1000) + this.secretOverlapSeconds : null;
     // SET expressions read the row as it was, so `previous_secret` takes the
@@ -582,7 +664,13 @@ export class WebhookDispatcher {
                 secret = ?
           WHERE id = ? AND merchant = ? AND active = 1
           RETURNING id`,
-      [previousSecretExpiresAt, previousSecretExpiresAt, secret, id, merchant],
+      [
+        previousSecretExpiresAt,
+        previousSecretExpiresAt,
+        encryptWebhookSecret(secret, this.encryptionKey),
+        id,
+        merchant,
+      ],
     );
     if (!row) return null;
     return { id, secret, previousSecretExpiresAt };
@@ -595,14 +683,16 @@ export class WebhookDispatcher {
    * when no webhook with that id is receiving deliveries for the merchant.
    */
   async ping(merchant: string, id: number): Promise<WebhookTestResult | null> {
-    const webhook = await this.db.get<WebhookRow>(
+    await this.initialize();
+    const stored = await this.db.get<WebhookRow>(
         `SELECT id, merchant, url, secret, previous_secret, previous_secret_expires_at,
                 events, active, failed, failures, last_attempt, last_status, circuit_open_until, circuit_half_open
            FROM webhooks
           WHERE id = ? AND merchant = ? AND active = 1`,
       [id, merchant],
     );
-    if (!webhook) return null;
+    if (!stored) return null;
+    const webhook = this.decryptWebhookRow(stored);
     const now = Math.floor(Date.now() / 1000);
     if (
       (webhook.failed === 1 && webhook.circuit_open_until === null)
@@ -633,15 +723,17 @@ export class WebhookDispatcher {
     webhookId: number,
     deliveryId: number,
   ): Promise<WebhookTestResult | "in_progress" | null> {
+    await this.initialize();
     const claim = await this.db.transaction(async (storage) => {
-      const webhook = await storage.get<WebhookRow>(
+      const storedWebhook = await storage.get<WebhookRow>(
         `SELECT id, merchant, url, secret, previous_secret, previous_secret_expires_at,
                 events, active, failed, failures, last_attempt, last_status, circuit_open_until, circuit_half_open
            FROM webhooks
           WHERE id = ? AND merchant = ? AND active = 1`,
         [webhookId, merchant],
       );
-      if (!webhook) return null;
+      if (!storedWebhook) return null;
+      const webhook = this.decryptWebhookRow(storedWebhook);
 
       const deliveryExists = await storage.get<{ id: number }>(
         "SELECT id FROM webhook_deliveries WHERE id = ? AND webhook_id = ?",
@@ -743,6 +835,7 @@ export class WebhookDispatcher {
     delivery: DeliveryRow;
     webhook: WebhookRow;
   }>> {
+    await this.initialize();
     const candidates = await this.db.all<{
       id: number;
       webhook_id: number;
@@ -774,6 +867,10 @@ export class WebhookDispatcher {
             AND w.active = 1
             AND (
               w.failed = 0
+              OR (
+                d.attempt > 1 AND w.failed = 1
+                AND w.circuit_open_until IS NOT NULL
+              )
               OR (w.failed = 1 AND w.circuit_open_until IS NOT NULL AND w.circuit_open_until <= ?)
             )
             AND w.circuit_half_open = 0
@@ -818,8 +915,10 @@ export class WebhookDispatcher {
         id: row.webhook_id,
         merchant: row.merchant,
         url: row.url,
-        secret: row.secret,
-        previous_secret: row.previous_secret,
+        secret: this.decryptSecret(row.secret),
+        previous_secret: row.previous_secret === null
+          ? null
+          : this.decryptSecret(row.previous_secret),
         previous_secret_expires_at: row.previous_secret_expires_at,
         events: row.events,
         circuit_open_until: row.circuit_open_until,
@@ -986,8 +1085,8 @@ export class WebhookDispatcher {
   }
 
   /** Attempt one delivery once: success marks it delivered, failure
-   *  reschedules it with backoff, and five failed attempts mark the
-   *  webhook failed. The attempt is logged to the history either way.
+   *  reschedules it with backoff until retries are exhausted. The attempt is
+   *  logged to the history either way.
    *  Never throws. */
   private async attempt(delivery: DeliveryRow, webhook: Omit<WebhookRow, "events">): Promise<AttemptOutcome> {
     const now = Math.floor(Date.now() / 1000);
@@ -1002,6 +1101,8 @@ export class WebhookDispatcher {
         headers: {
           "Content-Type": "application/json",
           "Idempotency-Key": delivery.idempotency_key,
+          "X-Payflow-Signature": signatureHeader(delivery.payload, webhook, now),
+          // Retained for existing consumers while they migrate to the documented header.
           "Payflow-Signature": signatureHeader(delivery.payload, webhook, now),
         },
         body: delivery.payload,
@@ -1026,7 +1127,6 @@ export class WebhookDispatcher {
     const latencyMs = Math.round(performance.now() - started);
 
     let outcome: AttemptOutcome;
-    const nextAttempt = delivery.attempt + 1;
     if (ok) {
       await this.db.run(
         `UPDATE webhook_deliveries SET status = 'delivered', http_status = ?, response_body = NULL, error = NULL WHERE id = ?`,
@@ -1046,22 +1146,29 @@ export class WebhookDispatcher {
         this.circuitFailureThreshold,
       );
       const circuitOpened = consecutiveFailures >= this.circuitFailureThreshold;
-      const nextRetryAt = circuitOpened
-        ? now + this.circuitCooldownSeconds
-        : now + backoffSeconds(nextAttempt);
+      const shouldRetry = delivery.attempt <= this.maxRetries;
+      const nextRetryAt = shouldRetry ? now + backoffSeconds(delivery.attempt) : null;
       await this.db.run(
         `UPDATE webhook_deliveries
-           SET attempt = ?, retry_at = ?, status = 'pending', error = ?, http_status = ?, response_body = NULL
+           SET attempt = ?, retry_at = ?, status = ?, error = ?, http_status = ?, response_body = NULL
          WHERE id = ?`,
-        [circuitOpened ? delivery.attempt : nextAttempt, nextRetryAt, error, httpStatus, delivery.id],
+        [
+          shouldRetry ? delivery.attempt + 1 : delivery.attempt,
+          nextRetryAt ?? now,
+          shouldRetry ? "pending" : "failed",
+          error,
+          httpStatus,
+          delivery.id,
+        ],
       );
       if (circuitOpened) {
+        const circuitOpenUntil = now + this.circuitCooldownSeconds;
         await this.db.run(
           `UPDATE webhooks
               SET failed = 1, failures = ?, last_attempt = ?, last_status = ?,
                   circuit_open_until = ?, circuit_half_open = 0
             WHERE id = ?`,
-          [consecutiveFailures, now, httpStatus, nextRetryAt, webhook.id],
+          [consecutiveFailures, now, httpStatus, circuitOpenUntil, webhook.id],
         );
         logger.warn(
           {
@@ -1069,7 +1176,7 @@ export class WebhookDispatcher {
             merchant: maskAccount(webhook.merchant),
             host: hostOf(webhook.url),
             failures: consecutiveFailures,
-            cooldownUntil: nextRetryAt,
+            cooldownUntil: circuitOpenUntil,
           },
           "webhook circuit opened after repeated failures",
         );
@@ -1082,7 +1189,13 @@ export class WebhookDispatcher {
           [consecutiveFailures, now, httpStatus, webhook.id],
         );
       }
-      outcome = { status: "pending", statusCode: httpStatus, latencyMs, error, nextRetryAt };
+      outcome = {
+        status: shouldRetry ? "pending" : "failed",
+        statusCode: httpStatus,
+        latencyMs,
+        error,
+        nextRetryAt,
+      };
     }
 
     await this.record(
@@ -1143,6 +1256,7 @@ export class WebhookDispatcher {
     delivered: number;
     failed: number;
   }> {
+    await this.initialize();
     let attempted = 0;
     let delivered = 0;
     let failed = 0;
@@ -1163,6 +1277,6 @@ export class WebhookDispatcher {
       [webhookId],
     );
     if (!row) throw new Error(`webhook ${webhookId} was not found for delivery`);
-    return row;
+    return this.decryptWebhookRow(row);
   }
 }

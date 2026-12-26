@@ -849,7 +849,7 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         tags: ["webhooks"],
         summary: "Register a webhook for charge events",
         description:
-          "Registers a URL to receive signed POSTs when one of the merchant's mandates charges. The caller proves control of the merchant's Stellar address with an ed25519 signature over `payflow-webhook:v1:<merchant>:<url>:<timestamp>`; the returned secret is used to verify the `Payflow-Signature` header on deliveries. `events` selects the event types this webhook receives; omitted, it receives every supported event. A `charge.failing` or `charge.recovered` event is only enqueued for a webhook that lists it, so a filtered webhook never sees it, not even in its delivery history. Compute HMAC-SHA256 over the exact raw request body bytes and compare it with each `sha256=<hex>` value in the comma-separated header using a constant-time comparison. During secret rotation, accept a matching signature under either active secret.",
+          "Registers a URL to receive signed POSTs when one of the merchant's mandates charges. The caller proves control of the merchant's Stellar address with an ed25519 signature over `payflow-webhook:v1:<merchant>:<url>:<timestamp>`; the returned secret is used to verify the `X-Payflow-Signature` header on deliveries. `events` selects the event types this webhook receives; omitted, it receives every supported event. A `charge.failing` or `charge.recovered` event is only enqueued for a webhook that lists it, so a filtered webhook never sees it, not even in its delivery history. Compute HMAC-SHA256 over the exact raw request body bytes and compare it with each `sha256=<hex>` value in the comma-separated header using a constant-time comparison. During secret rotation, accept a matching signature under either active secret.",
         operationId: `registerWebhook${operationSuffix(root)}`,
         requestBody: {
           required: true,
@@ -959,7 +959,7 @@ function apiPaths(root: string): Record<string, PathItemObject> {
         tags: ["webhooks"],
         summary: "Rotate a webhook's signing secret",
         description:
-          "Replaces the webhook's HMAC secret and returns the new one, this once. Until `previousSecretExpiresAt` (WEBHOOK_SECRET_OVERLAP_S after the rotation) every delivery carries two signatures, `Payflow-Signature: sha256=<new>, sha256=<old>`, so the receiver can switch secrets without missing a delivery; afterwards only the new secret signs. " +
+          "Replaces the webhook's HMAC secret and returns the new one, this once. Until `previousSecretExpiresAt` (WEBHOOK_SECRET_OVERLAP_S after the rotation) every delivery carries two signatures, `X-Payflow-Signature: sha256=<new>, sha256=<old>`, so the receiver can switch secrets without missing a delivery; afterwards only the new secret signs. " +
           MERCHANT_PROOF("payflow-webhook-rotate:v1:<merchant>:<id>:<timestamp>"),
         operationId: `rotateWebhookSecret${operationSuffix(root)}`,
         parameters: [webhookIdParameter()],
@@ -1987,7 +1987,50 @@ function operationSuffix(root: string): string {
 
 /** The paths that do not belong to the read API. */
 function servicePaths(): Record<string, PathItemObject> {
+  const serverInfoPath = (operationId: string): PathItemObject => ({
+    get: {
+      tags: ["service"],
+      summary: "Server and network information",
+      description:
+        "Returns this release's semantic version, the default Stellar network, deployed contract addresses and current indexer lag. The lag is null until the indexer reports the latest ledger.",
+      operationId,
+      responses: {
+        "200": {
+          description: "Server information.",
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                properties: {
+                  version: { type: "string", description: "Semantic version of this backend release." },
+                  network: { type: "string", enum: ["mainnet", "testnet", "futurenet"] },
+                  contracts: {
+                    type: "object",
+                    properties: {
+                      planRegistry: { type: "string" },
+                      vault: { type: "string" },
+                      subscription: { type: "string" },
+                    },
+                    required: ["planRegistry", "vault", "subscription"],
+                  },
+                  indexer_lag_ledgers: {
+                    type: ["integer", "null"],
+                    description: "Ledgers between the latest network ledger and the indexed cursor; null until available.",
+                  },
+                },
+                required: ["version", "network", "contracts", "indexer_lag_ledgers"],
+              },
+            },
+          },
+        },
+      },
+    },
+  });
+
   return {
+    "/v1/info": serverInfoPath("getServerInfo"),
+    [`${API_V1}/info`]: serverInfoPath("getServerInfoV1"),
+    [`${API_ALIAS}/info`]: serverInfoPath("getServerInfoAlias"),
     "/version": {
       get: {
         tags: ["service"],

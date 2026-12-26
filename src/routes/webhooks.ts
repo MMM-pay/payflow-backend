@@ -339,7 +339,7 @@ export function webhooksRouter(db: Storage, dispatcher: WebhookDispatcher, auth?
   /**
    * Replace the webhook's signing secret. The new secret is in this response
    * only; the old one keeps signing beside it (a second `sha256=` in
-   * `Payflow-Signature`) until `previousSecretExpiresAt`. The proof is a
+   * `X-Payflow-Signature`) until `previousSecretExpiresAt`. The proof is a
    * JSON body signed over `payflow-webhook-rotate:v1:<merchant>:<id>:<timestamp>`.
    */
   r.post("/webhooks/:id/rotate", queryOnly(), async (req, res) => {

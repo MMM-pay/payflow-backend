@@ -53,13 +53,19 @@ const runtimes = await Promise.all(networks.map(async (network) => {
   );
   const tokenCache = createCache<TokenMetadata>(config.REDIS_URL, `payflow:${network.name}:token`);
   const indexer = new Indexer(db, server, network, summaryCache, archive);
+  if (!config.WEBHOOK_ENCRYPTION_KEY) {
+    throw new Error("WEBHOOK_ENCRYPTION_KEY is required to run the webhook dispatcher");
+  }
   const dispatcher = new WebhookDispatcher({
     db,
     events: indexer.events,
+    encryptionKey: config.WEBHOOK_ENCRYPTION_KEY,
     secretOverlapSeconds: config.WEBHOOK_SECRET_OVERLAP_S,
+    maxRetries: config.WEBHOOK_MAX_RETRIES,
     circuitFailureThreshold: config.WEBHOOK_CIRCUIT_FAILURE_THRESHOLD,
     circuitCooldownSeconds: config.WEBHOOK_CIRCUIT_COOLDOWN_S,
   });
+  await dispatcher.initialize();
   dispatcher.bind(indexer.events);
   const runPass = serial(async () => {
     try {

@@ -129,6 +129,7 @@ describe("SEP-10 sign-in", () => {
     };
     const dispatcher = new WebhookDispatcher({
       db,
+      encryptionKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
       fetchImpl: (async () => ({ status: 200, ok: true, text: async () => "ok" })) as unknown as typeof fetch,
       lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
     });

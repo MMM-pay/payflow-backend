@@ -29,6 +29,7 @@ const calls: string[] = [];
 const payloads: string[] = [];
 const dispatcher = new WebhookDispatcher({
   db,
+  encryptionKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
   lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
   fetchImpl: async (input, init) => {
     calls.push(String(input));
