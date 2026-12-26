@@ -8,6 +8,13 @@ All notable changes to `@mmm-pay/payflow-client`. The format follows
 
 ### Added
 
+- `merchantDailyActiveSubscribers(address, { from, to })` for
+  `GET /api/v1/merchants/:address/dau`: distinct subscribers with an active
+  mandate per UTC day, with the `DailyActiveSubscribers` type.
+- `batchPlans(ids)` for `POST /api/v1/plans/batch`: up to 50 plans in one
+  request, with the `BatchPlansResponse` and `BatchPlanError` types.
+- `tokens({ cursor, limit })` for `GET /api/v1/tokens` and `token(id)` for
+  `GET /api/v1/tokens/:id`, with the `TokenPage` and `KnownToken` types.
 - `subscriberDashboard(address)` for
   `GET /api/v1/subscribers/:address/dashboard`: active mandates, next charges
   and vault balances in one call, with the `SubscriberDashboard` and

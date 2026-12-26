@@ -234,7 +234,8 @@ const adminHooks: AdminHooks = {
     const db = defaultRuntime.db;
     return db.all(
       `SELECT id, action, subject, details, success, error_msg as errorMsg,
-        created_at as createdAt FROM audit_logs ORDER BY created_at DESC LIMIT ?`,
+        created_at as createdAt, actor, resource, timestamp, ip_address as ipAddress, result
+        FROM audit_logs ORDER BY created_at DESC LIMIT ?`,
       [limit],
     );
   },

@@ -284,6 +284,10 @@ const CASES: ErrorCase[] = [
   { method: "GET", path: "/api/v1/plans/999999/stats", status: 404, code: "plan_not_found" },
   { method: "GET", path: "/api/v1/plans/2/stats", status: 410, code: "plan_gone" },
 
+  { method: "POST", path: "/api/v1/plans/batch", body: { ids: ["nope"] }, status: 400, code: "invalid_ids" },
+  { method: "POST", path: "/api/v1/plans/batch", body: { ids: ids101.split(",") }, status: 400, code: "too_many_ids" },
+  { method: "POST", path: "/api/v1/plans/batch?x=1", body: { ids: [1] }, status: 400, code: "invalid_request", detailPath: "query" },
+
   // Mandates: filters, batch ids, absent ids and the date range.
   { method: "GET", path: "/api/v1/mandates?status=Garbage", status: 400, code: "invalid_request", detailPath: "status" },
   { method: "GET", path: "/api/v1/mandates?ids=1,nope", status: 400, code: "invalid_ids" },
@@ -305,6 +309,7 @@ const CASES: ErrorCase[] = [
   { method: "GET", path: `/api/v1/merchants/${MERCHANT}/subscribers?limit=0`, status: 400, code: "invalid_request", detailPath: "limit" },
   { method: "GET", path: `/api/v1/merchants/${MERCHANT}/churn?bucket=year`, status: 400, code: "invalid_request", detailPath: "bucket" },
   { method: "GET", path: `/api/v1/merchants/${MERCHANT}/cohorts?limit=0`, status: 400, code: "invalid_request", detailPath: "limit" },
+  { method: "GET", path: `/api/v1/merchants/${MERCHANT}/dau?from=1.5`, status: 400, code: "invalid_request", detailPath: "from" },
   { method: "GET", path: `/api/v1/merchants/${MERCHANT}/revenue?from=1.5`, status: 400, code: "invalid_request", detailPath: "from" },
   { method: "GET", path: `/api/v1/merchants/${MERCHANT}/forecast?days=0`, status: 400, code: "invalid_request", detailPath: "days" },
   { method: "GET", path: `/api/v1/merchants/${MERCHANT}/charges.csv?from=1.5`, status: 400, code: "invalid_request", detailPath: "from" },
@@ -345,6 +350,8 @@ const CASES: ErrorCase[] = [
   { method: "GET", path: "/api/v1/events?after=not-a-cursor", status: 400, code: "invalid_request" },
 
   // Tokens: a malformed id and a contract that cannot be read.
+  { method: "GET", path: "/api/v1/tokens?cursor=not-a-cursor", status: 400, code: "invalid_request", detailPath: "cursor" },
+  { method: "GET", path: "/api/v1/tokens?limit=0", status: 400, code: "invalid_request", detailPath: "limit" },
   { method: "GET", path: "/api/v1/tokens/not-a-token", status: 400, code: "invalid_token_id" },
   { method: "GET", path: `/api/v1/tokens/${UNREADABLE_TOKEN}`, status: 502, code: "token_metadata_unavailable" },
 

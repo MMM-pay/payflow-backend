@@ -51,7 +51,7 @@ const api = new PayflowClient({ baseUrl: "http://localhost:8080", fetch: myFetch
 
 `health`, `plans`, `plan`, `planStats`, `mandates`, `mandate`, `charges`,
 `chargeAttempts`, `due`, `merchantSummary`, `merchantForecast`,
-`merchantSubscribers`, `merchantChurn`, `merchantRevenue`, `subscriberSummary`,
+`merchantSubscribers`, `merchantChurn`, `merchantDailyActiveSubscribers`, `merchantRevenue`, `subscriberSummary`,
 `subscriberDashboard`, `stats`, `protocol`, `vault`, `vaultEvents`, and `keeper`.
 
 ## Requirements

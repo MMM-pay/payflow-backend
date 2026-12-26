@@ -131,6 +131,23 @@ describe("typed api client", () => {
     });
   });
 
+  test("looks up a batch of plans", async () => {
+    const result = await client.batchPlans([1, "999"]);
+    assert.equal(result.plans["1"]?.name, "Pro Monthly");
+    assert.equal(result.errors["999"]?.code, "plan_not_found");
+    await assert.rejects(client.batchPlans(["nope"]), PayflowApiError);
+  });
+
+  test("lists tokens and reads one", async () => {
+    const page = await client.tokens({ limit: 10 });
+    // No reader is wired here, so the metadata is null and the id still shows.
+    assert.deepEqual(page, {
+      tokens: [{ token: "C", symbol: null, name: null, decimals: null }],
+      nextCursor: null,
+    });
+    await assert.rejects(client.token("nope"), PayflowApiError);
+  });
+
   test("fetches per-plan statistics", async () => {
     const stats = await client.planStats(1);
     assert.equal(stats.planId, 1);
@@ -193,6 +210,15 @@ describe("typed api client", () => {
     assert.equal(churn.buckets[0]?.started, 1);
     assert.equal(churn.totals.started, 1);
     assert.equal(churn.totals.net, 1);
+  });
+
+  test("fetches the merchant's daily active subscribers", async () => {
+    const days = await client.merchantDailyActiveSubscribers(MERCHANT, {
+      from: "2025-01-01",
+      to: "2025-01-03",
+    });
+    assert.deepEqual(days.map((d) => d.date), ["2025-01-01", "2025-01-02", "2025-01-03"]);
+    assert.ok(days.every((d) => Number.isInteger(d.active_subscribers)));
   });
 
   test("fetches the merchant revenue report", async () => {

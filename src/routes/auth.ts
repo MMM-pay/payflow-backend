@@ -419,6 +419,7 @@ export async function resolveSession(
       sendApiError(res, req, 401, "unauthorized", "The API key is invalid or has been revoked.");
       return { ok: false };
     }
+    (req as Request & { apiKeyId?: number }).apiKeyId = record.id;
     // Update last_used_at; fire-and-forget is acceptable here.
     void db.run(
       "UPDATE merchant_api_keys SET last_used_at = ? WHERE id = ?",
