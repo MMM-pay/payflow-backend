@@ -110,6 +110,7 @@ const ROUTES: RouteSpec[] = [
   { file: "subscriber_upcoming", method: "GET", path: `/api/subscribers/${SUBSCRIBER}/upcoming`, status: 200 },
   { file: "subscriber_dashboard", method: "GET", path: `/api/subscribers/${SUBSCRIBER}/dashboard`, status: 200 },
   { file: "stats", method: "GET", path: "/api/stats", status: 200 },
+  { file: "webhook_events", method: "GET", path: "/api/webhooks/events", status: 200 },
   // v2 returns timestamps as RFC 3339 strings (#232).
   { file: "v2_mandates", method: "GET", path: "/api/v2/mandates", status: 200 },
   { file: "v2_mandate_charges", method: "GET", path: "/api/v2/mandates/1/charges", status: 200 },

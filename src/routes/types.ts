@@ -870,6 +870,34 @@ export interface UpcomingChargesResponse {
   assumptions: string[];
 }
 
+/** One entry of `GET /webhooks/events`. */
+export interface WebhookEventCatalogueEntry {
+  /** The `event` value of a delivery body. */
+  type: string;
+  description: string;
+  /** Whether a webhook can opt in or out of it with `events`. */
+  subscribable: boolean;
+  /** JSON Schema draft-07 for the delivery body. */
+  schema: Record<string, unknown>;
+}
+
+export interface WebhookEventsResponse {
+  events: WebhookEventCatalogueEntry[];
+}
+
+/** One entry of `GET /subscribers/:address/upcoming-charges`. */
+export interface SubscriberUpcomingCharge {
+  mandate_id: number;
+  /** The plan's name; empty when the plan has none. */
+  plan_name: string;
+  /** Gross amount per charge, token's smallest unit. */
+  amount: string;
+  /** Token contract id. */
+  token: string;
+  /** Unix seconds the charge is expected. */
+  expected_at: number;
+}
+
 /** A registered webhook destination for charge events, returned to the
  *  merchant at registration (including the HMAC signing secret). */
 export interface WebhookRegistration {
@@ -1019,6 +1047,19 @@ export interface StatsResponse {
   /** Count of distinct merchants with at least one active mandate. */
   activeMerchants: number;
   lastIndexedLedger: number;
+  /** Same figure as `activeMandates`. */
+  total_active_mandates: number;
+  /**
+   * Gross charge volume over the last 30 days as a decimal in token units
+   * (seven decimals). Charges are summed across tokens at par: the backend
+   * has no price feed, so this is a USD figure only when every token is a
+   * USD-pegged stablecoin.
+   */
+  total_volume_usd_30d: string;
+  /** Distinct merchants that have created a plan. */
+  total_merchants: number;
+  /** Same figure as `lastIndexedLedger`. */
+  indexed_through_ledger: number;
 }
 
 export type HealthStatus = "starting" | "ok" | "catching_up";

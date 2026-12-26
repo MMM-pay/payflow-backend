@@ -22,7 +22,7 @@ import { subscribersRouter } from "./subscribers.ts";
 import { tokensRouter } from "./tokens.ts";
 import { streamRouter } from "./stream.ts";
 import { vaultRouter } from "./vault.ts";
-import { webhooksRouter } from "./webhooks.ts";
+import { webhookEventsRouter, webhooksRouter } from "./webhooks.ts";
 import { notificationPreferencesRouter } from "./notification-preferences.ts";
 import { keysRouter } from "./keys.ts";
 
@@ -125,6 +125,7 @@ export function buildRoutes(
   r.use(keysRouter(db, auth));
   if (events) r.use(streamRouter(events, db));
   if (auth) r.use(authRouter(auth));
+  r.use(webhookEventsRouter());
   if (webhooks) r.use(webhooksRouter(db, webhooks, auth));
   r.use(vaultRouter(db));
   return r;

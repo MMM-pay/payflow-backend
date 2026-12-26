@@ -2061,12 +2061,52 @@ export function listSubscriberUpcomingMandates(
   );
 }
 
-/** Run an aggregate returning one `total` column; decimal string out. */
+/** An active mandate with the plan fields `upcoming-charges` shows. */
+export interface UpcomingChargeMandateRow extends UpcomingMandateRow {
+  plan_name: string | null;
+  token: string | null;
+}
+
+/** A subscriber's active mandates with their plan's name and token. */
+export function listSubscriberUpcomingChargeMandates(
+  db: Storage,
+  subscriber: string,
+): Promise<UpcomingChargeMandateRow[]> {
+  return db.all<UpcomingChargeMandateRow>(
+    `SELECT m.id, m.merchant, m.amount, m.period, m.next_charge, m.charges_made, m.max_charges,
+            p.name AS plan_name, p.token AS token
+       FROM mandates m LEFT JOIN plans p ON p.id = m.plan_id
+      WHERE m.subscriber = ? AND m.status = 'Active' AND m.period > 0`,
+    [subscriber],
+  );
+}
+
+/** Figures `/stats` adds to the protocol totals: merchants and 30-day gross volume. */
+export async function getProtocolStatsExtras(
+  db: Storage,
+  since: number,
+): Promise<{ totalMerchants: number; volumeRaw30d: bigint }> {
+  const [merchants, charges] = await Promise.all([
+    db.get<{ n: number }>("SELECT COUNT(DISTINCT merchant) AS n FROM plans"),
+    db.all<{ amount: string; fee: string }>("SELECT amount, fee FROM charges WHERE created_at >= ?", [since]),
+  ]);
+  return {
+    totalMerchants: merchants?.n ?? 0,
+    volumeRaw30d: charges.reduce((sum, c) => sum + BigInt(c.amount) + BigInt(c.fee), 0n),
+  };
+}
+
+/** The part of `StatsResponse` read straight from the projection; `/stats` adds the rest. */
+export type ProtocolStatsBase = Omit<
+  StatsResponse,
+  "total_active_mandates" | "total_volume_usd_30d" | "total_merchants" | "indexed_through_ledger"
+>;
+
 /** Protocol-wide counts, gross volume (24h and all-time), fees, and indexer cursor. */
 export async function getProtocolStats(
   db: Storage,
   since: number,
-): Promise<StatsResponse> {
+): Promise<ProtocolStatsBase> {
   const one = async (sql: string): Promise<number> =>
     (await db.get<{ n: number }>(sql))?.n ?? 0;
   const [plans, statuses, charges, recentCharges, allCharges, activeMerchants, cursor] = await Promise.all([

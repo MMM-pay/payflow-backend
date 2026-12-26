@@ -112,6 +112,7 @@ const ROUTES: FixtureRoute[] = [
     status: "200",
   },
   { file: "stats", method: "get", path: "/api/v1/stats", status: "200" },
+  { file: "webhook_events", method: "get", path: "/api/v1/webhooks/events", status: "200" },
   { file: "v2_mandates", method: "get", path: "/api/v2/mandates", status: "200" },
   { file: "v2_mandate_charges", method: "get", path: "/api/v2/mandates/{id}/charges", status: "200" },
   {
