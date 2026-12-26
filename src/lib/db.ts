@@ -399,7 +399,12 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   details     TEXT    NOT NULL DEFAULT '{}',
   success     INTEGER NOT NULL,
   error_msg   TEXT,
-  created_at  INTEGER NOT NULL
+  created_at  INTEGER NOT NULL,
+  actor       TEXT    NOT NULL DEFAULT 'internal',
+  resource    TEXT,
+  timestamp   INTEGER NOT NULL DEFAULT 0,
+  ip_address  TEXT,
+  result      TEXT    NOT NULL DEFAULT 'success'
 );
 CREATE INDEX IF NOT EXISTS audit_logs_action ON audit_logs(action, created_at DESC);
 CREATE INDEX IF NOT EXISTS audit_logs_created_at ON audit_logs(created_at DESC);
@@ -454,6 +459,11 @@ CREATE INDEX IF NOT EXISTS merchant_api_keys_hash ON merchant_api_keys(key_hash)
  * startups a no-op.
  */
 const ADDED_COLUMNS: ReadonlyArray<[table: string, column: string, decl: string]> = [
+  ["audit_logs", "actor", "TEXT NOT NULL DEFAULT 'internal'"],
+  ["audit_logs", "resource", "TEXT"],
+  ["audit_logs", "timestamp", "INTEGER NOT NULL DEFAULT 0"],
+  ["audit_logs", "ip_address", "TEXT"],
+  ["audit_logs", "result", "TEXT NOT NULL DEFAULT 'success'"],
   ["plans", "name", "TEXT NOT NULL DEFAULT ''"],
   ["plans", "payout_address", "TEXT NOT NULL DEFAULT ''"],
   ["mandates", "fee_bps", "INTEGER NOT NULL DEFAULT 0"],
@@ -569,6 +579,17 @@ export function migrate(db: DatabaseSync): void {
     if (!columns.some((c) => c.name === column)) {
       db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${decl}`);
     }
+  }
+
+  // A database created before audit_logs existed has nothing to backfill;
+  // the SCHEMA run on first open creates the table with its current columns.
+  const hasAuditLogs = db
+    .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'audit_logs'")
+    .get();
+  if (hasAuditLogs) {
+    db.exec(`UPDATE audit_logs SET timestamp = created_at WHERE timestamp = 0;
+    UPDATE audit_logs SET result = CASE WHEN success != 0 THEN 'success' ELSE 'error' END
+      WHERE result = 'success' AND success = 0;`);
   }
 
   for (const [table, name, columns] of ADDED_INDEXES) {
@@ -704,20 +725,44 @@ export interface AuditLogEntry {
   details?: Record<string, unknown> | undefined;
   success: boolean;
   errorMsg?: string | undefined;
+  actor?: string | undefined;
+  resourceType?: string | undefined;
+  resourceId?: string | null | undefined;
+  ipAddress?: string | null | undefined;
+  result?: string | undefined;
+  timestamp?: number | undefined;
 }
 
 export async function logAuditEvent(db: Storage, entry: AuditLogEntry): Promise<void> {
+  const timestamp = entry.timestamp ?? Math.floor(Date.now() / 1000);
+  const resource = entry.resourceType === undefined
+    ? null
+    : JSON.stringify({ type: entry.resourceType, id: entry.resourceId ?? null });
   await db.run(`INSERT INTO audit_logs
-    (action, subject, details, success, error_msg, created_at)
-    VALUES (?, ?, ?, ?, ?, ?)`, [
+    (action, subject, details, success, error_msg, created_at, actor, resource, timestamp, ip_address, result)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
     entry.action,
     // SQLite takes NULL, not undefined, for an absent value.
     entry.subject ?? null,
     JSON.stringify(entry.details ?? {}),
     entry.success ? 1 : 0,
-    entry.errorMsg ?? null,
-    Math.floor(Date.now() / 1000),
+    entry.errorMsg === undefined ? null : redactAuditError(entry.errorMsg),
+    timestamp,
+    entry.actor ?? "internal",
+    resource,
+    timestamp,
+    entry.ipAddress ?? null,
+    entry.result ?? (entry.success ? "success" : "error"),
   ]);
+}
+
+function redactAuditError(value: string): string {
+  return value
+    .replace(/\bS[A-Z2-7]{55}\b/g, "[Redacted]")
+    .replace(
+      /\b(private[_-]?key|secret|seed|signing[_-]?key|keeper_secret|sep10_signing_key)\s*[:=]\s*(['"]?)[^\s,;}'"]+/gi,
+      "$1=[Redacted]",
+    );
 }
 
 /**

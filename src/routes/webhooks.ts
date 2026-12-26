@@ -235,8 +235,10 @@ export function webhooksRouter(db: Storage, dispatcher: WebhookDispatcher, auth?
         ]);
         return;
       }
+      const registration = await dispatcher.register(session.value, url, secret, events ?? [...DEFAULT_NOTIFICATION_EVENTS]);
+      res.locals.auditResourceId = registration.id;
       res.json({
-        ...(await dispatcher.register(session.value, url, secret, events ?? [...DEFAULT_NOTIFICATION_EVENTS])),
+        ...registration,
         active: true,
       });
       return;
@@ -281,6 +283,7 @@ export function webhooksRouter(db: Storage, dispatcher: WebhookDispatcher, auth?
       secret,
       events ?? [...DEFAULT_NOTIFICATION_EVENTS],
     );
+    res.locals.auditResourceId = registration.id;
     res.json({ ...registration, active: true });
   });
 

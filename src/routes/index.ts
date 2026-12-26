@@ -4,6 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { TokenMetadataService } from "../lib/tokens.ts";
 import type { Storage } from "../lib/store/types.ts";
 import { asStorage } from "../lib/store/index.ts";
+import { auditWrites } from "../lib/audit.ts";
 import type { WebhookDispatcher } from "../lib/webhooks.ts";
 import { authRouter, type Sep10Auth } from "./auth.ts";
 import { mandatesRouter } from "./mandates.ts";
@@ -106,6 +107,7 @@ export function buildRoutes(
   auth?: Sep10Auth,
 ): Router {
   const r = Router();
+  r.use(auditWrites(db));
   r.use((_req, res, next) => {
     res.setHeader("Cache-Control", "public, max-age=5");
     next();
@@ -119,7 +121,7 @@ export function buildRoutes(
   r.use(notificationPreferencesRouter(db, auth));
   r.use(subscribersRouter(db, tokens, auth));
   r.use(statsRouter(db));
-  r.use(tokensRouter(tokens));
+  r.use(tokensRouter(db, tokens));
   r.use(keysRouter(db, auth));
   if (events) r.use(streamRouter(events, db));
   if (auth) r.use(authRouter(auth));

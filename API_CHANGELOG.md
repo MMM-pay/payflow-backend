@@ -86,6 +86,19 @@ release that ships them numbers them here.
 
 ### Added
 
+- `GET /api/merchants/:address/dau?from=&to=` — distinct subscribers with an
+  active mandate on each UTC day, as an array of `{ date, active_subscribers }`,
+  oldest first. `from` and `to` take unix seconds or ISO 8601 dates; the range
+  defaults to the last 30 days and a range over 90 days is `400
+  invalid_request` (#456).
+- `POST /api/plans/batch` — look up up to 50 plans in one request. The body is
+  `{ "ids": ["1", "2"] }`; the response is `{ "plans": { "1": {...} }, "errors":
+  { "999": { "code": "plan_not_found", "message": "..." } } }`. Deactivated
+  plans are included with `open: false`. More than 50 ids is `400
+  too_many_ids`; a malformed body or id is `400 invalid_ids` (#233).
+- `GET /api/tokens` — the tokens plans are priced in, ordered by id and paged
+  with `cursor` and `limit`, each with `symbol`, `name` and `decimals`. All
+  three are null while the token contract cannot be read (#234).
 - `next_due_at` on every mandate — when the next charge falls due, as an RFC
   3339 string in every API version; null when the mandate is not `Active` or
   has used up `max_charges` (#226).

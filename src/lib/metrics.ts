@@ -109,7 +109,13 @@ export const METRIC_DEFINITIONS: MetricDefinition[] = [
   {
     key: "indexer_lag",
     name: "payflow_indexer_lag",
-    help: "Ledgers the projection trails the network by.",
+    help: "Ledgers the projection trails the network by. Absent until the network's latest ledger is known.",
+    type: "gauge",
+  },
+  {
+    key: "indexer_latest_ledger_timestamp",
+    name: "payflow_indexer_latest_ledger_timestamp_seconds",
+    help: "Unix time the indexer last read the network's latest ledger; 0 when it has tried and never succeeded. The lag is only as fresh as this.",
     type: "gauge",
   },
   {
@@ -494,8 +500,13 @@ export const metrics = new MetricsRegistry();
 export interface IndexerProgress {
   /** The ledger up to which events have been projected. */
   cursor: number;
-  /** The latest ledger the RPC node reported. */
+  /** The latest ledger the RPC node reported; 0 until it has reported one. */
   latest: number;
+  /**
+   * Unix seconds when `latest` was last read; 0 when a pass has tried and none
+   * has succeeded, absent or null when no pass has run in this process.
+   */
+  latestSeenAt?: number | null;
 }
 
 /**
@@ -504,9 +515,18 @@ export interface IndexerProgress {
  * The indexer calls this after every pass, and the metrics endpoint calls it
  * again before it renders: the gauges then always describe the projection as
  * it stands, not as it stood after the last pass.
+ *
+ * Until the RPC has reported a ledger the lag is unknown, not zero, so the
+ * progress gauges stay absent: a zero would read as "caught up" on an indexer
+ * that has never reached the network, or in a process that does not run one.
+ * `/health` and `/sync` answer `lag: null` in the same state.
  */
 export function publishIndexerMetrics(progress: IndexerProgress, network: string): void {
   const labels = { network };
+  if (progress.latestSeenAt != null) {
+    metrics.set("indexer_latest_ledger_timestamp", progress.latestSeenAt, labels);
+  }
+  if (progress.latest <= 0) return;
   metrics.set("indexer_cursor", progress.cursor, labels);
   metrics.set("indexer_latest_ledger", progress.latest, labels);
   metrics.set("indexer_lag", Math.max(0, progress.latest - progress.cursor), labels);

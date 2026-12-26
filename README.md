@@ -190,6 +190,7 @@ written through the same code, so it cannot drift from what the service does.
 | `due` | The mandates that are due for charging, each with the `funded` flag the last indexed vault balance gives |
 | `charge <id>` | Trigger a charge for one mandate, through the keeper |
 | `reindex` | Rebuild the projection from a ledger |
+| `backfill --from <ledger> --to <ledger>` | Reprocess one ledger range, inclusive, without moving the cursor |
 | `export --merchant <address>` | One merchant's profile, plans, mandates, charges and churn log as a single JSON document on stdout, streamed in pages; carries `schema` and `schemaVersion` |
 
 Every command has its own help:
@@ -202,8 +203,8 @@ npm run cli -- charge --help
 Two rules shape it:
 
 - **Nothing destructive happens by accident.** `charge` moves a subscriber's
-  money and `reindex` rewrites the projection, so both refuse to run until
-  `--yes` says so. `reindex --from` also refuses to move the cursor *forward*,
+  money, and `reindex` and `backfill` write to the projection, so all three
+  refuse to run until `--yes` says so. `reindex --from` also refuses to move the cursor *forward*,
   because the ledgers in between would never be applied; `--skip-ahead` is
   how an operator accepts that gap on purpose.
 - **Amounts stay strings.** An amount is printed as the decimal string the
@@ -213,7 +214,7 @@ Two rules shape it:
 
 `status`, `mandate` and `due` read the projection only and need no network;
 `--offline` keeps `status` from asking the RPC for the latest ledger at all.
-`charge` and `reindex` need the network, and `charge` needs `KEEPER_SECRET`.
+`charge`, `reindex` and `backfill` need the network, and `charge` needs `KEEPER_SECRET`.
 
 `doctor` is the pre-flight check: it validates the environment, opens the
 projection (SQLite or, through the same store the service uses, PostgreSQL),
@@ -406,6 +407,24 @@ keyed on the mandate id, so re-running the pass is a no-op once the row
 matches the chain. A failed RPC read is logged and retried on the next pass;
 it never crashes the loop. Corrections are logged and reported on `/health`
 under `indexer.reconciliations` and `indexer.corrections`.
+
+### Recovering a ledger range
+
+When the projection is missing events from a known range, reprocess only that
+range instead of reindexing everything:
+
+```bash
+npm run cli -- backfill --from 1200000 --to 1200500 --yes
+```
+
+Both ends are inclusive, and the range must lie behind the cursor, which does
+not move. Events are applied idempotently, and later lifecycle events of the
+plans and mandates involved are re-applied from the local `events` table, so
+recovered history cannot override newer state. Later events already pruned by
+`RAW_EVENT_RETENTION_DAYS` cannot be re-applied; for a range older than that,
+use a full reindex. Ledgers the RPC no longer serves need `ARCHIVE_URL`. No
+webhooks are sent for recovered events. The command exits non-zero when any
+event in the range could not be projected.
 
 ### Rebuilding the projection from scratch
 
@@ -601,6 +620,7 @@ unversioned `/api/<network>/...` paths remain as aliases.
 | `GET` | `/api/plans/:id` | One plan, including `committedMrr` |
 | `GET` | `/api/plans/:id/stats` | Per-plan statistics: active and total mandates, cancellations, total collected, `committedMrr`, average charges per mandate, average and median lifetime value per subscriber net of fee |
 | `GET` | `/api/dead-letters?limit=&cursor=` | Events whose projection failed, kept in the dead-letter table for inspection |
+| `POST` | `/api/plans/batch` | Look up up to 50 plan ids in one request; returns found plans and per-id errors, keyed by id |
 | `POST` | `/api/plans/:id/views` | Record a page view in a per-plan minute bucket |
 | `GET` | `/api/plans/:id/funnel?from=&to=` | Views, indexed subscriptions and conversion ratio for a Unix-seconds window (defaults to the previous 30 days) |
 | `GET` | `/api/mandates?ids=&subscriber=&merchant=&status=&cursor=&limit=` | Mandates, newest first; `subscriber` is served by an index, and adding `merchant` scopes a subscriber's mandates to one merchant |
@@ -618,6 +638,8 @@ unversioned `/api/<network>/...` paths remain as aliases.
 | `GET` / `POST` | `/api/auth` | SEP-10 challenge, and a JWT for a signed challenge (only when `SEP10_SIGNING_KEY` is set) |
 | `GET` | `/api/vault/:address` | Latest balance per token |
 | `GET` | `/api/vault/:address/events?limit=` | Vault deposit, withdrawal and debit history, newest first |
+| `GET` | `/api/tokens?cursor=&limit=` | The tokens plans are priced in, each with `symbol`, `name` and `decimals` (null while the contract cannot be read) |
+| `GET` | `/api/tokens/:id` | One token's `symbol`, `name` and `decimals`, by contract id or `native` |
 | `GET` | `/api/protocol` | Current protocol fee (`fee_bps`) and fee-change history |
 | `GET` | `/api/protocol/fees?bucket=month&limit=` | Protocol fee revenue per `day`, `week` or `month` bucket of ledger close time |
 | `GET` | `/api/keeper` | Last 20 keeper passes, failures, skipped mandates and mandate backoff (only when enabled) |
@@ -629,6 +651,7 @@ unversioned `/api/<network>/...` paths remain as aliases.
 | `GET` | `/api/merchants/:address/subscribers?limit=` | The merchant's distinct subscribers, grouped by lifetime value, each with `ltv` net of fee |
 | `GET` | `/api/merchants/:address/churn?bucket=month&limit=` | Per-bucket churn: mandates started, cancelled, ended and completed, and the net |
 | `GET` | `/api/merchants/:address/cohorts?bucket=month&limit=` | Cohort retention: per signup bucket, the share of mandates still active after 1, 2, 3... buckets |
+| `GET` | `/api/merchants/:address/dau?from=&to=` | Distinct subscribers with an active mandate on each UTC day, as an array of `{date, active_subscribers}`; at most 90 days, the last 30 by default |
 | `GET` | `/api/merchants/:address/revenue?bucket=day&from=&to=` | Revenue over time: gross, fee and net per bucket |
 | `GET` | `/api/merchants/:address/forecast?days=30` | Projected charges over the next N days, net of fees |
 | `GET` | `/api/subscribers/:address/summary` | Mandates and total paid |
@@ -668,6 +691,13 @@ ids are de-duped. More than 50 ids returns `400` with `error.code =
 "invalid_ids"`. Like `/api/mandates`, it is a public read endpoint and needs no
 credentials. It is also served under `/api/v1/mandates/batch` and
 `/api/<network>/mandates/batch`.
+
+`POST /api/plans/batch` is the same lookup for plans: the body is
+`{ "ids": ["1", "2"] }` with at most 50 ids, and the response is
+`{ "plans": { "1": { ... } }, "errors": { "999": { "code": "plan_not_found",
+"message": "..." } } }`. A deactivated plan is returned with `open: false`, as
+in `/api/plans`, where `/api/plans/:id` answers `410`. It uses the same error
+codes and needs no credentials.
 
 `/api/mandates/:id/charges` accepts `from` and `to`, either as unix seconds or
 as an ISO 8601 date/date-time (`2026-10-01` covers that whole UTC day). Both
@@ -750,7 +780,8 @@ deployment that does not scrape them should not expose them.
 | `payflow_indexer_cursor` | gauge | The ledger up to which events have been projected |
 | `payflow_indexer_reorgs_total` | counter | Ledger reorganisations detected and reconciled by the indexer |
 | `payflow_indexer_latest_ledger` | gauge | The latest ledger the RPC node reported |
-| `payflow_indexer_lag` | gauge | How many ledgers the projection trails the network by |
+| `payflow_indexer_lag` | gauge | How many ledgers the projection trails the network by; absent until the latest ledger is known |
+| `payflow_indexer_latest_ledger_timestamp_seconds` | gauge | When the latest ledger was last read (unix seconds); `0` when no read has succeeded yet. An old value means the lag is frozen, not current |
 | `payflow_active_mandates` | gauge | Mandates currently active in the projection |
 | `payflow_active_merchants` | gauge | Merchants with at least one active mandate |
 | `payflow_mrr` | gauge | Monthly recurring revenue of the active mandates, normalised to a 30-day month |
@@ -1107,8 +1138,8 @@ the server's public key as `SIGNING_KEY` and the endpoint as
 | `plan_gone` | 410 | `GET /api/plans/:id` or `GET /api/plans/:id/stats` for a plan that was deactivated; a plan that never existed is `plan_not_found` (404). Plans in lists carry `open`, false once closed to new subscribers |
 | `mandate_not_found` | 404 | `GET /api/mandates/:id` or `GET /api/mandates/:id/charges` with no such mandate |
 | `profile_not_found` | 404 | `GET /api/merchants/:address/profile` for a merchant that has not set a profile |
-| `invalid_ids` | 400 | `?ids=` contains a non-positive-integer token, or a `POST /api/mandates/batch` body is malformed |
-| `too_many_ids` | 400 | `?ids=` lists more than 100 ids, or a `POST /api/mandates/batch` body lists more than 50 ids |
+| `invalid_ids` | 400 | `?ids=` contains a non-positive-integer token, or a `POST /api/mandates/batch` or `POST /api/plans/batch` body is malformed |
+| `too_many_ids` | 400 | `?ids=` lists more than 100 ids, or a `POST /api/mandates/batch` or `POST /api/plans/batch` body lists more than 50 ids |
 | `invalid_request` | 400 | A query or path parameter is not valid; `error.details` says which |
 | `conflict` | 409 | A webhook delivery is already being redelivered |
 | `payload_too_large` | 413 | A JSON or SEP-10 form request body exceeds the 64 KB limit |
@@ -1198,7 +1229,7 @@ try {
 
 Every endpoint is covered: `health`, `plans`, `plan`, `planStats`, `mandates`,
 `mandate`, `charges`, `chargeAttempts`, `due`, `merchantSummary`,
-`merchantForecast`, `merchantSubscribers`, `merchantChurn`, `merchantRevenue`,
+`merchantForecast`, `merchantSubscribers`, `merchantChurn`, `merchantDailyActiveSubscribers`, `merchantRevenue`,
 `subscriberSummary`, `subscriberUpcoming`, `subscriberUpcomingCharges`,
 `webhookEvents`, `stats`, `protocol`, `vault`,
 `vaultEvents`, and `keeper`.
@@ -1403,6 +1434,16 @@ projection is rebuilt from `INDEXER_START_LEDGER` after each restart, which
 takes seconds while the deployment ledger is within RPC retention (about 7
 days on testnet). Use `DATABASE_URL` for persistent PostgreSQL storage and
 horizontal API instances, or add a disk and point `DATABASE_PATH` at it.
+
+**Config variables.** The following environment variables control the
+service's behaviour and are documented here for reference:
+
+| Variable | Default | Description |
+|---|---|---|
+| `INDEXER_POLL_INTERVAL_MS` | `5000` | How often the indexer loop runs a pass, in milliseconds. Logs a
+warning if set below 1000 ms. |
+| `KEEPER_LIVENESS_TIMEOUT` | `120` | Seconds without a completed keeper pass before `/healthz` reports the
+keeper as stalled. Used by orchestrators' liveness probes. |
 
 **Keeper.** [`.github/workflows/keeper.yml`](.github/workflows/keeper.yml)
 settles due testnet mandates roughly every 15 minutes from GitHub Actions,

@@ -159,6 +159,7 @@ export function sendApiError(
   details?: ApiErrorDetail[],
   retryAfter?: number,
 ): void {
+  if (res.locals) res.locals.auditResult = code;
   if (retryAfter !== undefined && status === 503) {
     res.set("Retry-After", String(retryAfter));
   }
