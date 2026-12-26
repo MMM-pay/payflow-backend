@@ -13,6 +13,7 @@ import {
   notificationEnabled,
   type NotificationEvent,
 } from "./notification-preferences.ts";
+import type { MerchantMonthlyReport } from "./queries.ts";
 import { big, num, str } from "./stellar.ts";
 import type { DecodedEvent } from "./stellar.ts";
 import type {
@@ -885,6 +886,56 @@ export class WebhookDispatcher {
     } as Record<string, unknown>);
 
     await this.broadcast(webhooks, eventId, payload, e.name);
+  }
+
+  /** Queue one report per merchant and UTC calendar month through subscribed webhooks. */
+  async onMonthlyReport(
+    merchant: string,
+    report: MerchantMonthlyReport,
+  ): Promise<"queued" | "already_queued" | "disabled" | "no_webhook"> {
+    if (!await notificationEnabled(this.db, merchant, "monthly_report")) return "disabled";
+    const webhooks = (await this.listWebhooks(merchant))
+      .filter((webhook) => webhook.events.includes("monthly_report"));
+    if (webhooks.length === 0) return "no_webhook";
+
+    const receipt = await this.db.get<{ merchant: string }>(
+      `INSERT INTO merchant_monthly_report_receipts (merchant, month, created_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT (merchant, month) DO NOTHING
+       RETURNING merchant`,
+      [merchant, report.month, Math.floor(Date.now() / 1000)],
+    );
+    if (!receipt) return "already_queued";
+
+    try {
+      await this.broadcast(
+        webhooks,
+        `monthly-report:${merchant}:${report.month}`,
+        JSON.stringify({
+          event: "monthly_report",
+          merchant,
+          month: report.month,
+          mrr: report.mrr,
+          new_subscribers: report.newSubscribers,
+          churn: report.churn,
+          top_plan: report.topPlan
+            ? {
+                id: report.topPlan.id,
+                name: report.topPlan.name,
+                active_subscribers: report.topPlan.activeSubscribers,
+              }
+            : null,
+        }),
+        "monthly_report",
+      );
+    } catch (error) {
+      await this.db.run(
+        "DELETE FROM merchant_monthly_report_receipts WHERE merchant = ? AND month = ?",
+        [merchant, report.month],
+      );
+      throw error;
+    }
+    return "queued";
   }
 
   /**

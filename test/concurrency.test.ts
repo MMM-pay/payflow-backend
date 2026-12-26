@@ -33,7 +33,12 @@ const testnet: NetworkConfig = {
 
 const config = { CORS_ORIGIN: "*" } as unknown as Config;
 
-const ALL_EVENTS: NotificationEvent[] = ["charged", "charge.failing", "charge.recovered"];
+const ALL_EVENTS: NotificationEvent[] = [
+  "charged",
+  "charge.failing",
+  "charge.recovered",
+  "monthly_report",
+];
 const EVENT_SETS: NotificationEvent[][] = [
   ["charged"],
   ["charge.failing", "charge.recovered"],

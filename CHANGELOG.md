@@ -7,6 +7,12 @@ All notable changes to payflow-backend. The format follows
 ## [Unreleased]
 
 ### Added
+- **Monthly merchant summary webhook (#460).**
+  `POST /api/merchants/:address/reports/monthly` queues the current UTC month's
+  MRR, new subscribers, churn and top plan to webhooks subscribed to
+  `monthly_report`; merchant notification preferences can enable or disable
+  the event, and a merchant/month receipt prevents duplicate sends. The
+  endpoint accepts a fresh merchant signature or a SEP-10 bearer token.
 - **Trustworthy indexer lag metric (#239).** `payflow_indexer_lag` is now absent
   until the chain head is known instead of reporting `0`, and no longer spikes
   to the whole chain height during the first pass after a restart. The new

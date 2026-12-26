@@ -100,7 +100,7 @@ describe("webhook event catalogue", () => {
     const res = await fetch(`${base}/api/v1/webhooks/events`);
     assert.equal(res.status, 200);
     const body = (await res.json()) as WebhookEventsResponse;
-    assert.deepEqual(body.events.map((e) => e.type), ["charged", "charge.failing", "charge.recovered", "ping"]);
+    assert.deepEqual(body.events.map((e) => e.type), ["charged", "charge.failing", "charge.recovered", "monthly_report", "ping"]);
     for (const event of body.events) {
       assert.equal(event.schema.$schema, WEBHOOK_EVENT_SCHEMA_DRAFT);
       assert.equal(event.schema.type, "object");
@@ -129,7 +129,7 @@ describe("webhook event catalogue", () => {
       const url = `http://127.0.0.1:${typeof a === "object" && a ? a.port : 0}`;
       const res = await fetch(`${url}/api/webhooks/events`);
       assert.equal(res.status, 200);
-      assert.equal(((await res.json()) as WebhookEventsResponse).events.length, 4);
+      assert.equal(((await res.json()) as WebhookEventsResponse).events.length, 5);
     } finally {
       s.close();
       bare.close();
@@ -149,7 +149,7 @@ describe("webhook event catalogue", () => {
 
   test("the typed client reads it", async () => {
     const body = await new PayflowClient({ baseUrl: base }).webhookEvents();
-    assert.equal(body.events.length, 4);
+    assert.equal(body.events.length, 5);
   });
 
   test("the schemas describe the bodies the dispatcher actually delivers", async () => {
@@ -175,9 +175,16 @@ describe("webhook event catalogue", () => {
     await dispatcher.onChargeStreak({
       kind: "charge.recovered", mandateId: 5, subscriber, merchant, failures: 3, attemptId: 4, txHash: null,
     });
+    await dispatcher.onMonthlyReport(merchant, {
+      month: "2026-01",
+      mrr: "9900000",
+      newSubscribers: 2,
+      churn: { cancelled: 1, ended: 0, completed: 1, total: 2 },
+      topPlan: { id: 5, name: "Pro Monthly", activeSubscribers: 3 },
+    });
     await dispatcher.ping(merchant, hook.id);
 
-    assert.equal(bodies.length, 6);
+    assert.equal(bodies.length, 7);
     const seen = new Set<string>();
     for (const raw of bodies) {
       const payload = JSON.parse(raw) as { event: string };

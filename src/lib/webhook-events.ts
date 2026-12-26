@@ -3,7 +3,8 @@
  * JSON Schema (draft-07) for the body of its delivery.
  *
  * The shapes mirror the payloads built in `lib/webhooks.ts` (`onApplied`,
- * `onChargeStreak` and the `ping` sent by `POST /webhooks/:id/test`). A test
+ * `onChargeStreak`, `onMonthlyReport` and the `ping` sent by
+ * `POST /webhooks/:id/test`). A test
  * delivers each event through the dispatcher and validates the captured body
  * against its schema here, so the catalogue cannot drift from what is sent.
  */
@@ -90,6 +91,45 @@ export const WEBHOOK_EVENTS: readonly WebhookEventDefinition[] = [
       "charge.recovered",
       { ...streak, tx_hash: { type: ["string", "null"], description: "The settling transaction." } },
       ["mandate_id", "subscriber", "merchant", "failures", "tx_hash"],
+    ),
+  },
+  {
+    type: "monthly_report",
+    description:
+      "The merchant queued a calendar-month summary with `POST /merchants/:address/reports/monthly`; one per merchant per UTC month.",
+    subscribable: true,
+    schema: eventSchema(
+      "monthly_report",
+      {
+        merchant: address,
+        month: { type: "string", pattern: "^[0-9]{4}-[0-9]{2}$", description: "The UTC calendar month the report covers." },
+        mrr: amount,
+        new_subscribers: { type: "integer", minimum: 0, description: "Mandates that became active during the month." },
+        churn: {
+          type: "object",
+          description: "Mandates that stopped during the month, by reason.",
+          properties: {
+            cancelled: { type: "integer", minimum: 0 },
+            ended: { type: "integer", minimum: 0 },
+            completed: { type: "integer", minimum: 0 },
+            total: { type: "integer", minimum: 0 },
+          },
+          required: ["cancelled", "ended", "completed", "total"],
+          additionalProperties: false,
+        },
+        top_plan: {
+          type: ["object", "null"],
+          description: "The merchant's plan with the most active subscribers, or null when it has none.",
+          properties: {
+            id: { type: "integer", minimum: 0 },
+            name: { type: "string" },
+            active_subscribers: { type: "integer", minimum: 0 },
+          },
+          required: ["id", "name", "active_subscribers"],
+          additionalProperties: false,
+        },
+      },
+      ["merchant", "month", "mrr", "new_subscribers", "churn", "top_plan"],
     ),
   },
   {

@@ -180,7 +180,7 @@ describe("typed api client", () => {
       timestamp,
       signature: getSignature,
     });
-    assert.deepEqual(initial.events, ["charged", "charge.failing", "charge.recovered"]);
+    assert.deepEqual(initial.events, ["charged", "charge.failing", "charge.recovered", "monthly_report"]);
     assert.equal(initial.updatedAt, null);
 
     const events: NotificationEvent[] = ["charged"];
