@@ -18,6 +18,7 @@
       "created_at": 0,
       "updated_at": 0,
       "deleted_at": 0,
+      "next_due_at": "2025-07-15T15:06:40.000Z",
       "tokenSymbol": null,
       "decimals": null
     }

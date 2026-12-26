@@ -1,4 +1,5 @@
 {
   "now": 1750000000,
-  "due": []
+  "due": [],
+  "nextCursor": null
 }

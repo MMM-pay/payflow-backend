@@ -211,6 +211,29 @@ const COMMAND_LIST: CommandSpec[] = [
     ],
   },
   {
+    name: "check",
+    summary: "One-shot reachability check of the API, the database and the RPC",
+    usage: "check",
+    positionals: [],
+    options: [
+      {
+        name: "api",
+        value: true,
+        placeholder: "<url>",
+        description: "Base URL of the API to probe (default: http://127.0.0.1:$PORT)",
+      },
+    ],
+    notes: [
+      "Exits 0 when the API's /health answers, the database opens and the",
+      "Soroban RPC answers; exits 1 with one line per failed check otherwise.",
+      "Unlike `doctor` it also probes the API, and it ignores lag and",
+      "configuration warnings: it asks only whether each dependency is",
+      "reachable. `--json` prints `{ network, ok, verdict, checks }`.",
+      "Suited to a Kubernetes init container or a readiness script.",
+      "Nothing is charged and no transaction is submitted.",
+    ],
+  },
+  {
     name: "mandate",
     summary: "Show one mandate and the charges it has settled",
     usage: "mandate <id>",
@@ -290,6 +313,36 @@ const COMMAND_LIST: CommandSpec[] = [
       "Moving the cursor forward is refused as well: the ledgers in between",
       "would never be applied, and the indexer would not notice the gap it",
       "leaves. --skip-ahead accepts it.",
+    ],
+  },
+  {
+    name: "backfill",
+    summary: "Reprocess a ledger range without moving the cursor",
+    usage: "backfill --from <ledger> --to <ledger>",
+    positionals: [],
+    options: [
+      {
+        name: "from",
+        value: true,
+        placeholder: "<ledger>",
+        description: "First ledger to reprocess (required)",
+      },
+      {
+        name: "to",
+        value: true,
+        placeholder: "<ledger>",
+        description: "Last ledger to reprocess, inclusive (required)",
+      },
+      { name: "yes", description: "Confirm: re-apply the range's events to the projection" },
+    ],
+    notes: [
+      "Recovers events a gap left out, without a full reindex. The range must",
+      "lie behind the cursor, which is not moved. Every write is idempotent,",
+      "so running the same range twice leaves the projection unchanged.",
+      "Ledgers the RPC no longer serves are read from ARCHIVE_URL; without it",
+      "such a range is refused.",
+      "Uses the network's configured store, PostgreSQL included, unless",
+      "--database names a SQLite file. No webhook is sent for recovered events.",
     ],
   },
   {
@@ -1033,6 +1086,44 @@ async function doctorCommand(context: CommandContext): Promise<number> {
   return ok ? 0 : 1;
 }
 
+/**
+ * `check`: are the API, the database and the RPC all reachable?
+ *
+ * A subset of `doctor` built for gating: the three probes run side by side,
+ * a failed one is a line saying what failed, and the exit code is the only
+ * verdict a script needs. Lag and configuration are not judged here.
+ */
+async function checkCommand(context: CommandContext): Promise<number> {
+  const { deps, args, write } = context;
+  const apiUrl = optionValue(args.options, "api") ?? `http://127.0.0.1:${deps.config.PORT}`;
+  const [probe, database, rpc] = await Promise.all([
+    probeApi(apiUrl),
+    databaseCheck(context),
+    rpcCheck(context),
+  ]);
+  const checks: DoctorCheck[] = [
+    { name: "api", status: probe.reachable ? "ok" : "fail", detail: probe.summary },
+    database.check,
+    rpc.check,
+  ];
+  const failures = checks.filter((check) => check.status === "fail");
+  const ok = failures.length === 0;
+  const verdict = ok
+    ? "ok"
+    : `failed: ${failures.map((check) => check.name).join(", ")} unreachable`;
+
+  if (flag(args.options, "json")) {
+    emitJson(context, { network: context.network.name, ok, verdict, checks });
+    return ok ? 0 : 1;
+  }
+  write(`network:      ${context.network.name}`);
+  for (const check of checks) {
+    write(`${`${check.name}:`.padEnd(14)}${check.status.toUpperCase().padEnd(6)}${check.detail}`);
+  }
+  write(`check:        ${verdict}`);
+  return ok ? 0 : 1;
+}
+
 /** What the keeper is configured to do, without naming a secret. */
 function keeperSummary(
   deps: CliDeps,
@@ -1469,6 +1560,49 @@ async function reindexCommand(context: CommandContext): Promise<number> {
   }
 }
 
+/** A required, positive ledger option. */
+function ledgerOption(options: Record<string, string | true>, name: string): number {
+  const raw = optionValue(options, name);
+  if (raw === undefined) throw new CliError(`--${name} <ledger> is required`);
+  return positiveInt(raw, `--${name}`);
+}
+
+/** `backfill`: reprocess one ledger range, leaving the cursor where it is. */
+async function backfillCommand(context: CommandContext): Promise<number> {
+  const { deps, args, write, network } = context;
+  const from = ledgerOption(args.options, "from");
+  const to = ledgerOption(args.options, "to");
+  if (from > to) throw new CliError(`--from (${from}) must not be after --to (${to})`);
+  if (!flag(args.options, "yes")) {
+    throw new CliError(
+      "refusing to backfill without --yes: the range's events are re-applied to the projection",
+    );
+  }
+  const usePostgres =
+    network.databaseUrl !== undefined && optionValue(args.options, "database") === undefined;
+  const sqlite = usePostgres
+    ? undefined
+    : (deps.openDb ?? openDatabase)(databasePath(network, args.options));
+  const db = sqlite ? asStorage(sqlite) : await (deps.openStore ?? openStorage)(network);
+  try {
+    const rpc = (deps.rpc ?? makeRpc)(network);
+    const archive = network.archiveUrl ? new HttpArchive(network.archiveUrl) : undefined;
+    const indexer = new Indexer(db, rpc, network, undefined, archive);
+    const result = await indexer.backfillRange(from, to);
+    if (flag(args.options, "json")) {
+      emitJson(context, { network: network.name, from, to, ...result });
+    } else {
+      write(
+        `backfilled ${network.name} ledgers ${from}-${to}: ${result.events} event(s) read, ${result.recovered} recovered, ${result.mismatched} mismatched, ${result.deadLettered} dead-lettered`,
+      );
+    }
+    // An event that could not be projected leaves the gap partly open.
+    return result.mismatched + result.deadLettered > 0 ? 1 : 0;
+  } finally {
+    await db.close();
+  }
+}
+
 async function backupCommand(context: CommandContext): Promise<number> {
   const { deps, args, write } = context;
   const openDb = deps.openDb ?? openDatabase;
@@ -1540,6 +1674,8 @@ async function runCommand(context: CommandContext): Promise<number> {
       return statusCommand(context);
     case "doctor":
       return doctorCommand(context);
+    case "check":
+      return checkCommand(context);
     case "mandate":
       return mandateCommand(context);
     case "due":
@@ -1548,6 +1684,8 @@ async function runCommand(context: CommandContext): Promise<number> {
       return chargeCommand(context);
     case "reindex":
       return reindexCommand(context);
+    case "backfill":
+      return backfillCommand(context);
     case "backup":
       return backupCommand(context);
     case "export":

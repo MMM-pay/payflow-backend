@@ -66,6 +66,29 @@ describe("maskIp", () => {
 });
 
 describe("requestForLog", () => {
+  test("redacts sensitive query and parameter values, including nested values", () => {
+    const privateKey = "stellar-secret";
+    const out = requestForLog({
+      url: `/write?private%5Fkey=${privateKey}&page=2`,
+      query: {
+        private_key: privateKey,
+        refresh_token: "refresh-secret",
+        filters: { signing_key: "signing-secret", page: "2" },
+        repeated: ["safe", "values"],
+      },
+      params: { apiKey: "api-key-secret", id: "42" },
+    });
+    assert.deepEqual(out.query, {
+      private_key: "[Redacted]",
+      refresh_token: "[Redacted]",
+      filters: { signing_key: "[Redacted]", page: "2" },
+      repeated: ["safe", "values"],
+    });
+    assert.deepEqual(out.params, { apiKey: "[Redacted]", id: "42" });
+    assert.ok(!out.url!.includes(privateKey));
+    assert.match(out.url!, /private%5Fkey=\[Redacted\]/);
+  });
+
   test("never changes the live request's headers", () => {
     const live = { "x-forwarded-for": "203.0.113.9, 10.0.0.1", host: "api.example" };
     const out = requestForLog({ url: "/", headers: live, remoteAddress: "10.0.0.2" });

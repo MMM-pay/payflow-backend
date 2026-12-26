@@ -151,6 +151,42 @@ describe("rate-limited responses", () => {
     );
   });
 
+  // The 429 test above fixes the window at 60 seconds, which is also what the
+  // limiter defaults to, so on its own it would pass if `Retry-After` were a
+  // constant 60. These windows are not the default, and the value has to follow
+  // them.
+  for (const windowMs of [5_000, 90_000]) {
+    test(`Retry-After follows a ${windowMs / 1_000}s window, and agrees with RateLimit`, async () => {
+      await withApp(
+        { API_RATE_LIMIT_MAX: 1, API_RATE_LIMIT_WINDOW_MS: windowMs },
+        async (base) => {
+          const allowed = await fetch(`${base}/api/plans`);
+          assert.equal(allowed.status, 200, "the first request is inside the quota");
+          await allowed.arrayBuffer();
+
+          const res = await fetch(`${base}/api/plans`);
+          assert.equal(res.status, 429, "the second request is past the quota");
+          await res.arrayBuffer();
+
+          const windowSeconds = windowMs / 1_000;
+          assert.equal(policyOf(res).windowSeconds, windowSeconds);
+
+          // Present, whole seconds, at least 1 and never more than the window.
+          const retryAfter = retryAfterOf(res, windowSeconds);
+
+          // It is the time until the window resets, so it matches the `t`
+          // parameter of the RateLimit field to within a second (the two are
+          // rounded separately).
+          const { resetSeconds } = rateLimitOf(res);
+          assert.ok(
+            Math.abs(retryAfter - resetSeconds) <= 1,
+            `Retry-After ${retryAfter}s disagrees with RateLimit t=${resetSeconds}s`,
+          );
+        },
+      );
+    });
+  }
+
   test("advertise the remaining quota on allowed responses, with the configured window", async () => {
     await withApp(
       { API_RATE_LIMIT_MAX: 3, API_RATE_LIMIT_WINDOW_MS: 90_000 },
@@ -306,5 +342,42 @@ describe("rate-limited responses", () => {
       assert.equal(res.status, 200);
       assert.equal(rateLimitOf(res).remaining, 0);
     });
+  });
+
+  test("give each API key its own quota, separate from the IP bucket", async () => {
+    await withApp(
+      { API_RATE_LIMIT_MAX: 1, API_RATE_LIMIT_WINDOW_MS: 60_000 },
+      async (base) => {
+        const keyA = { authorization: "Bearer pfk_key_aaa" };
+        const keyB = { authorization: "Bearer pfk_key_bbb" };
+
+        const a1 = await fetch(`${base}/api/plans`, { headers: keyA });
+        assert.equal(a1.status, 200);
+        assert.equal(rateLimitOf(a1).remaining, 0);
+        await a1.arrayBuffer();
+
+        const a2 = await fetch(`${base}/api/plans`, { headers: keyA });
+        assert.equal(a2.status, 429, "the same key has no quota left");
+        assert.equal(rateLimitOf(a2).remaining, 0);
+        await a2.arrayBuffer();
+
+        const b1 = await fetch(`${base}/api/plans`, { headers: keyB });
+        assert.equal(b1.status, 200, "a different key has its own quota");
+        assert.equal(rateLimitOf(b1).remaining, 0);
+        await b1.arrayBuffer();
+
+        // Keyed requests did not spend the IP bucket: an unauthenticated or
+        // non-API-key request still gets the IP quota.
+        const ip1 = await fetch(`${base}/api/plans`);
+        assert.equal(ip1.status, 200);
+        await ip1.arrayBuffer();
+        const ip2 = await fetch(`${base}/api/plans`, {
+          headers: { authorization: "Bearer not-an-api-key" },
+        });
+        assert.equal(ip2.status, 429);
+        assert.equal(rateLimitOf(ip2).remaining, 0);
+        await ip2.arrayBuffer();
+      },
+    );
   });
 });

@@ -46,6 +46,7 @@ indexer is behind right now, the metrics say how long it has been.
 | Metric | Alert on |
 |---|---|
 | `payflow_indexer_lag` | A lag that keeps growing: the indexer is not keeping up |
+| `payflow_indexer_latest_ledger_timestamp_seconds` | More than 10 minutes old: the RPC is not answering or the indexer is paused, and the lag above is frozen |
 | `payflow_indexer_cursor` | A cursor that stops moving while the lag grows |
 | `payflow_events_applied_total` | A counter that stops growing while the lag grows |
 | `payflow_charges_settled_total` | No charges settled although mandates are due |

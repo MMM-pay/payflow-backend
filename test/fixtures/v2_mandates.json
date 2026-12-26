@@ -1,0 +1,27 @@
+{
+  "mandates": [
+    {
+      "id": 1,
+      "subscriber": "GAIJKXL3Q45ZR32QRDVPUDD4DPLT5GYCHJFESQPHHWJRYX4YZCG25JJR",
+      "merchant": "GB343X4K4TIYARSAAQZ55RIZY2YLFNOQCM3LNQSRBV56TMVGIF55WCOH",
+      "plan_id": 1,
+      "amount": "10000000",
+      "period": 2592000,
+      "next_charge": "2025-07-15T15:06:40.000Z",
+      "last_charge": "2025-06-15T15:06:40.000Z",
+      "charges_made": 1,
+      "max_charges": 0,
+      "fee_bps": 0,
+      "status": "Active",
+      "ended_by": null,
+      "ledger": 1,
+      "created_at": null,
+      "updated_at": null,
+      "deleted_at": null,
+      "next_due_at": "2025-07-15T15:06:40.000Z",
+      "tokenSymbol": null,
+      "decimals": null
+    }
+  ],
+  "nextCursor": null
+}

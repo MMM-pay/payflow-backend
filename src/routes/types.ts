@@ -7,7 +7,63 @@
  *
  * Amounts are decimal strings in the token's smallest unit (stroops for
  * XLM); they are never JS numbers.
+ *
+ * The declarations describe v1, where most timestamps are unix integers.
+ * `V2Response<T>` is the same shape as `/api/v2` returns it, with every
+ * timestamp an RFC 3339 string.
  */
+
+/** The integer timestamp fields v2 returns as RFC 3339 strings (#232). */
+export type TimestampField =
+  | "at"
+  | "attemptedAt"
+  | "closeTime"
+  | "createdAt"
+  | "created_at"
+  | "deleted_at"
+  | "failedAt"
+  | "from"
+  | "lastAttempt"
+  | "lastSuccessfulRunAt"
+  | "lastUsedAt"
+  | "last_charge"
+  | "nextRetryAt"
+  | "next_charge"
+  | "now"
+  | "pausedUntil"
+  | "previousSecretExpiresAt"
+  | "retryAt"
+  | "time"
+  | "to"
+  | "until"
+  | "updatedAt"
+  | "updated_at";
+
+/**
+ * The ones v2 may answer with `null` although v1 always has an integer: v1
+ * says 0 for "never", or the value can lie beyond year 9999.
+ */
+export type NullableTimestampField =
+  | "created_at"
+  | "deleted_at"
+  | "from"
+  | "last_charge"
+  | "next_charge"
+  | "to"
+  | "updated_at";
+
+/** A v1 response type as `/api/v2` returns it: timestamps are RFC 3339 strings. */
+export type V2Response<T> = T extends readonly (infer Item)[]
+  ? V2Response<Item>[]
+  : T extends object
+    ? {
+        [K in keyof T]: K extends TimestampField
+          ?
+              | (T[K] extends infer V ? (V extends number ? string : V) : never)
+              | (K extends NullableTimestampField ? null : never)
+          : V2Response<T[K]>;
+      }
+    : T;
 
 /**
  * What a token contract id means. `decimals` says how to scale an amount, and
@@ -24,6 +80,24 @@ export interface TokenMetadata {
   name: string;
   /** Digits after the decimal point; 7 for XLM's stroops. */
   decimals: number;
+}
+
+/**
+ * One entry of `GET /api/tokens`. `token` is the id exactly as plans store it.
+ * The metadata fields are all `null` when the contract could not be read.
+ */
+export interface KnownToken {
+  token: string;
+  symbol: string | null;
+  name: string | null;
+  decimals: number | null;
+}
+
+/** `GET /api/tokens`: the tokens plans are priced in, ordered by id. */
+export interface TokenPage {
+  tokens: KnownToken[];
+  /** Opaque cursor to fetch the page after this one; null on the final page. */
+  nextCursor: string | null;
 }
 
 /**
@@ -48,6 +122,11 @@ export interface PlanRow extends TokenFields {
   active: number;
   /** Distinct subscribers with at least one active mandate on this plan. */
   activeSubscribers: number;
+  /**
+   * Committed monthly recurring revenue: active mandates on this plan
+   * normalised to a 30-day month. Decimal string in the token's smallest unit.
+   */
+  committedMrr: string;
   /** True while the plan accepts new subscribers (`active` is 1). */
   open?: boolean;
   ledger: number;
@@ -58,6 +137,13 @@ export interface PlanRow extends TokenFields {
   merchantName?: string | null;
   /** The plan's self-declared payout address. */
   payoutAddress?: string | null;
+  /**
+   * Share of the keeper's charge attempts on this plan's mandates that settled
+   * over the last 30 days: settled / (settled + failed), between 0 and 1.
+   * Skipped attempts (an underfunded vault) count as neither. Null when the
+   * window holds no settled or failed attempt.
+   */
+  charge_success_rate_30d?: number | null;
 }
 
 /**
@@ -93,6 +179,13 @@ export interface MandateRow extends TokenFields {
   amount: string;
   period: number;
   next_charge: number;
+  /**
+   * When the next charge falls due, as an RFC 3339 string in every API
+   * version. In the past when the charge is overdue. Null when no further
+   * charge is due: the mandate is not `Active`, or it has used up
+   * `max_charges`.
+   */
+  next_due_at: string | null;
   last_charge: number;
   charges_made: number;
   max_charges: number;
@@ -172,6 +265,34 @@ export interface MerchantUnpaidResponse {
   unpaid: UnpaidMandateRow[];
 }
 
+/** One event whose projection threw, captured for inspection. */
+export interface DeadLetterRow {
+  eventId: string;
+  contract: string;
+  ledger: number;
+  txHash: string;
+  index: string;
+  /** Decoded event name when the event decoded before failing; otherwise null. */
+  name: string | null;
+  /** Base64-encoded Soroban XDR topics, as in `/events`. */
+  topics: string[];
+  /** Base64-encoded Soroban XDR data value. */
+  data: string;
+  closeTime: number | null;
+  /** The projection error message. */
+  error: string;
+  /** Unix seconds when the failure was recorded. */
+  failedAt: number;
+  /** How many times this event has been dead-lettered. */
+  attempts: number;
+}
+
+export interface DeadLetterPage {
+  deadLetters: DeadLetterRow[];
+  /** Opaque cursor to fetch the page after this one; null on the final page. */
+  nextCursor: string | null;
+}
+
 export interface PlanPage {
   plans: PlanRow[];
   /** Opaque cursor to fetch the page after this one; null on the final page. */
@@ -189,6 +310,11 @@ export interface PlanStatsResponse {
   cancellations: number;
   /** String sum of settled charge amounts, token's smallest unit. */
   totalCollected: string;
+  /**
+   * Committed monthly recurring revenue of this plan's active mandates,
+   * normalised to a 30-day month. Decimal string in the token's smallest unit.
+   */
+  committedMrr: string;
   /** Settled charges across all mandates of this plan. */
   totalCharges: number;
   /** Mean settled charges per mandate (plain division; 0 when no mandates). */
@@ -237,12 +363,31 @@ export interface ChargeAttemptRow {
 export interface ChargeAttemptPage {
   /** Newest first. */
   attempts: ChargeAttemptRow[];
+  /** Opaque cursor to fetch the page after this one; null on the final page. */
+  nextCursor: string | null;
 }
 
 export interface MandatePage {
   mandates: MandateRow[];
   /** Opaque cursor to fetch the page after this one; null on the final page. */
   nextCursor: string | null;
+}
+
+/** A per-id error in a batch plan lookup. */
+export interface BatchPlanError {
+  /** Stable error code; `plan_not_found` when no plan has that id. */
+  code: string;
+  message: string;
+}
+
+/**
+ * `POST /api/plans/batch`: the plans that exist, keyed by decimal id, plus an
+ * error object per id that does not. Deactivated plans are included with
+ * `open: false`, as in `GET /api/plans`.
+ */
+export interface BatchPlansResponse {
+  plans: Record<string, PlanRow>;
+  errors: Record<string, BatchPlanError>;
 }
 
 /** A per-id error in a batch mandate lookup. */
@@ -360,8 +505,8 @@ export interface KeeperPassSummary {
     balance?: string;
     /** What is missing; absent when a charge simulation proved the shortfall. */
     shortfall?: string;
-    /** Where the shortfall is known from: the vault view or a charge simulation. */
-    reason?: "balance" | "simulation";
+    /** Where the shortfall is known from: the preflight vault check or a charge simulation. */
+    reason?: "preflight_skip" | "simulation";
     /** The simulation's refusal, for a `simulation` skip. */
     error?: string;
   }[];
@@ -424,6 +569,8 @@ export interface KeeperHistoryResponse {
 export interface DuePage {
   now: number;
   due: DueMandateRow[];
+  /** Opaque cursor to fetch the page after this one; null on the final page. */
+  nextCursor: string | null;
 }
 
 export interface TokenRevenue {
@@ -476,6 +623,39 @@ export interface SubscriberSummary {
   totalPaid: string;
 }
 
+/** The next charge of one active mandate, on the subscriber dashboard. */
+export interface NextCharge extends TokenFields {
+  mandateId: number;
+  planId: number;
+  merchant: string;
+  /** Token contract id the charge is paid in; null when the plan is not indexed. */
+  token: string | null;
+  /** The gross charge the subscriber pays, token's smallest unit. */
+  amount: string;
+  /** When the charge falls due, RFC 3339. */
+  dueAt: string;
+  /** True once `dueAt` has passed and the charge has not settled. */
+  overdue: boolean;
+  /**
+   * Whether the last known vault balance covers this charge on its own; the
+   * same test as `funded` on `/due`. Charges sharing a token are not added up.
+   */
+  funded: boolean;
+}
+
+/** `GET /subscribers/:address/dashboard`: a wallet home screen in one call. */
+export interface SubscriberDashboard {
+  subscriber: string;
+  /** When the dashboard was built, RFC 3339. */
+  generatedAt: string;
+  /** Mandates with status `Active`, soonest due first. */
+  activeMandates: MandateRow[];
+  /** One entry per active mandate with a charge still to come, soonest first. */
+  nextCharges: NextCharge[];
+  /** The last indexed vault balance of each token the subscriber holds. */
+  vaultBalances: (VaultBalance & TokenFields)[];
+}
+
 /** Full GDPR-style data export for one subscriber. */
 export interface SubscriberExport {
   subscriber: string;
@@ -487,6 +667,30 @@ export interface SubscriberExport {
   chargeAttempts: ChargeAttemptRow[];
   /** Sum of (amount + fee) across all settled charges, token's smallest unit. */
   totalPaid: string;
+}
+
+/** Counts of soft-deleted rows from a right-to-erasure request. */
+export interface SubscriberErasureCounts {
+  mandates: number;
+  charges: number;
+  vaultEvents: number;
+  chargeAttempts: number;
+  planActiveSubscribers: number;
+  mandateEvents: number;
+  mandateTimeline: number;
+}
+
+/** Result of erasing a subscriber's data from the read-side projection. */
+export interface SubscriberErasure {
+  subscriber: string;
+  /** When the erasure was recorded, ISO 8601 UTC. */
+  erasedAt: string;
+  /** How many rows were soft-deleted by this call; zero on a repeat call. */
+  erased: SubscriberErasureCounts;
+  /** True when this subscriber had already been erased before this call. */
+  alreadyErased: boolean;
+  /** What was deliberately kept for accounting. */
+  retained: string[];
 }
 
 /** One subscriber of a merchant, grouped across all of that subscriber's mandates with the merchant. */
@@ -512,6 +716,8 @@ export interface MerchantSubscribersResponse {
   merchant: string;
   /** Subscribers with at least one mandate, ordered by lifetime value descending. */
   subscribers: MerchantSubscriber[];
+  /** Opaque cursor to fetch the page after this one; null on the final page. */
+  nextCursor: string | null;
 }
 
 /** The time buckets a churn report can be grouped by. */
@@ -540,6 +746,17 @@ export interface MerchantChurnResponse {
   merchant: string;
   /** The bucket size the report is grouped by. */
   bucket: ChurnBucketSize;
+  /** Churn over the trailing window, measured against mandates active at its start. */
+  rate: {
+    /** Length of the trailing window in days. */
+    days: number;
+    /** Subscriber cancellations within the window. */
+    cancelled: number;
+    /** Mandates active at the start of the window. */
+    active: number;
+    /** `cancelled` ÷ `active`, or zero when no mandates were active. */
+    value: number;
+  };
   /** The buckets, oldest first. */
   buckets: ChurnBucket[];
   /** The same counts summed over every bucket in the report. */
@@ -564,6 +781,14 @@ export interface Cohort {
   size: number;
   /** One entry per bucket that has begun since, oldest first. */
   retention: CohortRetention[];
+}
+
+/** One day of `GET /merchants/:address/dau`; the response is an array of these. */
+export interface DailyActiveSubscribers {
+  /** The UTC day, `YYYY-MM-DD`. */
+  date: string;
+  /** Distinct subscribers with a mandate active for any part of the day. */
+  active_subscribers: number;
 }
 
 export interface MerchantCohortsResponse {
@@ -611,6 +836,22 @@ export interface MerchantRevenueResponse {
   totals: Omit<RevenueBucket, "bucket">;
 }
 
+/** The sizes a volume series can be grouped by. */
+export type VolumeGranularity = "hour" | "day" | "week";
+
+/** One point of a merchant's per-token volume series. */
+export interface VolumePoint {
+  /**
+   * The start of the bucket, in UTC: `2025-01-15` for a day, the Monday's date
+   * (`2025-01-13`) for a week and `2025-01-15T09:00:00Z` for an hour.
+   */
+  date: string;
+  /** The token's contract id. */
+  token: string;
+  /** What was billed in the bucket (charge amount plus fee), token's smallest unit. */
+  volume: string;
+}
+
 export interface UpcomingCharge {
   mandateId: number;
   merchant: string;
@@ -627,6 +868,34 @@ export interface UpcomingChargesResponse {
   totalUpcoming: string;
   truncated: boolean;
   assumptions: string[];
+}
+
+/** One entry of `GET /webhooks/events`. */
+export interface WebhookEventCatalogueEntry {
+  /** The `event` value of a delivery body. */
+  type: string;
+  description: string;
+  /** Whether a webhook can opt in or out of it with `events`. */
+  subscribable: boolean;
+  /** JSON Schema draft-07 for the delivery body. */
+  schema: Record<string, unknown>;
+}
+
+export interface WebhookEventsResponse {
+  events: WebhookEventCatalogueEntry[];
+}
+
+/** One entry of `GET /subscribers/:address/upcoming-charges`. */
+export interface SubscriberUpcomingCharge {
+  mandate_id: number;
+  /** The plan's name; empty when the plan has none. */
+  plan_name: string;
+  /** Gross amount per charge, token's smallest unit. */
+  amount: string;
+  /** Token contract id. */
+  token: string;
+  /** Unix seconds the charge is expected. */
+  expected_at: number;
 }
 
 /** A registered webhook destination for charge events, returned to the
@@ -743,11 +1012,32 @@ export interface AuthTokenResponse {
   refresh_token: string;
 }
 
+/** What subscribers have been charged in one token, across the protocol. */
+export interface TokenChargeTotal {
+  /** Token contract id. */
+  token: string;
+  /** String gross sum (amount + fee) of settled charges, token's smallest unit. */
+  totalCharged: string;
+  /** Settled charges in this token. */
+  charges: number;
+}
+
 export interface StatsResponse {
   plans: number;
+  /** All mandates; the sum of the four status counts below. */
   mandates: number;
   activeMandates: number;
+  pausedMandates: number;
+  /** Mandates ended early, by the subscriber or by the merchant. */
+  cancelledMandates: number;
+  /** Mandates that ran their full charge count. */
+  completedMandates: number;
   charges: number;
+  /**
+   * Total charged per token, ordered by token id. `volumeAllTime` adds up
+   * every token's smallest units; use this when tokens differ in decimals.
+   */
+  chargedByToken: TokenChargeTotal[];
   /** String gross charge volume in the last 24h, token's smallest unit. */
   volume24h: string;
   /** String gross charge volume all-time, token's smallest unit. */
@@ -757,6 +1047,19 @@ export interface StatsResponse {
   /** Count of distinct merchants with at least one active mandate. */
   activeMerchants: number;
   lastIndexedLedger: number;
+  /** Same figure as `activeMandates`. */
+  total_active_mandates: number;
+  /**
+   * Gross charge volume over the last 30 days as a decimal in token units
+   * (seven decimals). Charges are summed across tokens at par: the backend
+   * has no price feed, so this is a USD figure only when every token is a
+   * USD-pegged stablecoin.
+   */
+  total_volume_usd_30d: string;
+  /** Distinct merchants that have created a plan. */
+  total_merchants: number;
+  /** Same figure as `lastIndexedLedger`. */
+  indexed_through_ledger: number;
 }
 
 export type HealthStatus = "starting" | "ok" | "catching_up";
@@ -779,6 +1082,8 @@ export interface HealthResponse {
     reconciliations: number;
     /** Mandate rows the reconciler has brought back in line with the chain. */
     corrections: number;
+    /** Events whose projection threw and was dead-lettered since process start. */
+    deadLetteredEvents: number;
     /** Last ledger the raw event stream reaches. */
     eventsLedger: number;
     /** Ledgers the projection trails the raw event stream by. */
@@ -790,6 +1095,10 @@ export interface HealthResponse {
     rawEventRetentionDays: number | null;
     /** Unix seconds when the last automatic prune completed; null until the first prune. */
     lastPrunedAt: number | null;
+    /** Ledger reorganisations detected and reconciled since process start. */
+    reorgs: number;
+    /** Last ledger kept as canonical when a reorg was reconciled, or null. */
+    lastReorgLedger: number | null;
   } | null;
   rpc?: {
     active: string;

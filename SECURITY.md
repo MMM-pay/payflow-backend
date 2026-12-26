@@ -93,12 +93,13 @@ and impact. Acknowledgement within 72 hours.
   the connection is closed. Clients must send a single, unambiguous framing.
   This is defense in depth against HTTP request smuggling; keep-alive reuse of a
   connection after such a rejection is not allowed.
-- **CORS is an exact-origin allowlist.** `CORS_ORIGIN` lists the browser
+- **CORS is an exact-origin allowlist.** `CORS_ORIGINS` (or its legacy alias
+  `CORS_ORIGIN`) lists the browser
   origins allowed to call the API, comma-separated and exactly as the browser
   sends them (`https://app.example`, `http://localhost:3000`). The default is
   empty: a deployment that has not listed its frontend gets no
   `Access-Control-Allow-Origin` and browsers refuse the cross-origin read.
-  Set `CORS_ORIGIN=*` only for a deliberately public API. Entries are
+  Set `CORS_ORIGINS=*` only for a deliberately public API. Entries are
   validated at startup: a path, query, credentials, a wildcard host or a
   `*` beside a list fails the boot rather than silently matching nothing.
   SEP-10 (`/api/auth`) always answers `*`, as that specification requires.

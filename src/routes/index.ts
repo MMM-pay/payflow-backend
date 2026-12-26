@@ -4,10 +4,12 @@ import type { DatabaseSync } from "node:sqlite";
 import type { TokenMetadataService } from "../lib/tokens.ts";
 import type { Storage } from "../lib/store/types.ts";
 import { asStorage } from "../lib/store/index.ts";
+import { auditWrites } from "../lib/audit.ts";
 import type { WebhookDispatcher } from "../lib/webhooks.ts";
 import { authRouter, type Sep10Auth } from "./auth.ts";
 import { mandatesRouter } from "./mandates.ts";
 import { rawEventsRouter } from "./events.ts";
+import { deadLettersRouter } from "./dead-letters.ts";
 import {
   defaultMerchantSummaryCache,
   merchantsRouter,
@@ -20,7 +22,7 @@ import { subscribersRouter } from "./subscribers.ts";
 import { tokensRouter } from "./tokens.ts";
 import { streamRouter } from "./stream.ts";
 import { vaultRouter } from "./vault.ts";
-import { webhooksRouter } from "./webhooks.ts";
+import { webhookEventsRouter, webhooksRouter } from "./webhooks.ts";
 import { notificationPreferencesRouter } from "./notification-preferences.ts";
 import { keysRouter } from "./keys.ts";
 import { monthlyReportsRouter } from "./monthly-reports.ts";
@@ -128,24 +130,27 @@ export function buildRoutes(
   jobs?: BatchCancelJobs,
 ): Router {
   const r = Router();
+  r.use(auditWrites(db));
   r.use((_req, res, next) => {
     res.setHeader("Cache-Control", "public, max-age=5");
     next();
   });
   r.use(rawEventsRouter(db));
+  r.use(deadLettersRouter(db));
   r.use(plansRouter(db, tokens));
   r.use(protocolRouter(db));
   r.use(mandatesRouter(db, tokens));
   r.use(merchantsRouter(db, summaryCache, defaultToken));
   r.use(notificationPreferencesRouter(db, auth));
-  r.use(subscribersRouter(db, auth));
+  r.use(subscribersRouter(db, tokens, auth));
   r.use(statsRouter(db));
-  r.use(tokensRouter(tokens));
+  r.use(tokensRouter(db, tokens));
   r.use(keysRouter(db, auth));
   if (webhooks) r.use(monthlyReportsRouter(db, webhooks, auth, defaultToken));
   if (jobs) r.use(batchCancelJobsRouter(db, jobs, auth));
   if (events) r.use(streamRouter(events, db));
   if (auth) r.use(authRouter(auth));
+  r.use(webhookEventsRouter());
   if (webhooks) r.use(webhooksRouter(db, webhooks, auth));
   r.use(vaultRouter(db));
   return r;

@@ -1,10 +1,14 @@
 import { Router } from "express";
 import type { Storage } from "../lib/store/types.ts";
 import {
+  eraseSubscriberData,
+  getSubscriberDashboard,
   getSubscriberExport,
   getSubscriberSummary,
   listSubscriberChargesAfter,
+  listSubscriberUpcomingChargeMandates,
   listSubscriberUpcomingMandates,
+  planTokensByIds,
   type ChargeKey,
 } from "../lib/queries.ts";
 import {
@@ -15,8 +19,15 @@ import {
   unixSecondsSchema,
   validate,
 } from "./validate.ts";
+import { tokenFields } from "./helpers.ts";
 import { tokenUnits } from "./merchants.ts";
-import type { UpcomingCharge, UpcomingChargesResponse } from "./types.ts";
+import type { TokenMetadataService } from "../lib/tokens.ts";
+import type {
+  SubscriberDashboard,
+  SubscriberUpcomingCharge,
+  UpcomingCharge,
+  UpcomingChargesResponse,
+} from "./types.ts";
 import { sendApiError } from "./errors.ts";
 import { sessionOf, type Sep10Auth } from "./auth.ts";
 
@@ -24,6 +35,8 @@ const DAY_S = 86_400;
 const DEFAULT_FORECAST_DAYS = 30;
 const MAX_FORECAST_DAYS = 365;
 const MAX_UPCOMING_PER_MANDATE = 400;
+/** Charges `upcoming-charges` lists. */
+export const UPCOMING_CHARGES_COUNT = 3;
 /** Rows read per query while streaming the charges CSV. */
 const CSV_PAGE = 500;
 const CSV_HEADER = "date,merchant,plan,amount,fee,tx_hash";
@@ -34,8 +47,12 @@ function daysOf(raw: unknown, fallback = DEFAULT_FORECAST_DAYS): number {
   return Math.min(Math.trunc(n), MAX_FORECAST_DAYS);
 }
 
-/** `GET /subscribers/:address/summary`, `GET /subscribers/:address/upcoming`, and `GET /subscribers/:address/export`. */
-export function subscribersRouter(db: Storage, auth?: Sep10Auth): Router {
+/** Every route under `/subscribers/:address`. */
+export function subscribersRouter(
+  db: Storage,
+  tokens: TokenMetadataService,
+  auth?: Sep10Auth,
+): Router {
   const r = Router();
 
   r.get("/subscribers/:address/summary", queryOnly(), async (req, res) => {
@@ -43,6 +60,46 @@ export function subscribersRouter(db: Storage, auth?: Sep10Auth): Router {
     if (!address.ok) return;
 
     const body = await getSubscriberSummary(db, address.value);
+    res.json(body);
+  });
+
+  /**
+   * `GET /subscribers/:address/dashboard` (#222): active mandates, the next
+   * charge of each and the vault balances, so a wallet home screen needs one
+   * call instead of three. Public like the reads it combines; an address the
+   * projection has never seen gets empty lists, not a 404.
+   */
+  r.get("/subscribers/:address/dashboard", queryOnly(), async (req, res) => {
+    const address = validate(req, res, "address", addressSchema, req.params.address);
+    if (!address.ok) return;
+
+    const dashboard = await getSubscriberDashboard(
+      db,
+      address.value,
+      Math.floor(Date.now() / 1000),
+    );
+    const planTokens = await planTokensByIds(db, dashboard.activeMandates.map((row) => row.plan_id));
+    const body: SubscriberDashboard = {
+      ...dashboard,
+      activeMandates: await Promise.all(
+        dashboard.activeMandates.map(async (mandate) => ({
+          ...mandate,
+          ...(await tokenFields(tokens, planTokens.get(mandate.plan_id))),
+        })),
+      ),
+      nextCharges: await Promise.all(
+        dashboard.nextCharges.map(async (charge) => ({
+          ...charge,
+          ...(await tokenFields(tokens, charge.token)),
+        })),
+      ),
+      vaultBalances: await Promise.all(
+        dashboard.vaultBalances.map(async (balance) => ({
+          ...balance,
+          ...(await tokenFields(tokens, balance.token)),
+        })),
+      ),
+    };
     res.json(body);
   });
 
@@ -184,6 +241,43 @@ export function subscribersRouter(db: Storage, auth?: Sep10Auth): Router {
   });
 
   /**
+   * `GET /subscribers/:address/upcoming-charges`: the subscriber's next three
+   * charges across every active mandate, soonest first.
+   *
+   * Uses the scheduling rule of `/upcoming`. The projection stores each
+   * mandate's `next_charge` as unix seconds already (the indexer converts the
+   * contract's value when it applies the event), so no ledger-to-time
+   * conversion happens here. A mandate already due is listed at the current
+   * time; later occurrences step by `period` and stop at the mandate's
+   * remaining `max_charges`.
+   */
+  r.get("/subscribers/:address/upcoming-charges", queryOnly(), async (req, res) => {
+    const address = validate(req, res, "address", addressSchema, req.params.address);
+    if (!address.ok) return;
+
+    const now = Math.floor(Date.now() / 1000);
+    const mandates = await listSubscriberUpcomingChargeMandates(db, address.value);
+    const upcoming: SubscriberUpcomingCharge[] = [];
+    for (const m of mandates) {
+      const remaining = m.max_charges > 0 ? Math.max(0, m.max_charges - m.charges_made) : Infinity;
+      const count = Math.min(remaining, UPCOMING_CHARGES_COUNT);
+      let at = Math.max(m.next_charge, now);
+      for (let i = 0; i < count; i += 1) {
+        upcoming.push({
+          mandate_id: m.id,
+          plan_name: m.plan_name ?? "",
+          amount: m.amount,
+          token: m.token ?? "",
+          expected_at: at,
+        });
+        at += m.period;
+      }
+    }
+    upcoming.sort((a, b) => a.expected_at - b.expected_at || a.mandate_id - b.mandate_id);
+    res.json(upcoming.slice(0, UPCOMING_CHARGES_COUNT));
+  });
+
+  /**
    * `GET /subscribers/:address/export`: everything the backend holds about a
    * subscriber, in one JSON response suitable for a GDPR data-access request.
    *
@@ -219,6 +313,32 @@ export function subscribersRouter(db: Storage, auth?: Sep10Auth): Router {
       `attachment; filename="payflow-export-${address.value}.json"`,
     );
     res.json(body);
+  });
+
+  /**
+   * `DELETE /subscribers/:address/data`: right-to-erasure (#459). Soft-deletes
+   * the subscriber's rows in the read-side projection by stamping `erased_at`.
+   * Aggregate accounting rows stay so merchant revenue does not move; every
+   * subscriber-facing read excludes erased rows. Requires a valid SEP-10 JWT
+   * whose subject is the address in the path. Nothing is changed on chain.
+   */
+  r.delete("/subscribers/:address/data", queryOnly(), async (req, res) => {
+    const address = validate(req, res, "address", addressSchema, req.params.address);
+    if (!address.ok) return;
+
+    const session = sessionOf(req, res, auth);
+    if (!session.ok) return;
+    if (session.value === null) {
+      sendApiError(res, req, 401, "unauthorized", "A SEP-10 bearer token is required to erase subscriber data.");
+      return;
+    }
+    if (session.value !== address.value) {
+      sendApiError(res, req, 403, "forbidden", "You may only erase your own data.");
+      return;
+    }
+
+    res.setHeader("Cache-Control", "no-store");
+    res.json(await eraseSubscriberData(db, address.value));
   });
 
   return r;

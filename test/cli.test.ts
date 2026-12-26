@@ -10,6 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import { Account, Keypair, StrKey, Transaction, nativeToScVal } from "@stellar/stellar-sdk";
 import type { rpc } from "@stellar/stellar-sdk";
 import { openDatabase, readCursor, writeCursor } from "../src/lib/db.ts";
+import { asStorage } from "../src/lib/store/index.ts";
 import type { Storage } from "../src/lib/store/types.ts";
 import { logger } from "../src/lib/logger.ts";
 import { planCli, runCli, type CliDeps, type CliRpc } from "../src/cmd/cli.ts";
@@ -290,14 +291,14 @@ describe("cli help", () => {
     const plan = planCli(["--help"]);
     assert.equal(plan.kind, "help");
     const text = plan.kind === "help" ? plan.text : "";
-    for (const name of ["status", "mandate", "due", "charge", "reindex"]) {
+    for (const name of ["status", "mandate", "due", "charge", "reindex", "backfill"]) {
       assert.ok(text.includes(name), `the help mentions ${name}`);
     }
     assert.match(text, /Usage: npm run cli -- <command>/);
   });
 
   test("every command has its own help, with its arguments and options", () => {
-    for (const name of ["status", "mandate", "due", "charge", "reindex"]) {
+    for (const name of ["status", "mandate", "due", "charge", "reindex", "backfill"]) {
       const plan = planCli([name, "--help"]);
       assert.equal(plan.kind, "help", `${name} --help prints help`);
       const text = plan.kind === "help" ? plan.text : "";
@@ -1097,5 +1098,103 @@ describe("cli reindex", () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("cli backfill", () => {
+  const range = ["backfill", "--from", "50", "--to", "60"];
+  const events = [rawPlanCreated(55), rawSubscribed(56)];
+  const seedCursor = (path: string): void => {
+    const db = openDatabase(path);
+    writeCursor(db, 100);
+    db.close();
+  };
+
+  test("refuses to run without the confirmation, before opening anything", async () => {
+    const result = await run(range, {
+      openDb: () => assert.fail("the database must not be opened"),
+      rpc: () => assert.fail("the RPC must not be called"),
+    });
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /refusing to backfill without --yes/);
+  });
+
+  test("refuses a missing, malformed or reversed range", async () => {
+    const cases: [string[], RegExp][] = [
+      [["--to", "60"], /--from <ledger> is required/],
+      [["--from", "50"], /--to <ledger> is required/],
+      [["--from", "soon", "--to", "60"], /--from must be a positive integer/],
+      [["--from", "70", "--to", "60"], /--from \(70\) must not be after --to \(60\)/],
+    ];
+    for (const [args, message] of cases) {
+      const result = await run(["backfill", ...args, "--yes"]);
+      assert.equal(result.code, 1);
+      assert.match(result.stderr, message);
+    }
+  });
+
+  test("recovers the range and leaves the cursor alone", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "payflow-cli-"));
+    const path = join(dir, "payflow.db");
+    try {
+      seedCursor(path);
+      const deps = {
+        openDb: () => openDatabase(path),
+        rpc: () => fakeRpc({ latest: 200, oldest: 1, events }),
+      };
+      const first = await run([...range, "--yes"], deps);
+      assert.equal(first.code, 0, first.stderr);
+      assert.match(first.stdout, /backfilled testnet ledgers 50-60: 2 event\(s\) read, 2 recovered/);
+
+      const second = await run([...range, "--yes", "--json"], deps);
+      assert.deepEqual(JSON.parse(second.stdout), {
+        network: "testnet", from: 50, to: 60, events: 2, recovered: 0, mismatched: 0, deadLettered: 0,
+      });
+
+      const db = openDatabase(path);
+      assert.equal(readCursor(db, 0), 100);
+      assert.ok(db.prepare("SELECT id FROM mandates WHERE id = 7").get());
+      db.close();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("refuses ledgers the indexer has not reached", async () => {
+    const result = await run(["backfill", "--from", "50", "--to", "100", "--yes"]);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /has not been indexed yet/);
+  });
+
+  test("an unreachable RPC is a failure", async () => {
+    const result = await run([...range, "--yes"], {
+      rpc: () => fakeRpc({ latest: 200, oldest: 1, failLatest: true }),
+    });
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /rpc unreachable/);
+  });
+
+  test("exits non-zero when an event could not be projected", async () => {
+    const bad = { ...rawPlanCreated(55), value: nativeToScVal({}) } as rpc.Api.EventResponse;
+    const result = await run([...range, "--yes"], {
+      rpc: () => fakeRpc({ latest: 200, oldest: 1, events: [bad] }),
+    });
+    assert.equal(result.code, 1);
+    assert.match(result.stdout, /1 mismatched/);
+  });
+
+  test("uses the configured PostgreSQL store, not the SQLite file", async () => {
+    let opened = 0;
+    const result = await run([...range, "--yes"], {
+      networks: [cliNetwork({ databaseUrl: "postgres://db.example/payflow" })],
+      openDb: () => assert.fail("SQLite must not be opened"),
+      openStore: async () => {
+        opened += 1;
+        return asStorage(seededProjection());
+      },
+      rpc: () => fakeRpc({ latest: 200, oldest: 1, events }),
+    });
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(opened, 1);
   });
 });

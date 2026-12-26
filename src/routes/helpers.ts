@@ -13,6 +13,9 @@ export const MAX_CHURN_BUCKETS = 120;
 /** Upper bound on the buckets a revenue report may carry. */
 export const MAX_REVENUE_BUCKETS = 1_000;
 
+/** Upper bound on the points a volume series may carry, and the number it carries by default. */
+export const MAX_VOLUME_POINTS = 1_000;
+
 /** Buckets a revenue report carries when the caller does not say: a year of days. */
 export const DEFAULT_REVENUE_BUCKETS = 366;
 
@@ -47,6 +50,27 @@ export async function tokenFields(
  */
 export function encodeCursor(id: number): string {
   return Buffer.from(JSON.stringify({ id }), "utf8").toString("base64url");
+}
+
+/**
+ * Encode a multi-column keyset cursor as base64url JSON. Opaque to clients;
+ * the values are the sort key of the last row on the page.
+ */
+export function encodeSortCursor(key: object): string {
+  return Buffer.from(JSON.stringify(key), "utf8").toString("base64url");
+}
+
+/** Decode a multi-column cursor; null when it is not one we issued. */
+export function decodeSortCursor(raw: string): Record<string, unknown> | null {
+  try {
+    const decoded: unknown = JSON.parse(Buffer.from(raw, "base64url").toString("utf8"));
+    if (decoded !== null && typeof decoded === "object" && !Array.isArray(decoded)) {
+      return decoded as Record<string, unknown>;
+    }
+  } catch {
+    // Not a cursor we issued.
+  }
+  return null;
 }
 
 /**

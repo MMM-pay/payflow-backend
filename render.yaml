@@ -47,7 +47,7 @@ services:
         value: "false"
       - key: KEEPER_SECRET
         sync: false
-      - key: CORS_ORIGIN
+      - key: CORS_ORIGINS
         value: https://mmm-pay.github.io
       # Reject plaintext requests; Render terminates TLS and sets
       # X-Forwarded-Proto. /health stays reachable for the platform probe.

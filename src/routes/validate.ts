@@ -87,6 +87,14 @@ export const addressSchema = z.string().refine(
   "must be a Stellar address (a G... account or a C... contract)",
 );
 
+/** A token's contract address (`C...`). */
+export const contractIdSchema = z
+  .string()
+  .refine((value) => StrKey.isValidContract(value), "must be a Stellar contract address (C...)");
+
+/** The sizes a volume series can be grouped by. */
+export const granularitySchema = z.enum(["hour", "day", "week"]);
+
 /** The statuses a mandate can be in; any other value matches no mandate. */
 export const mandateStatusSchema = z.enum(["Active", "Paused", "Cancelled", "Completed"]);
 
@@ -233,6 +241,18 @@ export const chargeCursorSchema = z
     }
     return { ledger: decoded.ledger, txHash: decoded.txHash };
   });
+
+/** An id in a batch lookup body: a positive integer string or number. */
+export const batchIdSchema = z
+  .union([
+    z.string().regex(/^\d+$/, "must be a positive integer"),
+    z.number().int("must be a positive integer"),
+  ])
+  .transform(Number)
+  .refine(
+    (value) => Number.isSafeInteger(value) && value > 0,
+    "must be a positive integer",
+  );
 
 /**
  * An absent or empty query value.

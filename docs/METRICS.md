@@ -54,12 +54,59 @@ this gauge directly.
 projection trails the network tip. Labelled by `network`. Zero when the
 indexer is caught up; negative values are clamped to zero.
 
+`payflow_indexer_cursor`, `payflow_indexer_latest_ledger` and this gauge are
+absent until the RPC node has reported a ledger: an unknown lag is not a lag of
+zero. A process that does not run the indexer (`RUN_INDEXER=false`) never
+exports them, so scrape the process that runs it, with `RUN_API=true` there so
+that it serves `/metrics`.
+
+The value is only as fresh as the last ledger read. Pair it with
+`payflow_indexer_latest_ledger_timestamp_seconds`, below.
+
 **Suggested alert:**
 ```
 payflow_indexer_lag{network="mainnet"} > 240
 ```
 More than 240 ledgers behind (≈ 20 minutes at 5 s per ledger) may indicate a
 stalled indexer or an RPC node that stopped advancing.
+
+---
+
+### `payflow_indexer_latest_ledger_timestamp_seconds` · gauge
+
+Unix time at which the indexer last read the network's latest ledger. Labelled
+by `network`. `0` when the indexer has tried and never succeeded; absent in a
+process that does not run the indexer.
+
+When the RPC stops answering, or the indexer is paused, `payflow_indexer_lag`
+keeps its last value, which may be a healthy-looking zero. This gauge stops
+moving at the same moment, so it catches what the lag cannot.
+
+**Suggested alert:**
+```
+time() - max by (network) (payflow_indexer_latest_ledger_timestamp_seconds) > 600
+```
+
+---
+
+### `payflow_indexer_reorgs_total` · counter
+
+Ledger reorganisations the indexer detected and reconciled since the process
+started. A reorg changes the hash of an already-indexed ledger; the indexer
+drops raw events above the fork ledger, rebuilds the projection from the
+remaining canonical events, and re-indexes the rewritten branch. Label:
+`network`.
+
+**Suggested alert:** Any increase is worth reviewing if the RPC provider is
+not expected to reorganise history.
+
+---
+
+### `payflow_indexer_rpc_failovers_total` · counter
+
+Times an active Soroban RPC endpoint switches after a failed call or a health
+probe finds a fresher endpoint. A rising rate can indicate provider instability
+or a lagging RPC node.
 
 ---
 
@@ -203,6 +250,21 @@ signing account's public key).
 increase(payflow_keeper_low_fee_balance_total[5m]) > 0
 ```
 Any observation means the keeper may start failing to submit transactions.
+
+---
+
+### `payflow_keeper_preflight_skips_total` · counter
+
+Mandates the keeper skipped before submission because the subscriber's vault
+balance was below the charge amount (`preflight_skip`). No transaction was built
+or submitted for these mandates. No labels.
+
+**Suggested alert:**
+```
+increase(payflow_keeper_preflight_skips_total[1h]) > 0
+```
+A shortfall means a subscriber's vault needs a top-up; repeated skips back the
+mandate off and can trigger `charge.failing`.
 
 ---
 

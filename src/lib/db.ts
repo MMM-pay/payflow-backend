@@ -43,9 +43,37 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS events_ledger ON events(ledger, event_id);
 
+-- Events whose projection threw an error. The indexer records the original
+-- event alongside the failure and moves on instead of retrying the same
+-- ledger forever, so an operator can inspect and repair the bad event.
+CREATE TABLE IF NOT EXISTS dead_letter_events (
+  event_id     TEXT PRIMARY KEY,
+  contract_id  TEXT NOT NULL,
+  ledger       INTEGER NOT NULL,
+  tx_hash      TEXT NOT NULL,
+  event_index  TEXT NOT NULL,
+  topics       TEXT NOT NULL,
+  data         TEXT NOT NULL,
+  close_time   INTEGER,
+  name         TEXT,
+  error        TEXT NOT NULL,
+  failed_at    INTEGER NOT NULL,
+  attempts     INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS dead_letter_events_failed_at
+  ON dead_letter_events(failed_at DESC, event_id DESC);
+
 CREATE TABLE IF NOT EXISTS cursor (
   id           INTEGER PRIMARY KEY CHECK (id = 1),
   last_ledger  INTEGER NOT NULL
+);
+
+-- Recent indexed ledger hashes, used to detect a chain reorganisation (#236).
+-- A changed hash at an already-indexed ledger means the projection may contain
+-- events from an orphaned ledger and must be reconciled from the fork point.
+CREATE TABLE IF NOT EXISTS ledger_hashes (
+  ledger INTEGER PRIMARY KEY,
+  hash   TEXT    NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS plans (
@@ -90,7 +118,10 @@ CREATE TABLE IF NOT EXISTS mandates (
   ledger              INTEGER NOT NULL,
   created_at          INTEGER NOT NULL DEFAULT 0,
   updated_at          INTEGER NOT NULL DEFAULT 0,
-  deleted_at          INTEGER NOT NULL DEFAULT 0
+  deleted_at          INTEGER NOT NULL DEFAULT 0,
+  -- Set when the subscriber exercised right-to-erasure. Soft-deleted rows
+  -- stay for aggregate accounting, but no read route exposes them.
+  erased_at           INTEGER
 );
 CREATE INDEX IF NOT EXISTS mandates_subscriber ON mandates(subscriber);
 CREATE INDEX IF NOT EXISTS mandates_merchant   ON mandates(merchant);
@@ -127,6 +158,7 @@ CREATE TABLE IF NOT EXISTS charges (
   created_at        INTEGER NOT NULL,
   updated_at        INTEGER NOT NULL DEFAULT 0,
   deleted_at        INTEGER NOT NULL DEFAULT 0,
+  erased_at         INTEGER,
   PRIMARY KEY (tx_hash, mandate_id)
 );
 CREATE INDEX IF NOT EXISTS charges_merchant   ON charges(merchant);
@@ -142,6 +174,7 @@ CREATE TABLE IF NOT EXISTS vault_events (
   amount       TEXT    NOT NULL,
   balance      TEXT    NOT NULL,
   ledger       INTEGER NOT NULL,
+  erased_at    INTEGER,
   PRIMARY KEY (tx_hash, kind, user, amount)
 );
 CREATE INDEX IF NOT EXISTS vault_events_user ON vault_events(user);
@@ -175,6 +208,7 @@ CREATE TABLE IF NOT EXISTS mandate_events (
   kind       TEXT    NOT NULL,
   at         INTEGER NOT NULL,
   ledger     INTEGER NOT NULL,
+  erased_at  INTEGER,
   PRIMARY KEY (mandate_id, slot)
 );
 CREATE INDEX IF NOT EXISTS mandate_events_merchant ON mandate_events(merchant, kind, at);
@@ -188,6 +222,7 @@ CREATE TABLE IF NOT EXISTS mandate_timeline (
   ledger INTEGER NOT NULL,
   at INTEGER,
   details TEXT NOT NULL DEFAULT '{}',
+  erased_at INTEGER,
   PRIMARY KEY (mandate_id, tx_hash, kind)
 );
 CREATE INDEX IF NOT EXISTS mandate_timeline_order ON mandate_timeline(mandate_id, ledger, tx_hash, kind);
@@ -249,6 +284,14 @@ CREATE TABLE IF NOT EXISTS merchant_job_transactions (
   error          TEXT,
   updated_at     INTEGER NOT NULL,
   PRIMARY KEY (job_id, mandate_id)
+);
+
+-- Right-to-erasure ledger. Operational state: kept across projection
+-- rebuilds so a replay cannot resurrect a subscriber's erased rows. The
+-- subscriber id is retained only to keep the erasure applied.
+CREATE TABLE IF NOT EXISTS subscriber_erasures (
+  subscriber TEXT    PRIMARY KEY,
+  erased_at  INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS webhooks (
@@ -342,7 +385,8 @@ CREATE TABLE IF NOT EXISTS charge_attempts (
   -- the token's smallest unit.
   shortfall    TEXT,
   failures     INTEGER NOT NULL,
-  retry_at     INTEGER
+  retry_at     INTEGER,
+  erased_at    INTEGER
 );
 CREATE INDEX IF NOT EXISTS charge_attempts_mandate ON charge_attempts(mandate_id, id);
 CREATE INDEX IF NOT EXISTS charge_attempts_attempted_at ON charge_attempts(attempted_at);
@@ -386,7 +430,12 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   details     TEXT    NOT NULL DEFAULT '{}',
   success     INTEGER NOT NULL,
   error_msg   TEXT,
-  created_at  INTEGER NOT NULL
+  created_at  INTEGER NOT NULL,
+  actor       TEXT    NOT NULL DEFAULT 'internal',
+  resource    TEXT,
+  timestamp   INTEGER NOT NULL DEFAULT 0,
+  ip_address  TEXT,
+  result      TEXT    NOT NULL DEFAULT 'success'
 );
 CREATE INDEX IF NOT EXISTS audit_logs_action ON audit_logs(action, created_at DESC);
 CREATE INDEX IF NOT EXISTS audit_logs_created_at ON audit_logs(created_at DESC);
@@ -441,11 +490,22 @@ CREATE INDEX IF NOT EXISTS merchant_api_keys_hash ON merchant_api_keys(key_hash)
  * startups a no-op.
  */
 const ADDED_COLUMNS: ReadonlyArray<[table: string, column: string, decl: string]> = [
+  ["audit_logs", "actor", "TEXT NOT NULL DEFAULT 'internal'"],
+  ["audit_logs", "resource", "TEXT"],
+  ["audit_logs", "timestamp", "INTEGER NOT NULL DEFAULT 0"],
+  ["audit_logs", "ip_address", "TEXT"],
+  ["audit_logs", "result", "TEXT NOT NULL DEFAULT 'success'"],
   ["plans", "name", "TEXT NOT NULL DEFAULT ''"],
   ["plans", "payout_address", "TEXT NOT NULL DEFAULT ''"],
   ["mandates", "fee_bps", "INTEGER NOT NULL DEFAULT 0"],
   ["mandates", "ended_by", "TEXT"],
   ["mandates", "status_ledger", "INTEGER NOT NULL DEFAULT 0"],
+  ["mandates", "erased_at", "INTEGER"],
+  ["charges", "erased_at", "INTEGER"],
+  ["vault_events", "erased_at", "INTEGER"],
+  ["mandate_events", "erased_at", "INTEGER"],
+  ["mandate_timeline", "erased_at", "INTEGER"],
+  ["charge_attempts", "erased_at", "INTEGER"],
   ["webhooks", "previous_secret", "TEXT"],
   ["webhooks", "previous_secret_expires_at", "INTEGER"],
   ["webhooks", "circuit_open_until", "INTEGER"],
@@ -550,6 +610,17 @@ export function migrate(db: DatabaseSync): void {
     if (!columns.some((c) => c.name === column)) {
       db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${decl}`);
     }
+  }
+
+  // A database created before audit_logs existed has nothing to backfill;
+  // the SCHEMA run on first open creates the table with its current columns.
+  const hasAuditLogs = db
+    .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'audit_logs'")
+    .get();
+  if (hasAuditLogs) {
+    db.exec(`UPDATE audit_logs SET timestamp = created_at WHERE timestamp = 0;
+    UPDATE audit_logs SET result = CASE WHEN success != 0 THEN 'success' ELSE 'error' END
+      WHERE result = 'success' AND success = 0;`);
   }
 
   for (const [table, name, columns] of ADDED_INDEXES) {
@@ -685,20 +756,44 @@ export interface AuditLogEntry {
   details?: Record<string, unknown> | undefined;
   success: boolean;
   errorMsg?: string | undefined;
+  actor?: string | undefined;
+  resourceType?: string | undefined;
+  resourceId?: string | null | undefined;
+  ipAddress?: string | null | undefined;
+  result?: string | undefined;
+  timestamp?: number | undefined;
 }
 
 export async function logAuditEvent(db: Storage, entry: AuditLogEntry): Promise<void> {
+  const timestamp = entry.timestamp ?? Math.floor(Date.now() / 1000);
+  const resource = entry.resourceType === undefined
+    ? null
+    : JSON.stringify({ type: entry.resourceType, id: entry.resourceId ?? null });
   await db.run(`INSERT INTO audit_logs
-    (action, subject, details, success, error_msg, created_at)
-    VALUES (?, ?, ?, ?, ?, ?)`, [
+    (action, subject, details, success, error_msg, created_at, actor, resource, timestamp, ip_address, result)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
     entry.action,
     // SQLite takes NULL, not undefined, for an absent value.
     entry.subject ?? null,
     JSON.stringify(entry.details ?? {}),
     entry.success ? 1 : 0,
-    entry.errorMsg ?? null,
-    Math.floor(Date.now() / 1000),
+    entry.errorMsg === undefined ? null : redactAuditError(entry.errorMsg),
+    timestamp,
+    entry.actor ?? "internal",
+    resource,
+    timestamp,
+    entry.ipAddress ?? null,
+    entry.result ?? (entry.success ? "success" : "error"),
   ]);
+}
+
+function redactAuditError(value: string): string {
+  return value
+    .replace(/\bS[A-Z2-7]{55}\b/g, "[Redacted]")
+    .replace(
+      /\b(private[_-]?key|secret|seed|signing[_-]?key|keeper_secret|sep10_signing_key)\s*[:=]\s*(['"]?)[^\s,;}'"]+/gi,
+      "$1=[Redacted]",
+    );
 }
 
 /**

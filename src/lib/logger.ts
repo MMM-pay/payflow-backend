@@ -54,6 +54,25 @@ export function maskIp(value: string): string {
 /** Headers that name a client's IP address, sent by proxies in front of the API. */
 const IP_HEADERS = ["x-forwarded-for", "x-real-ip", "cf-connecting-ip", "true-client-ip", "forwarded"];
 
+function redactUrl(url: string): string {
+  const queryIndex = url.indexOf("?");
+  if (queryIndex < 0) return maskAccount(url);
+  const hashIndex = url.indexOf("#", queryIndex);
+  const endQuery = hashIndex < 0 ? url.length : hashIndex;
+  const query = url.slice(queryIndex + 1, endQuery).split("&").map((part) => {
+    const equals = part.indexOf("=");
+    const key = equals < 0 ? part : part.slice(0, equals);
+    let decodedKey = key;
+    try {
+      decodedKey = decodeURIComponent(key.replace(/\+/g, " "));
+    } catch {
+      // Preserve malformed names; they cannot be matched reliably.
+    }
+    return SENSITIVE_FIELD.test(decodedKey) ? `${key}=[Redacted]` : part;
+  }).join("&");
+  return maskAccount(`${url.slice(0, queryIndex)}?${query}${url.slice(endQuery)}`);
+}
+
 interface SerializedRequest {
   url?: string;
   query?: Record<string, unknown>;
@@ -63,9 +82,23 @@ interface SerializedRequest {
   [key: string]: unknown;
 }
 
+const SENSITIVE_FIELD = /(?:private|secret|signing.?key|api.?key|seed|token|signature|credential|password)/i;
+
+function maskValue(key: string, value: unknown): unknown {
+  if (SENSITIVE_FIELD.test(key)) return "[Redacted]";
+  if (typeof value === "string") return maskAccount(value);
+  if (Array.isArray(value)) return value.map((item) => maskValue(key, item));
+  if (typeof value === "object" && value !== null) {
+    return Object.fromEntries(
+      Object.entries(value).map(([nestedKey, nestedValue]) => [nestedKey, maskValue(nestedKey, nestedValue)]),
+    );
+  }
+  return value;
+}
+
 const maskValues = (record: Record<string, unknown>): Record<string, unknown> =>
   Object.fromEntries(
-    Object.entries(record).map(([key, value]) => [key, typeof value === "string" ? maskAccount(value) : value]),
+    Object.entries(record).map(([key, value]) => [key, maskValue(key, value)]),
   );
 
 /**
@@ -76,7 +109,7 @@ const maskValues = (record: Record<string, unknown>): Record<string, unknown> =>
  * is the live request's, so that is copied before it is changed.
  */
 export function requestForLog(req: SerializedRequest): SerializedRequest {
-  if (req.url !== undefined) req.url = maskAccount(req.url);
+  if (req.url !== undefined) req.url = redactUrl(req.url);
   if (req.query !== undefined) req.query = maskValues(req.query);
   if (req.params !== undefined) req.params = maskValues(req.params);
   if (req.remoteAddress !== undefined) req.remoteAddress = maskIp(req.remoteAddress);

@@ -3,6 +3,7 @@ import { test, describe } from "node:test";
 import { nativeToScVal, rpc } from "@stellar/stellar-sdk";
 import type { Account } from "@stellar/stellar-sdk";
 import { openDatabase } from "../src/lib/db.ts";
+import { metrics } from "../src/lib/metrics.ts";
 import { FailoverRpc, makeRpc, type Dial, type RpcLike } from "../src/lib/stellar.ts";
 import { createApp } from "../src/app.ts";
 import { Indexer } from "../src/indexer.ts";
@@ -104,12 +105,14 @@ function plans(db: ReturnType<typeof openDatabase>): number[] {
 }
 
 describe("rpc failover", () => {
-  test("a failing endpoint fails over to the next and stays there", async () => {
+  test("consecutive failures rotate through endpoints and count each switch", async () => {
+    metrics.reset();
     const a = node("http://a", 100);
     a.down = true;
     const b = node("http://b", 100);
-    const client = new FailoverRpc(["http://a", "http://b"], dialNodes([a, b]));
-    assert.deepEqual(client.endpoints, ["http://a", "http://b"]);
+    const c = node("http://c", 100);
+    const client = new FailoverRpc(["http://a", "http://b", "http://c"], dialNodes([a, b, c]));
+    assert.deepEqual(client.endpoints, ["http://a", "http://b", "http://c"]);
     assert.equal(client.active, "http://a");
 
     const latest = await client.getLatestLedger();
@@ -118,11 +121,20 @@ describe("rpc failover", () => {
     assert.equal(client.active, "http://b");
     assert.deepEqual(a.calls, ["getLatestLedger"]);
     assert.deepEqual(b.calls, ["getLatestLedger"]);
+    assert.equal(metrics.value("indexer_rpc_failovers"), 1);
 
-    // Once switched, later calls go straight to the healthy endpoint.
+    b.down = true;
     await client.getLatestLedger();
     assert.deepEqual(a.calls, ["getLatestLedger"]);
     assert.deepEqual(b.calls, ["getLatestLedger", "getLatestLedger"]);
+    assert.deepEqual(c.calls, ["getLatestLedger"]);
+    assert.equal(client.active, "http://c");
+    assert.equal(metrics.value("indexer_rpc_failovers"), 2);
+
+    // Once switched, later calls go straight to the healthy endpoint.
+    await client.getLatestLedger();
+    assert.deepEqual(c.calls, ["getLatestLedger", "getLatestLedger"]);
+    metrics.reset();
   });
 
   test("calls the keeper makes fail over too", async () => {
@@ -138,6 +150,7 @@ describe("rpc failover", () => {
   });
 
   test("a lagging endpoint is swapped for the freshest one", async () => {
+    metrics.reset();
     const a = node("http://a", 100);
     const b = node("http://b", 1_000);
     const client = new FailoverRpc(["http://a", "http://b"], dialNodes([a, b]));
@@ -148,6 +161,8 @@ describe("rpc failover", () => {
     assert.equal(client.active, "http://b");
     assert.deepEqual(a.calls, ["getHealth"]);
     assert.deepEqual(b.calls, ["getHealth"]);
+    assert.equal(metrics.value("indexer_rpc_failovers"), 1);
+    metrics.reset();
   });
 
   test("endpoints at the same ledger keep the active one", async () => {
@@ -203,6 +218,17 @@ describe("rpc failover", () => {
   test("makeRpc fronts every configured endpoint", () => {
     const nodes = [node("http://a", 1), node("http://b", 2)];
     const client = makeRpc({ SOROBAN_RPC_URL: ["http://a", "http://b"] } as unknown as Config, dialNodes(nodes));
+
+    assert.deepEqual(client.endpoints, ["http://a", "http://b"]);
+    assert.equal(client.active, "http://a");
+  });
+
+  test("makeRpc accepts the plural endpoint-list field", () => {
+    const nodes = [node("http://a", 1), node("http://b", 2)];
+    const client = makeRpc(
+      { SOROBAN_RPC_URLS: ["http://a", "http://b"] },
+      dialNodes(nodes),
+    );
 
     assert.deepEqual(client.endpoints, ["http://a", "http://b"]);
     assert.equal(client.active, "http://a");

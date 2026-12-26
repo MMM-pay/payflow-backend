@@ -35,6 +35,16 @@ describe("soroban rpc endpoints", () => {
     ]);
   });
 
+  test("SOROBAN_RPC_URLS accepts a list and takes precedence over the legacy variable", () => {
+    const config = loadConfig({
+      ...BASE,
+      SOROBAN_RPC_URL: "https://legacy.example",
+      SOROBAN_RPC_URLS: " https://a.example, https://b.example,https://a.example ",
+    });
+    assert.deepEqual(config.SOROBAN_RPC_URL, ["https://a.example", "https://b.example"]);
+    assert.deepEqual(config.SOROBAN_RPC_URLS, ["https://a.example", "https://b.example"]);
+  });
+
   test("blank segments are dropped", () => {
     assert.deepEqual(
       loadConfig({ ...BASE, SOROBAN_RPC_URL: "https://a.example,,https://b.example" })
@@ -54,6 +64,10 @@ describe("soroban rpc endpoints", () => {
     assert.throws(
       () => loadConfig({ ...BASE, SOROBAN_RPC_URL: "ftp://a.example" }),
       /SOROBAN_RPC_URL/,
+    );
+    assert.throws(
+      () => loadConfig({ ...BASE, SOROBAN_RPC_URLS: "ftp://a.example" }),
+      /SOROBAN_RPC_URLS/,
     );
   });
 

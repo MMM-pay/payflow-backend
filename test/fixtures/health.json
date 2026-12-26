@@ -12,10 +12,13 @@
     "mismatchedEvents": 0,
     "reconciliations": 0,
     "corrections": 0,
+    "deadLetteredEvents": 0,
     "eventsLedger": 0,
     "eventsLag": 0,
     "rawEventRetentionDays": null,
-    "lastPrunedAt": null
+    "lastPrunedAt": null,
+    "reorgs": 0,
+    "lastReorgLedger": null
   },
   "rpc": null,
   "contracts": {
@@ -39,10 +42,13 @@
         "mismatchedEvents": 0,
         "reconciliations": 0,
         "corrections": 0,
+        "deadLetteredEvents": 0,
         "eventsLedger": 0,
         "eventsLag": 0,
         "rawEventRetentionDays": null,
-        "lastPrunedAt": null
+        "lastPrunedAt": null,
+        "reorgs": 0,
+        "lastReorgLedger": null
       },
       "rpc": null,
       "contracts": {

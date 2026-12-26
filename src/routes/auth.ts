@@ -424,6 +424,7 @@ export async function resolveSession(
       sendApiError(res, req, 403, "forbidden", `The API key requires the ${requiredScope} scope.`);
       return { ok: false };
     }
+    (req as Request & { apiKeyId?: number }).apiKeyId = record.id;
     // Update last_used_at; fire-and-forget is acceptable here.
     void db.run(
       "UPDATE merchant_api_keys SET last_used_at = ? WHERE id = ?",

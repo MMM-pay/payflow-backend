@@ -6,15 +6,19 @@ import {
   getMerchantSummary,
   listMerchantChargesAfter,
   listMerchantForecastMandates,
-  listMerchantSubscribers,
   listMerchantUnpaidMandates,
   getMerchantChurn,
   getMerchantCohorts,
   getMerchantRevenue,
+  getMerchantVolume,
+  listMerchantTokenRevenue,
 } from "../lib/queries.ts";
+import { listMerchantSubscribersPage } from "../lib/pagination.ts";
+import { DAY_S, getDailyActiveSubscribers } from "../lib/active-subscribers.ts";
 import { churnBucketSize } from "../lib/churn.ts";
 import { sendApiError } from "./errors.ts";
 import type {
+  DailyActiveSubscribers,
   ForecastResponse,
   MerchantChurnResponse,
   MerchantCohortsResponse,
@@ -24,17 +28,25 @@ import type {
   MerchantSubscribersResponse,
   MerchantSummary,
   MerchantUnpaidResponse,
+  VolumePoint,
 } from "./types.ts";
 import {
+  decodeSortCursor,
   DEFAULT_REVENUE_BUCKETS,
+  encodeSortCursor,
   limitOf,
   MAX_CHURN_BUCKETS,
   MAX_REVENUE_BUCKETS,
+  MAX_VOLUME_POINTS,
 } from "./helpers.ts";
+import { z } from "zod";
 import {
   addressSchema,
   bucketSchema,
+  contractIdSchema,
+  dateBoundSchema,
   daysSchema,
+  granularitySchema,
   limitSchema,
   present,
   queryOnly,
@@ -87,7 +99,6 @@ export class MerchantSummaryCache {
 
 export const defaultMerchantSummaryCache = new MerchantSummaryCache();
 
-const DAY_S = 86_400;
 /** Rows read per query while streaming the charges CSV. */
 const CSV_PAGE = 500;
 /** Every token Payflow settles in has seven decimals, as XLM does. */
@@ -103,10 +114,35 @@ export function tokenUnits(raw: bigint): string {
 }
 
 const CSV_HEADER = "date,mandate,subscriber,gross,fee,net,tx_hash";
+
+/** Cursor for the subscriber list: the last row's (total collected, address). */
+const subscriberCursorSchema = z.string().transform((value, ctx) => {
+  const d = decodeSortCursor(value);
+  if (
+    !d ||
+    typeof d.totalCollected !== "string" ||
+    !/^\d+$/.test(d.totalCollected) ||
+    typeof d.subscriber !== "string"
+  ) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "must be a cursor returned by the API" });
+    return z.NEVER;
+  }
+  return { totalCollected: d.totalCollected, subscriber: d.subscriber };
+});
 /** Longest forecast horizon, to keep the arithmetic bounded. */
 const MAX_FORECAST_DAYS = 365;
+/** Longest trailing window accepted for the merchant churn rate. */
+const MAX_CHURN_WINDOW_DAYS = 3_650;
 /** Buckets reported by the churn endpoint, and cohorts by the cohort endpoint, when the caller does not say. */
 const DEFAULT_CHURN_BUCKETS = 12;
+/** Longest range the daily active subscriber report covers. */
+const MAX_DAU_DAYS = 90;
+/** Days it reports when the caller gives no `from`. */
+const DEFAULT_DAU_DAYS = 30;
+const churnWindowDaysSchema = daysSchema.refine(
+  (days) => days <= MAX_CHURN_WINDOW_DAYS,
+  `must be at most ${MAX_CHURN_WINDOW_DAYS}`,
+);
 
 function daysOf(raw: unknown, fallback = 30): number {
   const n = Number(raw);
@@ -206,16 +242,29 @@ export function merchantsRouter(
   });
 
   /** The merchant's distinct subscribers, grouped by lifetime value. */
-  r.get("/merchants/:address/subscribers", queryOnly("limit"), async (req, res) => {
+  r.get("/merchants/:address/subscribers", queryOnly("limit", "cursor"), async (req, res) => {
     const address = validate(req, res, "address", addressSchema, req.params.address);
     if (!address.ok) return;
     const limit = validate(req, res, "limit", limitSchema.optional(), present(req.query.limit));
     if (!limit.ok) return;
+    const cursor = validate(
+      req,
+      res,
+      "cursor",
+      subscriberCursorSchema.optional(),
+      present(req.query.cursor),
+    );
+    if (!cursor.ok) return;
 
-    const subscribers = await listMerchantSubscribers(db, address.value, limitOf(limit.value));
+    const page = await listMerchantSubscribersPage(
+      db,
+      address.value,
+      limitOf(limit.value),
+      cursor.value,
+    );
     const body: MerchantSubscribersResponse = {
       merchant: address.value,
-      subscribers: subscribers.map(
+      subscribers: page.rows.map(
         (sub) => {
           // A charge's amount is the merchant's share, so the collected sum
           // is already the lifetime value net of fee.
@@ -223,6 +272,7 @@ export function merchantsRouter(
           return { ...sub, totalCollected: ltv, ltv };
         },
       ),
+      nextCursor: page.nextCursor === null ? null : encodeSortCursor(page.nextCursor),
     };
     res.json(body);
   });
@@ -252,27 +302,81 @@ export function merchantsRouter(
   });
 
   /**
-   * `GET /merchants/:address/churn?bucket=month`: how many mandates started
-   * and departed in each time bucket.
+   * `GET /merchants/:address/dau?from=&to=`: distinct subscribers with an
+   * active mandate on each UTC day, oldest first, days without any included.
+   *
+   * The range is half-open and at most 90 days long. `to` defaults to now and
+   * `from` to 30 days ending with `to`'s day. Days that have not begun are
+   * left out: nobody knows yet who will be active on them.
+   */
+  r.get("/merchants/:address/dau", queryOnly("from", "to"), async (req, res) => {
+    const address = validate(req, res, "address", addressSchema, req.params.address);
+    if (!address.ok) return;
+    const from = validate(req, res, "from", dateBoundSchema("from").optional(), present(req.query.from));
+    if (!from.ok) return;
+    const to = validate(req, res, "to", dateBoundSchema("to").optional(), present(req.query.to));
+    if (!to.ok) return;
+
+    const now = Math.floor(Date.now() / 1000);
+    const end = to.value ?? now;
+    const start =
+      from.value ?? Math.max(0, (Math.floor((end - 1) / DAY_S) - DEFAULT_DAU_DAYS + 1) * DAY_S);
+    // A `from` in the future without a `to` is a valid, empty range.
+    if (to.value !== undefined && end <= start) {
+      sendApiError(res, req, 400, "invalid_request", undefined, [
+        { path: "to", message: "must be after from" },
+      ]);
+      return;
+    }
+    if (end - start > MAX_DAU_DAYS * DAY_S) {
+      sendApiError(res, req, 400, "invalid_request", undefined, [
+        { path: "from", message: `the range must be at most ${MAX_DAU_DAYS} days` },
+      ]);
+      return;
+    }
+
+    const body: DailyActiveSubscribers[] = await getDailyActiveSubscribers(
+      db,
+      address.value,
+      start,
+      Math.min(end, now),
+    );
+    res.json(body);
+  });
+
+  /**
+   * `GET /merchants/:address/churn?bucket=month&days=30`: how many mandates
+   * started and departed in each time bucket, plus cancellations over the
+   * trailing window divided by mandates active at its start.
    *
    * `bucket` picks the period (`day`, `week` or `month`; `month` by default)
-   * and `limit` how many of the most recent buckets to report. The counts are
-   * bucketed by the ledger close time of each event, so they are the chain's
-   * own history rather than the indexer's view of it.
+   * and `limit` how many of the most recent buckets to report. `days` selects
+   * the trailing rate window (30 by default; at most 3,650). The counts are
+   * bucketed by ledger close time, so they are the chain's own history rather
+   * than the indexer's view of it.
    */
-  r.get("/merchants/:address/churn", queryOnly("bucket", "limit"), async (req, res) => {
+  r.get("/merchants/:address/churn", queryOnly("bucket", "limit", "days"), async (req, res) => {
     const address = validate(req, res, "address", addressSchema, req.params.address);
     if (!address.ok) return;
     const bucket = validate(req, res, "bucket", bucketSchema.optional(), present(req.query.bucket));
     if (!bucket.ok) return;
     const limit = validate(req, res, "limit", limitSchema.optional(), present(req.query.limit));
     if (!limit.ok) return;
+    const days = validate(
+      req,
+      res,
+      "days",
+      churnWindowDaysSchema.optional(),
+      present(req.query.days),
+    );
+    if (!days.ok) return;
 
     const body: MerchantChurnResponse = await getMerchantChurn(
       db,
       address.value,
       churnBucketSize(bucket.value),
       Math.min(limitOf(limit.value, DEFAULT_CHURN_BUCKETS), MAX_CHURN_BUCKETS),
+      days.value ?? 30,
     );
     res.json(body);
   });
@@ -311,6 +415,60 @@ export function merchantsRouter(
     );
     res.json(body);
   });
+
+  /**
+   * `GET /merchants/:address/volume?token=&from=&to=&granularity=day`: how
+   * much of each token the merchant billed over time, as an array of
+   * `{ date, token, volume }`.
+   *
+   * `volume` is the gross amount (charge plus protocol fee) of the settled
+   * charges in the bucket, in the token's smallest unit. `granularity` is
+   * `hour`, `day` (the default) or `week`; the buckets are UTC calendar
+   * periods of the ledger close time. `token` keeps one token, `from` and
+   * `to` bound the range in unix seconds (half-open) and `limit` keeps the
+   * most recent points. Only buckets with charges appear.
+   */
+  r.get(
+    "/merchants/:address/volume",
+    queryOnly("token", "from", "to", "granularity", "limit"),
+    async (req, res) => {
+      const address = validate(req, res, "address", addressSchema, req.params.address);
+      if (!address.ok) return;
+      const token = validate(req, res, "token", contractIdSchema.optional(), present(req.query.token));
+      if (!token.ok) return;
+      const from = validate(req, res, "from", unixSecondsSchema.optional(), present(req.query.from));
+      if (!from.ok) return;
+      const to = validate(req, res, "to", unixSecondsSchema.optional(), present(req.query.to));
+      if (!to.ok) return;
+      const granularity = validate(
+        req,
+        res,
+        "granularity",
+        granularitySchema.optional(),
+        present(req.query.granularity),
+      );
+      if (!granularity.ok) return;
+      const limit = validate(req, res, "limit", limitSchema.optional(), present(req.query.limit));
+      if (!limit.ok) return;
+      if (from.value !== undefined && to.value !== undefined && to.value <= from.value) {
+        sendApiError(res, req, 400, "invalid_request", undefined, [
+          { path: "to", message: "must be after from" },
+        ]);
+        return;
+      }
+
+      const body: VolumePoint[] = await getMerchantVolume(
+        db,
+        address.value,
+        granularity.value ?? "day",
+        { token: token.value, from: from.value, to: to.value },
+        limit.value === undefined
+          ? MAX_VOLUME_POINTS
+          : Math.min(limit.value, MAX_VOLUME_POINTS),
+      );
+      res.json(body);
+    },
+  );
 
   /**
    * `GET /merchants/:address/charges.csv?from=&to=`: every settled charge
@@ -423,6 +581,21 @@ export function merchantsRouter(
       ],
     };
     res.json(body);
+  });
+
+  /**
+   * `GET /merchants/:address/revenue/tokens`: revenue split per settlement
+   * token for merchants running multi-token catalogues.
+   *
+   * Returns the total collected amount and MRR (monthly recurring revenue)
+   * broken down by token, drawn from settled charges and active mandates.
+   */
+  r.get("/merchants/:address/revenue/tokens", async (req, res) => {
+    const address = validate(req, res, "address", addressSchema, req.params.address);
+    if (!address.ok) return;
+
+    const body = await listMerchantTokenRevenue(db, address.value);
+    res.json({ tokens: body });
   });
 
   return r;

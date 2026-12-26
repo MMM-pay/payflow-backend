@@ -13,7 +13,7 @@ import {
 } from "../src/lib/tokens.ts";
 import type { Config } from "../src/config.ts";
 import type { DecodedEvent } from "../src/lib/stellar.ts";
-import type { MandateRow, PlanRow } from "../src/routes/types.ts";
+import type { MandateRow, PlanRow, TokenPage } from "../src/routes/types.ts";
 
 const TESTNET = "Test SDF Network ; September 2015";
 const MERCHANT = "GB343X4K4TIYARSAAQZ55RIZY2YLFNOQCM3LNQSRBV56TMVGIF55WCOH";
@@ -130,6 +130,58 @@ describe("GET /api/tokens/:id", () => {
     const n = reads;
     await get(`/api/tokens/${UNKNOWN}`);
     assert.ok(reads > n, "a failed read is not cached, so the next call retries");
+  });
+});
+
+describe("GET /api/tokens", () => {
+  const list = async (path = "/api/tokens") => {
+    const { status, body } = await get(path);
+    return { status, page: body as unknown as TokenPage };
+  };
+
+  test("lists each token plans use once, with its metadata", async () => {
+    const { status, page } = await list();
+    assert.equal(status, 200);
+    assert.deepEqual(page.tokens.map((t) => t.token), [USDC, NATIVE_ID].sort());
+    assert.deepEqual(page.tokens.find((t) => t.token === USDC), {
+      token: USDC, symbol: "USDC", name: "USD Coin", decimals: 7,
+    });
+    assert.equal(page.tokens.find((t) => t.token === NATIVE_ID)?.symbol, "XLM");
+    assert.equal(page.nextCursor, null);
+  });
+
+  test("pages by cursor without repeating or skipping a token", async () => {
+    const first = (await list("/api/tokens?limit=1")).page;
+    assert.equal(first.tokens.length, 1);
+    assert.ok(first.nextCursor);
+    const second = (await list(`/api/tokens?limit=1&cursor=${first.nextCursor}`)).page;
+    assert.equal(second.nextCursor, null);
+    assert.deepEqual(
+      [...first.tokens, ...second.tokens].map((t) => t.token),
+      [USDC, NATIVE_ID].sort(),
+    );
+  });
+
+  test("an unreadable token nulls its own entry only", async () => {
+    db.prepare(
+      `INSERT INTO plans (id, merchant, name, token, amount, period, active, ledger)
+       VALUES (99, ?, '', ?, '1', 60, 1, 1)`,
+    ).run(MERCHANT, UNKNOWN);
+    try {
+      const { status, page } = await list();
+      assert.equal(status, 200);
+      assert.deepEqual(page.tokens.find((t) => t.token === UNKNOWN), {
+        token: UNKNOWN, symbol: null, name: null, decimals: null,
+      });
+      assert.equal(page.tokens.find((t) => t.token === USDC)?.symbol, "USDC");
+    } finally {
+      db.prepare("DELETE FROM plans WHERE id = 99").run();
+    }
+  });
+
+  test("is public: an invalid credential is not looked at", async () => {
+    const res = await fetch(`${base}/api/v1/tokens`, { headers: { authorization: "Bearer nope" } });
+    assert.equal(res.status, 200);
   });
 });
 

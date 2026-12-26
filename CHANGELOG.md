@@ -13,10 +13,80 @@ All notable changes to payflow-backend. The format follows
   `monthly_report`; merchant notification preferences can enable or disable
   the event, and a merchant/month receipt prevents duplicate sends. The
   endpoint accepts a fresh merchant signature or a SEP-10 bearer token.
+- **Trustworthy indexer lag metric (#239).** `payflow_indexer_lag` is now absent
+  until the chain head is known instead of reporting `0`, and no longer spikes
+  to the whole chain height during the first pass after a restart. The new
+  `payflow_indexer_latest_ledger_timestamp_seconds` gauge says when the head was
+  last read, and the `PayflowIndexerHeadUnseen` alert fires when the lag is
+  frozen because the RPC is down or the indexer is paused.
+- **Backfill a ledger range on demand (#237).** `npm run cli -- backfill --from
+  <ledger> --to <ledger> --yes` reprocesses one range behind the cursor, without
+  moving it, to recover from a gap without a full reindex. Ledgers past the
+  RPC's retention are read from `ARCHIVE_URL`. Later lifecycle events are
+  re-applied afterwards, so recovered history never overrides newer state.
+- **Token list (#234).** `GET /api/tokens` lists the tokens plans are priced in
+  with their symbol, name and decimals, next to the existing
+  `GET /api/tokens/:id`.
+- **Bulk plan lookup (#233).** `POST /api/plans/batch` returns up to 50 plans in
+  one call, with a per-id error for ids that do not exist.
+- **`HttpArchive` decodes what it reads.** Archive answers carry base64 XDR,
+  which was handed to the indexer unparsed; it is now parsed like an RPC
+  answer, and a paged request no longer sends `startLedger=undefined`.
+- **`axios` is overridden to 1.21 or later**, which fixes GHSA-6746-99mh-37fc;
+  `@stellar/stellar-sdk` pins the affected 1.20.0.
+- **Daily active subscribers (#456).** `GET /api/merchants/:address/dau` returns
+  the distinct subscribers with an active mandate on each UTC day, for up to 90
+  days. Paused time does not count.
+- **RFC 3339 timestamps in `/api/v2` (#232).** The v2 serializer writes every
+  integer timestamp as an RFC 3339 UTC string, and the OpenAPI document
+  describes v2 with its own `…V2` schemas. Both are built from the list in
+  `src/lib/timestamps.ts`. v1 responses are unchanged.
+- **Next due time on mandates (#226).** Every mandate response carries
+  `next_due_at`.
+- **Subscriber dashboard (#222).** `GET /api/subscribers/:address/dashboard`
+  returns active mandates, next charges and vault balances in one call.
+- **Mandate counts by status on `/api/stats` (#228)**, with the total charged
+  per token.
+- **Tests: `Retry-After` follows the rate-limit window (#475).** The header is
+  checked against a 5 s and a 90 s window and must agree with `RateLimit`.
+- **Docker Compose runs the full stack (#476).** `docker-compose.yml` starts
+  PostgreSQL, the API and the indexer as separate services with health checks,
+  and the keeper and Redis behind the `keeper` and `redis` profiles. The
+  default storage moves from SQLite to PostgreSQL; the old `payflow-data`
+  volume is no longer used.
+- **`docs/MIGRATION_V2.md` (#477).** How v1 and v2 coexist, the entry format
+  for each breaking change, and the checklist for landing one. The list is
+  empty until the first one lands.
+- **Release images for `linux/amd64` and `linux/arm64`, gated by Trivy
+  (#479).** The release workflow scans each platform and publishes only if no
+  fixable `CRITICAL` vulnerability is found, with semver tags.
+- **GDPR right-to-erasure endpoint (#459).** `DELETE /api/v1/subscribers/:address/data`
+  (also under the versioned and network aliases) lets a subscriber erase their
+  personal data from the read-side projection after proving their address with
+  a SEP-10 JWT. Subscriber-linked rows are soft-deleted with an `erased_at`
+  timestamp; subscriber-facing reads exclude them, while aggregate totals and
+  counts stay for merchant revenue and protocol statistics. A `subscriber_erasures`
+  registry keeps erasure idempotent and reapplies it after a projection rebuild.
+  Nothing is removed from chain or the raw event archive. Documented in
+  `docs/THREAT_MODEL.md`.
 - **Batch mandate status lookup (#453).** `POST /api/mandates/batch` takes up to
   50 ids in one request and returns a map of id to mandate object, with a
   per-id error for ids that do not exist; more than 50 ids is
   `400 too_many_ids`. Documented in the OpenAPI spec.
+- **Merchant volume per token (#486).** `GET /api/merchants/:address/volume`
+  returns `{ date, token, volume }` points of the gross amount billed per
+  `hour`, `day` or `week` bucket, optionally for one `token` and a `from`/`to`
+  range. It is in the OpenAPI document and the typed client.
+- **Per-plan charge success rate (#482).** Plans carry
+  `charge_success_rate_30d`, the share of the keeper's charge attempts that
+  settled over the last 30 days (`null` when there were none).
+- **Response-time SLO in CI (#480).** A `perf` job runs
+  `benchmarks/slo.ts` against a seeded database and fails when the p99 of
+  `/plans`, `/mandates` or a merchant's revenue report exceeds the limits in
+  `benchmarks/slo.json`.
+- **Keeper stall runbook (#478).** `docs/KEEPER_RUNBOOK.md` gains a
+  `Keeper stall` section: how to spot a stalled keeper, how to restart it
+  without double-charging and how to check that no mandate was missed.
 - **Graceful keeper shutdown finishes in-flight charges (#255).** `Keeper.stop()`
   now returns a promise that resolves once every running pass — scheduled or
   triggered from `/admin` — has finished, and the API process's shutdown waits
@@ -365,6 +435,19 @@ All notable changes to payflow-backend. The format follows
   model, the controls in place, and fifteen known risks with the code they
   live in and what contains them. It is linked from the README and
   SECURITY.md.
+- **Webhook event catalogue (#481).** `GET /api/webhooks/events` lists every
+  event type a delivery can carry (`charged`, `charge.failing`,
+  `charge.recovered`, `ping`) with a JSON Schema draft-07 for its body.
+- **A subscriber's next three charges (#483).**
+  `GET /api/subscribers/:address/upcoming-charges` returns
+  `{mandate_id, plan_name, amount, token, expected_at}` across all active
+  mandates, soonest first.
+- **Protocol health on `/api/stats` (#484).** The existing response gained
+  `total_active_mandates`, `total_volume_usd_30d`, `total_merchants` and
+  `indexed_through_ledger`, and is now cached for one minute. The USD figure
+  sums tokens at par; there is no price feed.
+- **`check` CLI command (#487).** `npm run cli -- check [--api <url>] [--json]`
+  exits 0 when the API, database and Soroban RPC are all reachable, else 1.
 - **`export --merchant <address>` writes a merchant's whole state as JSON
   (#488).** `npm run cli -- export --merchant G...` streams one JSON document
   to stdout: the merchant's profile, plans, mandates, charges and the churn log
