@@ -246,20 +246,39 @@ rejected — which the projection file on its own does not hold.
 
 ### Running it in Docker
 
-The image carries the service, its dependencies and the Node runtime it needs
-(`node:sqlite` wants Node 22.5 or newer), so a checkout and a `.env` are all
-it takes:
+[`docker-compose.yml`](docker-compose.yml) brings up the whole service the way
+it runs in production: PostgreSQL, the API, and the indexer as their own
+containers, all from one image. A checkout and a `.env` are all it takes:
 
 ```bash
-cp .env.example .env      # the same file the compose file reads
-docker compose up         # builds the image and serves the API on :8080
-docker compose logs -f api
+cp .env.example .env              # the same file the compose file reads
+docker compose up --build --wait  # returns once every service is healthy
+curl localhost:8080/health
+docker compose logs -f api indexer
 ```
 
-The projection lives in the named volume `payflow-data`, so the container can
-be recreated without losing the indexer's cursor — it picks up where it left
-off instead of replaying the chain. `docker compose down` removes the
-container and keeps the data; `docker compose down -v` removes the data too.
+| Service | What it runs | Started |
+| --- | --- | --- |
+| `postgres` | `postgres:16` (the version CI uses), data in the `pgdata` volume, published on `127.0.0.1:${POSTGRES_PORT:-5432}` | always |
+| `api` | the HTTP API on `:8080` (`RUN_API` only) | always |
+| `indexer` | the indexer loop (`RUN_INDEXER` only) | always |
+| `keeper` | the keeper loop; needs `KEEPER_SECRET` in `.env` | `--profile keeper` |
+| `redis` | `redis:7`, shared rate limiting through `REDIS_URL` | `--profile redis` |
+
+```bash
+docker compose --profile keeper up -d   # also run the keeper
+docker compose --profile redis up -d    # also run Redis (set REDIS_URL=redis://redis:6379)
+```
+
+`/ready` answers `503` until the indexer has finished its first pass, so a
+fresh stack reports healthy before it reports ready. `docker compose down`
+removes the containers and keeps the data in `pgdata`, so the indexer picks up
+where it left off; `docker compose down -v` removes the data too.
+
+The compose file used to run one SQLite service with the `payflow-data`
+volume. It now uses PostgreSQL, and that volume is no longer read; a stack
+that should keep using SQLite can run the image directly, as in
+[Deployment](#deployment).
 
 The image runs `node dist/index.js` as the unprivileged `node` user, and
 [`Dockerfile`](Dockerfile) builds it in two stages: `npm ci && npm run build`
@@ -1470,7 +1489,10 @@ requires.
 **Container image.** [`Dockerfile`](Dockerfile) builds a multi-stage image
 (`npm ci && npm run build`, then production dependencies only) that serves the
 API and runs the indexer loop on `node dist/index.js` as a non-root user.
-Pushing a `v*` tag publishes `ghcr.io/mmm-pay/payflow-backend:<version>` via
+Pushing a `vX.Y.Z` tag builds it for `linux/amd64` and `linux/arm64`, scans
+both with Trivy (a fixable `CRITICAL` vulnerability stops the release), and
+publishes `ghcr.io/mmm-pay/payflow-backend` with the semver tags (`X.Y.Z`,
+`X.Y`, `X`) via
 [`.github/workflows/release.yml`](.github/workflows/release.yml):
 
 ```bash
@@ -1478,7 +1500,7 @@ docker run --env-file .env -v payflow_data:/data ghcr.io/mmm-pay/payflow-backend
 ```
 
 For local work, [`docker-compose.yml`](docker-compose.yml) runs the same
-image with `.env` and a named volume (see [Running it in
+image with PostgreSQL next to it (see [Running it in
 Docker](#running-it-in-docker)).
 
 ## Related repositories

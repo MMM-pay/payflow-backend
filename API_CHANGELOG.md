@@ -79,6 +79,9 @@ Use `/api/v2/openapi.yaml` (also available at `/v2/openapi.yaml`) to generate
 or validate a v2 client. Review this guide and the v2 OpenAPI document when
 upgrading to later releases for any v2-specific response changes.
 
+Breaking changes in v2 are listed in
+[docs/MIGRATION_V2.md](docs/MIGRATION_V2.md).
+
 ## Since 0.2.0 (unreleased)
 
 Compiled from the `[Unreleased]` section of [CHANGELOG.md](CHANGELOG.md); the

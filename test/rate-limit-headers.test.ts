@@ -151,6 +151,42 @@ describe("rate-limited responses", () => {
     );
   });
 
+  // The 429 test above fixes the window at 60 seconds, which is also what the
+  // limiter defaults to, so on its own it would pass if `Retry-After` were a
+  // constant 60. These windows are not the default, and the value has to follow
+  // them.
+  for (const windowMs of [5_000, 90_000]) {
+    test(`Retry-After follows a ${windowMs / 1_000}s window, and agrees with RateLimit`, async () => {
+      await withApp(
+        { API_RATE_LIMIT_MAX: 1, API_RATE_LIMIT_WINDOW_MS: windowMs },
+        async (base) => {
+          const allowed = await fetch(`${base}/api/plans`);
+          assert.equal(allowed.status, 200, "the first request is inside the quota");
+          await allowed.arrayBuffer();
+
+          const res = await fetch(`${base}/api/plans`);
+          assert.equal(res.status, 429, "the second request is past the quota");
+          await res.arrayBuffer();
+
+          const windowSeconds = windowMs / 1_000;
+          assert.equal(policyOf(res).windowSeconds, windowSeconds);
+
+          // Present, whole seconds, at least 1 and never more than the window.
+          const retryAfter = retryAfterOf(res, windowSeconds);
+
+          // It is the time until the window resets, so it matches the `t`
+          // parameter of the RateLimit field to within a second (the two are
+          // rounded separately).
+          const { resetSeconds } = rateLimitOf(res);
+          assert.ok(
+            Math.abs(retryAfter - resetSeconds) <= 1,
+            `Retry-After ${retryAfter}s disagrees with RateLimit t=${resetSeconds}s`,
+          );
+        },
+      );
+    });
+  }
+
   test("advertise the remaining quota on allowed responses, with the configured window", async () => {
     await withApp(
       { API_RATE_LIMIT_MAX: 3, API_RATE_LIMIT_WINDOW_MS: 90_000 },
