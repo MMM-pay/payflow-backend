@@ -33,6 +33,7 @@ import { withSpan } from "./lib/telemetry.ts";
 import { getVersionInfo } from "./lib/version.ts";
 import { deprecationForPath, deprecationHeaders } from "./lib/deprecations.ts";
 import { createNonceStore, writeNonceGuard } from "./lib/nonces.ts";
+import { responseSigningKey, signResponses } from "./lib/response-signing.ts";
 
 /**
  * ReDoc's standalone browser bundle, read once when the app module loads.
