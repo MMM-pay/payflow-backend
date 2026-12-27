@@ -29,6 +29,7 @@ export type ApiErrorCode =
   | "reindex_failed"
   | "keeper_pass_failed"
   | "rate_limited"
+  | "replay"
   | "stream_limit"
   | "prune_unavailable"
   | "prune_failed"
@@ -110,6 +111,7 @@ const DEFAULT_MESSAGES: Record<ApiErrorCode, string> = {
   reindex_failed: "The reindex action failed.",
   keeper_pass_failed: "The keeper pass failed.",
   rate_limited: "Too many requests. Try again later.",
+  replay: "Replay detected: this nonce has already been used.",
   stream_limit: "The maximum number of live streams is already connected.",
   internal_error: "An internal error occurred.",
 };

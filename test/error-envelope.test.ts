@@ -1,3 +1,4 @@
+import "./write-nonce.ts";
 import assert from "node:assert/strict";
 import { test, describe, before, after } from "node:test";
 import { request as httpRequest, type Server } from "node:http";

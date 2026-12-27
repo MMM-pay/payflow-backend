@@ -32,6 +32,7 @@ import { metrics, publishBuildInfo, publishBusinessMetrics, publishIndexerMetric
 import { withSpan } from "./lib/telemetry.ts";
 import { getVersionInfo } from "./lib/version.ts";
 import { deprecationForPath, deprecationHeaders } from "./lib/deprecations.ts";
+import { createNonceStore, writeNonceGuard } from "./lib/nonces.ts";
 
 /**
  * ReDoc's standalone browser bundle, read once when the app module loads.
@@ -563,6 +564,9 @@ export function createApp(
     express.json({ limit: batchCancellation ? "8mb" : "64kb" })(req, res, next);
   });
   app.use(rejectReadBody);
+  // Replay protection on API writes (#469): POST/PUT/PATCH/DELETE under /api
+  // must carry a fresh nonce and a timestamp within five minutes.
+  app.use(writeNonceGuard(createNonceStore(config.REDIS_URL)));
 
   // Count every completed request and record its latency. The finish event
   // fires once the response is sent, so the status code and route are final.

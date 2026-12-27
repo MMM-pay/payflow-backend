@@ -1,3 +1,4 @@
+import "./write-nonce.ts";
 /**
  * Tests for raw-event retention policy (#246).
  *
