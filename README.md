@@ -1438,6 +1438,7 @@ examined without API downtime.
 | `WEBHOOK_SECRET_OVERLAP_S` | `86400` | Seconds a rotated webhook secret keeps signing beside the new one (0–604800) |
 | `WEBHOOK_CIRCUIT_FAILURE_THRESHOLD` | `5` | Consecutive failures that pause deliveries to one webhook endpoint (1–100) |
 | `WEBHOOK_CIRCUIT_COOLDOWN_S` | `900` | Seconds an open webhook circuit is paused before a half-open retry (1–604800) |
+| `RESPONSE_SIGNING_KEY` | — | HMAC-SHA256 key for `X-Payflow-Response-Signature` on sensitive read responses (vault balances, subscriber receipts). Keep it separate from webhook secrets; unset uses an ephemeral per-process key |
 | `SEP10_SIGNING_KEY` | — | Secret seed of the SEP-10 server account. Unset keeps `/api/auth` disabled |
 | `SEP10_JWT_SECRET` | — | HMAC key for SEP-10 JWTs, at least 32 characters; required with `SEP10_SIGNING_KEY` |
 | `SEP10_HOME_DOMAIN` | — | Home domain of the challenge (`<home domain> auth`); required with `SEP10_SIGNING_KEY` |

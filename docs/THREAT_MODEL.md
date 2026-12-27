@@ -33,6 +33,7 @@ triggers it, and the availability of third-party RPC providers.
 |---|---|---|
 | `KEEPER_SECRET` (and `KEEPER_SECRET_NEXT`, `KEEPER_CHANNEL_SECRETS`) | Environment | Signs `charge` transactions. Holds only XLM for fees and has no on-chain privilege, but a leak lets an attacker spend that XLM. |
 | `SEP10_SIGNING_KEY`, `SEP10_JWT_SECRET` | Environment | The first signs SEP-10 challenges; the second signs every merchant JWT. Either one leaking lets an attacker act as any merchant on the webhook routes. |
+| `RESPONSE_SIGNING_KEY` | Environment | HMAC-SHA256 key for `X-Payflow-Response-Signature` on sensitive read responses (vault balances, subscriber receipts). Kept separate from webhook secrets; a leak lets an attacker forge a signed response. |
 | `ADMIN_TOKEN`, `ADMIN_TOKENS` | Environment | Bearer tokens for the operator routes. |
 | Webhook signing secrets | `webhooks.secret` and `previous_secret`, stored in plain text | Let a receiver verify `Payflow-Signature`. Anyone holding one can forge a delivery to that merchant. |
 | Webhook registrations, delivery history, charge attempts, audit log | Database | Operational state. Unlike the projection, it **cannot** be rebuilt from chain. |
@@ -433,6 +434,16 @@ subscriber with a SEP-10 JWT and accepts only the token's own address.
   secret keeps signing beside the new one for `WEBHOOK_SECRET_OVERLAP_S`. The
   signature covers no timestamp, so a captured delivery verifies again later:
   receivers must drop an `Idempotency-Key` they have already processed.
+- **Signed responses (#467).** Sensitive read responses — vault balances and
+  history, subscriber summaries/dashboards/receipts/exports, and a mandate's
+  charge history — carry `X-Payflow-Response-Signature: sha256=<hex>`, an
+  HMAC-SHA256 over the exact response body bytes. Clients recompute it with
+  `RESPONSE_SIGNING_KEY` to detect tampering in transit. The signing key is a
+  dedicated server environment variable and is never a webhook secret: webhook
+  secrets are per-merchant database rows that sign outbound deliveries, while
+  this key signs API responses. When `RESPONSE_SIGNING_KEY` is unset, a random
+  per-process key keeps the header present for local use but cannot be
+  verified across restarts or instances.
 - **Opt-in surfaces.** `/admin`, `/metrics`, SEP-10 and the keeper are absent
   unless configured.
 - **Audit records.** Every `POST`, `PUT`, `PATCH` and `DELETE` request that
