@@ -141,9 +141,37 @@ invalid parameter. Common codes:
 | 401 | `unauthorized` | A protected route received no token or a bad one. |
 | 403 | `unauthorized` | A scoped token lacks permission for this operation. |
 | 404 | `not_found` | No resource at this path or id. |
+| 400 | `replay` | The request nonce was already used (replay attack). |
 | 429 | `rate_limited` | Too many requests; back off and retry. |
 | 500 | `internal_error` | An unexpected server error; report if it persists. |
 | 503 | `*_unavailable` | An optional subsystem (keeper, indexer) is not running. |
+
+---
+
+## Replay protection
+
+Every write request (`POST`, `PUT`, `PATCH` and `DELETE`) under `/api` —
+including `/api/v1`, `/api/v2` and network-prefixed routes — must carry two
+headers:
+
+| Header | Type | Description |
+|---|---|---|
+| `X-Payflow-Nonce` | string | A unique value for this request: 1 to 256 printable characters. |
+| `X-Payflow-Timestamp` | integer | Unix time of the request in seconds. |
+
+The server rejects a write request when:
+
+- either header is missing or malformed — `400 invalid_request` with the
+  offending header named in `details`;
+- the timestamp is more than five minutes (300 seconds) away from the server
+  clock — `400 invalid_request`;
+- the nonce was already used within the last five minutes — `400 replay`.
+
+A nonce is kept for the five-minute timestamp window in an in-memory LRU
+store, or in Redis when `REDIS_URL` is set, so every instance shares the same
+replay window. Reusing a nonce on another write endpoint is also refused.
+
+Read requests (`GET`, `HEAD`) do not need these headers.
 
 ---
 

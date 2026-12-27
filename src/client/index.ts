@@ -237,6 +237,35 @@ function rateLimitOf(headers: Headers): RateLimitInfo {
   };
 }
 
+/** Write methods that must carry the replay-prevention headers. */
+const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+/** A fresh random nonce for one write request. */
+function writeNonce(): string {
+  const c = globalThis.crypto;
+  if (c && typeof c.randomUUID === "function") return c.randomUUID();
+  return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+/** Merge the required replay headers into a write request's headers. */
+function withWriteNonce(headers?: HeadersInit): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (headers instanceof Headers) {
+    headers.forEach((value, key) => { out[key] = value; });
+  } else if (Array.isArray(headers)) {
+    for (const [key, value] of headers) out[key] = value;
+  } else if (headers) {
+    Object.assign(out, headers);
+  }
+  if (out["x-payflow-nonce"] === undefined && out["X-Payflow-Nonce"] === undefined) {
+    out["x-payflow-nonce"] = writeNonce();
+  }
+  if (out["x-payflow-timestamp"] === undefined && out["X-Payflow-Timestamp"] === undefined) {
+    out["x-payflow-timestamp"] = String(Math.floor(Date.now() / 1_000));
+  }
+  return out;
+}
+
 /** Raised when the API answers with a non-2xx status. */
 export class PayflowApiError extends Error {
   readonly status: number;
@@ -279,7 +308,11 @@ export class PayflowClient {
   }
 
   private async request<T>(url: URL, init?: RequestInit): Promise<T> {
-    const res = await this.fetchImpl(url.toString(), init);
+    const method = (init?.method ?? "GET").toUpperCase();
+    const withHeaders = WRITE_METHODS.has(method)
+      ? { ...init, method, headers: withWriteNonce(init?.headers) }
+      : init;
+    const res = await this.fetchImpl(url.toString(), withHeaders);
     const text = await res.text();
     let body: unknown = null;
     if (text) {
@@ -298,7 +331,7 @@ export class PayflowClient {
   private async post<T>(path: string, payload: unknown): Promise<T> {
     const res = await this.fetchImpl(this.baseUrl + path, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: withWriteNonce({ "content-type": "application/json" }),
       body: JSON.stringify(payload),
     });
     const text = await res.text();
@@ -319,7 +352,7 @@ export class PayflowClient {
   private put<T>(path: string, body: unknown): Promise<T> {
     return this.request<T>(new URL(this.baseUrl + path), {
       method: "PUT",
-      headers: { "content-type": "application/json" },
+      headers: withWriteNonce({ "content-type": "application/json" }),
       body: JSON.stringify(body),
     });
   }
