@@ -520,6 +520,7 @@ export function createApp(
         // Browsers hide non-safelisted response headers from scripts unless exposed.
         exposedHeaders: [
           "X-Request-Id",
+          "X-Payflow-Response-Signature",
           "RateLimit",
           "RateLimit-Policy",
           "Retry-After",
@@ -871,6 +872,9 @@ export function createApp(
       networkPassphrase: rt.config.networkPassphrase,
     })),
   );
+  // Sensitive read responses carry an HMAC signature over their exact body
+  // bytes (#467), with a key dedicated to response signing.
+  app.use(signResponses(responseSigningKey(config.RESPONSE_SIGNING_KEY)));
   app.use(API_V1, apiRouter);
   app.use(API_V2, apiRouter);
   app.use(API_ALIAS, apiRouter);

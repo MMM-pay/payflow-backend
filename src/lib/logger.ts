@@ -10,6 +10,8 @@ export const redact = {
     "SEP10_SIGNING_KEY",
     "*.SEP10_JWT_SECRET",
     "SEP10_JWT_SECRET",
+    "*.RESPONSE_SIGNING_KEY",
+    "RESPONSE_SIGNING_KEY",
     "*.secret",
     "secret",
     "req.headers.authorization",
