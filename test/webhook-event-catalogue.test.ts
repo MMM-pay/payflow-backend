@@ -73,6 +73,7 @@ describe("webhook event catalogue", () => {
   const bodies: string[] = [];
   const dispatcher = new WebhookDispatcher({
     db,
+    encryptionKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
     lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
     fetchImpl: async (_url, init) => {
       bodies.push(String(init?.body));

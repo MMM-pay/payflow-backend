@@ -21,6 +21,7 @@ function setup(answers: Array<number | "throw"> = [503]) {
   }) as typeof fetch;
   const dispatcher = new WebhookDispatcher({
     db,
+    encryptionKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
     fetchImpl,
     lookupImpl: async () => PUBLIC,
     circuitFailureThreshold: 3,

@@ -2249,7 +2249,50 @@ function operationSuffix(root: string): string {
 
 /** The paths that do not belong to the read API. */
 function servicePaths(): Record<string, PathItemObject> {
+  const serverInfoPath = (operationId: string): PathItemObject => ({
+    get: {
+      tags: ["service"],
+      summary: "Server and network information",
+      description:
+        "Returns this release's semantic version, the default Stellar network, deployed contract addresses and current indexer lag. The lag is null until the indexer reports the latest ledger.",
+      operationId,
+      responses: {
+        "200": {
+          description: "Server information.",
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                properties: {
+                  version: { type: "string", description: "Semantic version of this backend release." },
+                  network: { type: "string", enum: ["mainnet", "testnet", "futurenet"] },
+                  contracts: {
+                    type: "object",
+                    properties: {
+                      planRegistry: { type: "string" },
+                      vault: { type: "string" },
+                      subscription: { type: "string" },
+                    },
+                    required: ["planRegistry", "vault", "subscription"],
+                  },
+                  indexer_lag_ledgers: {
+                    type: ["integer", "null"],
+                    description: "Ledgers between the latest network ledger and the indexed cursor; null until available.",
+                  },
+                },
+                required: ["version", "network", "contracts", "indexer_lag_ledgers"],
+              },
+            },
+          },
+        },
+      },
+    },
+  });
+
   return {
+    "/v1/info": serverInfoPath("getServerInfo"),
+    [`${API_V1}/info`]: serverInfoPath("getServerInfoV1"),
+    [`${API_ALIAS}/info`]: serverInfoPath("getServerInfoAlias"),
     "/version": {
       get: {
         tags: ["service"],

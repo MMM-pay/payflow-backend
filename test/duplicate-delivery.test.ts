@@ -304,6 +304,7 @@ describe("duplicate charge delivery to webhooks", () => {
       const calls: Array<{ headers: Record<string, string>; body: string }> = [];
       const dispatcher = new WebhookDispatcher({
         db,
+        encryptionKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
         fetchImpl: (async (_input: string | URL | Request, init?: RequestInit) => {
           const headers = Object.fromEntries(
             new Headers(init?.headers as HeadersInit | undefined).entries(),
@@ -336,6 +337,7 @@ describe("duplicate charge delivery to webhooks", () => {
       let calls = 0;
       const dispatcher = new WebhookDispatcher({
         db,
+        encryptionKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
         fetchImpl: (async () => {
           calls += 1;
           return new Response("ok", { status: 200 });
@@ -367,6 +369,7 @@ describe("webhook registration authentication", () => {
     let calls = 0;
     const dispatcher = new WebhookDispatcher({
       db,
+      encryptionKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
       fetchImpl: (async () => {
         calls += 1;
         return new Response("ok", { status: 200 });

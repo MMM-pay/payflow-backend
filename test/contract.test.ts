@@ -186,6 +186,29 @@ describe("contract: service endpoints", () => {
     assertRequiredFields(spec, schema, body, "GET /version");
   });
 
+  test("GET /v1/info reports the default network, contracts and indexer lag", async () => {
+    const spec = await getSpec();
+    const schema = spec.paths["/v1/info"]?.get?.responses["200"]?.content?.["application/json"]?.schema;
+    assert.ok(schema, "/v1/info schema documented");
+
+    for (const path of ["/v1/info", "/api/v1/info", "/api/info"]) {
+      const res = await fetch(`${base}${path}`);
+      assert.equal(res.status, 200);
+      const body = await res.json() as unknown;
+      assertRequiredFields(spec, schema, body, `GET ${path}`);
+      assert.deepEqual(body, {
+        version: "0.2.0",
+        network: "testnet",
+        contracts: {
+          planRegistry: "C".repeat(56),
+          vault: "C".repeat(56),
+          subscription: "C".repeat(56),
+        },
+        indexer_lag_ledgers: 0,
+      });
+    }
+  });
+
   test("GET /api/openapi.json returns the documented schema", async () => {
     const spec = await getSpec();
     const documented = spec.paths["/api/openapi.json"]?.get?.responses;
