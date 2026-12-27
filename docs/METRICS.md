@@ -54,12 +54,38 @@ this gauge directly.
 projection trails the network tip. Labelled by `network`. Zero when the
 indexer is caught up; negative values are clamped to zero.
 
+`payflow_indexer_cursor`, `payflow_indexer_latest_ledger` and this gauge are
+absent until the RPC node has reported a ledger: an unknown lag is not a lag of
+zero. A process that does not run the indexer (`RUN_INDEXER=false`) never
+exports them, so scrape the process that runs it, with `RUN_API=true` there so
+that it serves `/metrics`.
+
+The value is only as fresh as the last ledger read. Pair it with
+`payflow_indexer_latest_ledger_timestamp_seconds`, below.
+
 **Suggested alert:**
 ```
 payflow_indexer_lag{network="mainnet"} > 240
 ```
 More than 240 ledgers behind (≈ 20 minutes at 5 s per ledger) may indicate a
 stalled indexer or an RPC node that stopped advancing.
+
+---
+
+### `payflow_indexer_latest_ledger_timestamp_seconds` · gauge
+
+Unix time at which the indexer last read the network's latest ledger. Labelled
+by `network`. `0` when the indexer has tried and never succeeded; absent in a
+process that does not run the indexer.
+
+When the RPC stops answering, or the indexer is paused, `payflow_indexer_lag`
+keeps its last value, which may be a healthy-looking zero. This gauge stops
+moving at the same moment, so it catches what the lag cannot.
+
+**Suggested alert:**
+```
+time() - max by (network) (payflow_indexer_latest_ledger_timestamp_seconds) > 600
+```
 
 ---
 

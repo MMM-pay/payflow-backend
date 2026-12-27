@@ -211,6 +211,29 @@ const COMMAND_LIST: CommandSpec[] = [
     ],
   },
   {
+    name: "check",
+    summary: "One-shot reachability check of the API, the database and the RPC",
+    usage: "check",
+    positionals: [],
+    options: [
+      {
+        name: "api",
+        value: true,
+        placeholder: "<url>",
+        description: "Base URL of the API to probe (default: http://127.0.0.1:$PORT)",
+      },
+    ],
+    notes: [
+      "Exits 0 when the API's /health answers, the database opens and the",
+      "Soroban RPC answers; exits 1 with one line per failed check otherwise.",
+      "Unlike `doctor` it also probes the API, and it ignores lag and",
+      "configuration warnings: it asks only whether each dependency is",
+      "reachable. `--json` prints `{ network, ok, verdict, checks }`.",
+      "Suited to a Kubernetes init container or a readiness script.",
+      "Nothing is charged and no transaction is submitted.",
+    ],
+  },
+  {
     name: "mandate",
     summary: "Show one mandate and the charges it has settled",
     usage: "mandate <id>",
@@ -1063,6 +1086,44 @@ async function doctorCommand(context: CommandContext): Promise<number> {
   return ok ? 0 : 1;
 }
 
+/**
+ * `check`: are the API, the database and the RPC all reachable?
+ *
+ * A subset of `doctor` built for gating: the three probes run side by side,
+ * a failed one is a line saying what failed, and the exit code is the only
+ * verdict a script needs. Lag and configuration are not judged here.
+ */
+async function checkCommand(context: CommandContext): Promise<number> {
+  const { deps, args, write } = context;
+  const apiUrl = optionValue(args.options, "api") ?? `http://127.0.0.1:${deps.config.PORT}`;
+  const [probe, database, rpc] = await Promise.all([
+    probeApi(apiUrl),
+    databaseCheck(context),
+    rpcCheck(context),
+  ]);
+  const checks: DoctorCheck[] = [
+    { name: "api", status: probe.reachable ? "ok" : "fail", detail: probe.summary },
+    database.check,
+    rpc.check,
+  ];
+  const failures = checks.filter((check) => check.status === "fail");
+  const ok = failures.length === 0;
+  const verdict = ok
+    ? "ok"
+    : `failed: ${failures.map((check) => check.name).join(", ")} unreachable`;
+
+  if (flag(args.options, "json")) {
+    emitJson(context, { network: context.network.name, ok, verdict, checks });
+    return ok ? 0 : 1;
+  }
+  write(`network:      ${context.network.name}`);
+  for (const check of checks) {
+    write(`${`${check.name}:`.padEnd(14)}${check.status.toUpperCase().padEnd(6)}${check.detail}`);
+  }
+  write(`check:        ${verdict}`);
+  return ok ? 0 : 1;
+}
+
 /** What the keeper is configured to do, without naming a secret. */
 function keeperSummary(
   deps: CliDeps,
@@ -1613,6 +1674,8 @@ async function runCommand(context: CommandContext): Promise<number> {
       return statusCommand(context);
     case "doctor":
       return doctorCommand(context);
+    case "check":
+      return checkCommand(context);
     case "mandate":
       return mandateCommand(context);
     case "due":

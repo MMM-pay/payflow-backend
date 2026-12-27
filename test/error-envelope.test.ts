@@ -1,3 +1,4 @@
+import "./write-nonce.ts";
 import assert from "node:assert/strict";
 import { test, describe, before, after } from "node:test";
 import { request as httpRequest, type Server } from "node:http";
@@ -309,6 +310,7 @@ const CASES: ErrorCase[] = [
   { method: "GET", path: `/api/v1/merchants/${MERCHANT}/subscribers?limit=0`, status: 400, code: "invalid_request", detailPath: "limit" },
   { method: "GET", path: `/api/v1/merchants/${MERCHANT}/churn?bucket=year`, status: 400, code: "invalid_request", detailPath: "bucket" },
   { method: "GET", path: `/api/v1/merchants/${MERCHANT}/cohorts?limit=0`, status: 400, code: "invalid_request", detailPath: "limit" },
+  { method: "GET", path: `/api/v1/merchants/${MERCHANT}/dau?from=1.5`, status: 400, code: "invalid_request", detailPath: "from" },
   { method: "GET", path: `/api/v1/merchants/${MERCHANT}/revenue?from=1.5`, status: 400, code: "invalid_request", detailPath: "from" },
   { method: "GET", path: `/api/v1/merchants/${MERCHANT}/forecast?days=0`, status: 400, code: "invalid_request", detailPath: "days" },
   { method: "GET", path: `/api/v1/merchants/${MERCHANT}/charges.csv?from=1.5`, status: 400, code: "invalid_request", detailPath: "from" },

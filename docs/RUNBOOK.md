@@ -46,6 +46,7 @@ indexer is behind right now, the metrics say how long it has been.
 | Metric | Alert on |
 |---|---|
 | `payflow_indexer_lag` | A lag that keeps growing: the indexer is not keeping up |
+| `payflow_indexer_latest_ledger_timestamp_seconds` | More than 10 minutes old: the RPC is not answering or the indexer is paused, and the lag above is frozen |
 | `payflow_indexer_cursor` | A cursor that stops moving while the lag grows |
 | `payflow_events_applied_total` | A counter that stops growing while the lag grows |
 | `payflow_charges_settled_total` | No charges settled although mandates are due |
@@ -136,6 +137,12 @@ curl -s http://localhost:8080/health | jq '.indexer | {cursor, latestLedger, lag
 # Look for event mismatch logs
 journalctl -u payflow-backend -g "does not match the contract spec" --no-pager
 ```
+
+The indexer logs `indexer ledger lag alert` to stdout when its cursor is at
+least `INDEXER_LAG_ALERT_LEDGERS` behind the RPC (100 ledgers by default). It
+logs once while lag remains above the threshold and can alert again after
+catching up below it. Use the health check above to compare `cursor` and
+`latestLedger`; set `INDEXER_LAG_ALERT_LEDGERS` to tune the threshold.
 
 ### Recovery Procedure
 If the indexer process is frozen or hung on a slow RPC call, restart the service:

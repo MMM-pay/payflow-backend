@@ -1,3 +1,4 @@
+import "./write-nonce.ts";
 /**
  * Tests for issue #312: per-merchant API keys with scopes.
  *

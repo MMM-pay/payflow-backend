@@ -33,6 +33,7 @@ triggers it, and the availability of third-party RPC providers.
 |---|---|---|
 | `KEEPER_SECRET` (and `KEEPER_SECRET_NEXT`, `KEEPER_CHANNEL_SECRETS`) | Environment | Signs `charge` transactions. Holds only XLM for fees and has no on-chain privilege, but a leak lets an attacker spend that XLM. |
 | `SEP10_SIGNING_KEY`, `SEP10_JWT_SECRET` | Environment | The first signs SEP-10 challenges; the second signs every merchant JWT. Either one leaking lets an attacker act as any merchant on the webhook routes. |
+| `RESPONSE_SIGNING_KEY` | Environment | HMAC-SHA256 key for `X-Payflow-Response-Signature` on sensitive read responses (vault balances, subscriber receipts). Kept separate from webhook secrets; a leak lets an attacker forge a signed response. |
 | `ADMIN_TOKEN`, `ADMIN_TOKENS` | Environment | Bearer tokens for the operator routes. |
 | Webhook signing secrets | `webhooks.secret` and `previous_secret`, encrypted with `WEBHOOK_ENCRYPTION_KEY` | Let a receiver verify `X-Payflow-Signature`. Anyone holding one can forge a delivery to that merchant. |
 | Webhook registrations, delivery history, charge attempts, audit log | Database | Operational state. Unlike the projection, it **cannot** be rebuilt from chain. |
@@ -121,9 +122,11 @@ graph LR
 | Plan views | `POST /api/v1/plans/:id/views` | None | Increments one plan's minute bucket; rate-limited per IP. |
 | Event stream | `GET /api/v1/stream` | None | Server-sent events; at most 100 open streams per stream router (7.7). |
 | SEP-10 sign-in | `GET`/`POST /api/v1/auth` | None to ask; the signed challenge to exchange | Mounted only with `SEP10_SIGNING_KEY`, `SEP10_JWT_SECRET` and `SEP10_HOME_DOMAIN` set. CORS `*` on these paths, as SEP-10 requires. |
+| Merchant management | `POST /api/v1/webhooks`, `GET /api/v1/webhooks`, `DELETE /api/v1/webhooks/:id`, `POST /api/v1/webhooks/:id/{rotate,test}`, `GET /api/v1/webhooks/:id/deliveries`, `GET`/`PUT /api/v1/merchants/:address/notification-preferences`, `POST /api/v1/merchants/:address/reports/monthly` | Merchant signature or SEP-10 JWT | Writes are scoped to the proven merchant account. Monthly reports are idempotent per merchant and UTC month. |
+| Operator | `POST /admin/{reindex,keeper/run,indexer/pause,indexer/resume,data/prune}`, `GET /admin/{keeper/backoff,audit-logs,past-due}` | Admin bearer token | Absent (404) without `ADMIN_TOKEN`/`ADMIN_TOKENS`. Not rate-limited (7.1). |
 | Merchant management | `POST /api/v1/webhooks`, `GET /api/v1/webhooks`, `DELETE /api/v1/webhooks/:id`, `POST /api/v1/webhooks/:id/{rotate,test}`, `GET /api/v1/webhooks/:id/deliveries`, `GET`/`PUT /api/v1/merchants/:address/notification-preferences` | Merchant signature or SEP-10 JWT | Writes are scoped to the proven merchant account. |
 | Subscriber data rights | `GET /api/v1/subscribers/:address/export`, `DELETE /api/v1/subscribers/:address/data` | SEP-10 JWT whose subject equals `:address` | The subscriber may read or erase only their own data. Erasure is a soft delete in the projection (7.16). |
-| Operator | `POST /admin/{reindex,keeper/run,indexer/pause,indexer/resume,data/prune}`, `GET /admin/{keeper/backoff,audit-logs,past-due}` | Admin bearer token | Absent (404) without `ADMIN_TOKEN`/`ADMIN_TOKENS`. Not rate-limited (7.1). |
+| Operator | `POST /admin/{reindex,keeper/run,indexer/pause,indexer/resume,data/prune,db/vacuum}`, `GET /admin/{keeper/backoff,audit-logs,past-due}` | Admin bearer token | Absent (404) without `ADMIN_TOKEN`/`ADMIN_TOKENS`. Not rate-limited (7.1). |
 | Probes and metadata | `GET /health`, `/ready`, `/version` | None | `/health` includes the RPC endpoint URLs (7.5). |
 | Metrics | `GET /metrics` | None | Only with `METRICS_ENABLED=true` (7.12). |
 | Documentation | `GET /api/openapi.json`, `/api/v2/openapi.yaml`, `/v2/openapi.yaml`, `/api/docs` and its scripts | None | Static, served from the process. |
@@ -433,8 +436,28 @@ subscriber with a SEP-10 JWT and accepts only the token's own address.
   secret keeps signing beside the new one for `WEBHOOK_SECRET_OVERLAP_S`. The
   signature covers no timestamp, so a captured delivery verifies again later:
   receivers must drop an `Idempotency-Key` they have already processed.
+- **Signed responses (#467).** Sensitive read responses — vault balances and
+  history, subscriber summaries/dashboards/receipts/exports, and a mandate's
+  charge history — carry `X-Payflow-Response-Signature: sha256=<hex>`, an
+  HMAC-SHA256 over the exact response body bytes. Clients recompute it with
+  `RESPONSE_SIGNING_KEY` to detect tampering in transit. The signing key is a
+  dedicated server environment variable and is never a webhook secret: webhook
+  secrets are per-merchant database rows that sign outbound deliveries, while
+  this key signs API responses. When `RESPONSE_SIGNING_KEY` is unset, a random
+  per-process key keeps the header present for local use but cannot be
+  verified across restarts or instances.
 - **Opt-in surfaces.** `/admin`, `/metrics`, SEP-10 and the keeper are absent
   unless configured.
+- **Audit records.** Every `POST`, `PUT`, `PATCH` and `DELETE` request that
+  reaches an API or mounted admin router writes a structured row to the
+  per-network `audit_logs` table, including failures. It records the method
+  and route template, actor (`api_key:<id>` or `internal`), resource type and
+  ID when available, Unix timestamp, client IP and success/error code. Audit
+  rows contain no request or response body, query values, authorization
+  credentials, webhook signing secrets or private keys. Existing audit error
+  text redacts Stellar secret seeds and common secret/private-key assignments.
+  The table is part of the database backup/retention boundary and is readable
+  through the authenticated `/admin/audit-logs` endpoint.
 
 ---
 
@@ -444,7 +467,8 @@ subscriber with a SEP-10 JWT and accepts only the token's own address.
   authentication; add it to section 5.
 - A new write route needs a merchant proof (a signed message with its own
   prefix, or a SEP-10 JWT), a subscriber's own SEP-10 JWT for subscriber data
-  rights, or an admin token with a scope check, and an entry in section 5.
+  rights, or an admin token with a scope check, and an entry in section 5. The
+  shared audit middleware records its write attempts.
 - A new admin route must call `hasScope` for a named scope.
 - A new outbound request to a caller-chosen destination inherits 7.3 and 7.4.
 - A new field in `/health` or `/version` is public; it must not carry a URL

@@ -42,6 +42,8 @@ import type {
   UnpaidMandateRow,
   VaultBalancePage,
   VaultEventPage,
+  VolumeGranularity,
+  VolumePoint,
 } from "../routes/types.ts";
 
 /** A primary-key cursor names the last row of the previous page. */
@@ -492,6 +494,45 @@ export async function planTokensByIds(db: Storage, planIds: number[]): Promise<M
     ids,
   );
   return new Map(rows.map((row) => [row.id, row.token]));
+}
+
+/** The window `charge_success_rate_30d` looks back over. */
+export const CHARGE_SUCCESS_WINDOW_S = 30 * 24 * 60 * 60;
+
+/**
+ * The share of keeper charge attempts that settled over the last 30 days, per
+ * plan: settled / (settled + failed). The attempts are the `charge_attempts`
+ * rows the keeper writes for each mandate of the plan; a `skipped` attempt
+ * (the vault could not cover the charge) is neither and is left out. A plan
+ * with no settled or failed attempt in the window maps to `null` rather than
+ * a rate. Every requested plan id is present in the result.
+ */
+export async function planChargeSuccessRates(
+  db: Storage,
+  planIds: number[],
+  now: number = Math.floor(Date.now() / 1000),
+): Promise<Map<number, number | null>> {
+  const ids = [...new Set(planIds)];
+  const rates = new Map<number, number | null>(ids.map((id) => [id, null]));
+  if (ids.length === 0) return rates;
+  const placeholders = ids.map(() => "?").join(",");
+  const rows = await db.all<{ plan_id: number; settled: number | bigint | string; failed: number | bigint | string }>(
+    `SELECT m.plan_id AS plan_id,
+            SUM(CASE WHEN a.result = 'settled' THEN 1 ELSE 0 END) AS settled,
+            SUM(CASE WHEN a.result = 'failed' THEN 1 ELSE 0 END) AS failed
+       FROM charge_attempts a
+       JOIN mandates m ON m.id = a.mandate_id
+      WHERE m.plan_id IN (${placeholders}) AND a.attempted_at >= ?
+      GROUP BY m.plan_id`,
+    [...ids, now - CHARGE_SUCCESS_WINDOW_S],
+  );
+  for (const row of rows) {
+    // Counts, never amounts; safe to read back as numbers.
+    const settled = Number(row.settled);
+    const failed = Number(row.failed);
+    if (settled + failed > 0) rates.set(Number(row.plan_id), settled / (settled + failed));
+  }
+  return rates;
 }
 
 /**
@@ -1204,6 +1245,74 @@ export async function getMerchantSummary(
   };
 }
 
+export interface MerchantMonthlyReport {
+  month: string;
+  mrr: string;
+  newSubscribers: number;
+  churn: {
+    cancelled: number;
+    ended: number;
+    completed: number;
+    total: number;
+  };
+  topPlan: { id: number; name: string; activeSubscribers: number } | null;
+}
+
+/** Build the current UTC calendar month's merchant summary from the projection. */
+export async function getMerchantMonthlyReport(
+  db: Storage,
+  merchant: string,
+  month: string,
+  from: number,
+  to: number,
+  defaultToken?: string,
+): Promise<MerchantMonthlyReport> {
+  const [summary, starts, departures, topPlan] = await Promise.all([
+    getMerchantSummary(db, merchant, defaultToken),
+    db.get<{ count: number | bigint }>(
+      `SELECT COUNT(DISTINCT m.subscriber) AS count
+         FROM mandate_events e
+         JOIN mandates m ON m.id = e.mandate_id
+        WHERE e.merchant = ? AND e.slot = 'start' AND e.at >= ? AND e.at < ?`,
+      [merchant, from, to],
+    ),
+    db.all<{ kind: "cancelled" | "ended" | "completed"; count: number | bigint }>(
+      `SELECT kind, COUNT(*) AS count
+         FROM mandate_events
+        WHERE merchant = ? AND slot = 'departure' AND at >= ? AND at < ?
+        GROUP BY kind`,
+      [merchant, from, to],
+    ),
+    db.get<{ id: number; name: string; active_subscribers: number | bigint }>(
+      `SELECT p.id, p.name, COALESCE(c.active_subscribers, 0) AS active_subscribers
+         FROM plans p
+         LEFT JOIN plan_subscriber_counts c ON c.plan_id = p.id
+        WHERE p.merchant = ? AND p.active = 1
+        ORDER BY COALESCE(c.active_subscribers, 0) DESC, p.id ASC
+        LIMIT 1`,
+      [merchant],
+    ),
+  ]);
+  const churn = { cancelled: 0, ended: 0, completed: 0 };
+  for (const departure of departures) churn[departure.kind] = Number(departure.count);
+  return {
+    month,
+    mrr: summary.mrr,
+    newSubscribers: Number(starts?.count ?? 0),
+    churn: {
+      ...churn,
+      total: churn.cancelled + churn.ended + churn.completed,
+    },
+    topPlan: topPlan
+      ? {
+          id: topPlan.id,
+          name: topPlan.name,
+          activeSubscribers: Number(topPlan.active_subscribers),
+        }
+      : null,
+  };
+}
+
 /**
  * Compute merchant tenure, subscriber LTV percentiles and recent churn from
  * the current projection. Percentiles use the middle-two median and
@@ -1880,6 +1989,85 @@ export async function getMerchantRevenue(
   };
 }
 
+/** The SQL that maps `at` (unix seconds) to the start of its volume bucket, as unix seconds. */
+function volumeBucketSql(db: Storage, granularity: VolumeGranularity): string {
+  if (granularity === "hour") {
+    return db.dialect === "sqlite"
+      ? "CAST(FLOOR(at / 3600.0) AS INTEGER) * 3600"
+      : "FLOOR(at / 3600.0)::BIGINT * 3600";
+  }
+  return bucketSql(db, granularity);
+}
+
+/**
+ * How much of each token a merchant billed over time: the gross amount (the
+ * charge amount plus the protocol fee, what the subscribers paid) of every
+ * settled charge, summed per bucket and token.
+ *
+ * A charge's token is its plan's token, reached through its mandate. The
+ * buckets are calendar periods in UTC taken from the close time of the ledger
+ * the charge was emitted in, like the revenue report. Only buckets that hold a
+ * charge appear, oldest first and, within a bucket, by token. `from` and `to`
+ * bound the range in unix seconds, half-open; `token` keeps one token. When
+ * more than `limit` points match, the most recent `limit` are kept. Sums are
+ * read as bigint, so no amount round-trips through a JavaScript number.
+ */
+export async function getMerchantVolume(
+  db: Storage,
+  merchant: string,
+  granularity: VolumeGranularity,
+  filter: { token?: string | undefined; from?: number | undefined; to?: number | undefined },
+  limit: number,
+): Promise<VolumePoint[]> {
+  const where = ["c.merchant = ?"];
+  const args: unknown[] = [merchant];
+  if (filter.token !== undefined) {
+    where.push("p.token = ?");
+    args.push(filter.token);
+  }
+  if (filter.from !== undefined) {
+    // `created_at` is unix milliseconds; the range is in seconds.
+    where.push("c.created_at >= ?");
+    args.push(filter.from * 1000);
+  }
+  if (filter.to !== undefined) {
+    where.push("c.created_at < ?");
+    args.push(filter.to * 1000);
+  }
+
+  const rows = await db.all<{ bucket: number; token: string; volume: bigint | string }>(
+    // The bucket expression is a vetted static fragment chosen by the
+    // granularity and the predicates are fixed; the address, the token and the
+    // range are bound parameters, so no request data reaches the SQL text.
+    `SELECT ${volumeBucketSql(db, granularity)} AS bucket,
+            token,
+            SUM(CAST(amount AS INTEGER) + CAST(fee AS INTEGER)) AS volume
+       FROM (
+         SELECT CAST(c.created_at / 1000 AS INTEGER) AS at, p.token AS token, c.amount, c.fee
+           FROM charges c
+           JOIN mandates m ON m.id = c.mandate_id
+           JOIN plans p ON p.id = m.plan_id
+          WHERE ${where.join(" AND ")}
+       )
+      GROUP BY bucket, token
+      ORDER BY bucket DESC, token DESC
+      LIMIT ?`,
+    [...args, limit],
+  );
+
+  return rows.reverse().map((row) => {
+    const start = new Date(Number(row.bucket) * 1000);
+    return {
+      date:
+        granularity === "hour"
+          ? `${start.toISOString().slice(0, 13)}:00:00Z`
+          : bucketLabel(granularity, start),
+      token: row.token,
+      volume: String(BigInt(row.volume)),
+    };
+  });
+}
+
 /** A merchant's distinct subscriber, grouped across that subscriber's mandates with the merchant. */
 export interface MerchantSubscriberAggregate {
   subscriber: string;
@@ -1941,12 +2129,52 @@ export function listSubscriberUpcomingMandates(
   );
 }
 
-/** Run an aggregate returning one `total` column; decimal string out. */
+/** An active mandate with the plan fields `upcoming-charges` shows. */
+export interface UpcomingChargeMandateRow extends UpcomingMandateRow {
+  plan_name: string | null;
+  token: string | null;
+}
+
+/** A subscriber's active mandates with their plan's name and token. */
+export function listSubscriberUpcomingChargeMandates(
+  db: Storage,
+  subscriber: string,
+): Promise<UpcomingChargeMandateRow[]> {
+  return db.all<UpcomingChargeMandateRow>(
+    `SELECT m.id, m.merchant, m.amount, m.period, m.next_charge, m.charges_made, m.max_charges,
+            p.name AS plan_name, p.token AS token
+       FROM mandates m LEFT JOIN plans p ON p.id = m.plan_id
+      WHERE m.subscriber = ? AND m.status = 'Active' AND m.period > 0`,
+    [subscriber],
+  );
+}
+
+/** Figures `/stats` adds to the protocol totals: merchants and 30-day gross volume. */
+export async function getProtocolStatsExtras(
+  db: Storage,
+  since: number,
+): Promise<{ totalMerchants: number; volumeRaw30d: bigint }> {
+  const [merchants, charges] = await Promise.all([
+    db.get<{ n: number }>("SELECT COUNT(DISTINCT merchant) AS n FROM plans"),
+    db.all<{ amount: string; fee: string }>("SELECT amount, fee FROM charges WHERE created_at >= ?", [since]),
+  ]);
+  return {
+    totalMerchants: merchants?.n ?? 0,
+    volumeRaw30d: charges.reduce((sum, c) => sum + BigInt(c.amount) + BigInt(c.fee), 0n),
+  };
+}
+
+/** The part of `StatsResponse` read straight from the projection; `/stats` adds the rest. */
+export type ProtocolStatsBase = Omit<
+  StatsResponse,
+  "total_active_mandates" | "total_volume_usd_30d" | "total_merchants" | "indexed_through_ledger"
+>;
+
 /** Protocol-wide counts, gross volume (24h and all-time), fees, and indexer cursor. */
 export async function getProtocolStats(
   db: Storage,
   since: number,
-): Promise<StatsResponse> {
+): Promise<ProtocolStatsBase> {
   const one = async (sql: string): Promise<number> =>
     (await db.get<{ n: number }>(sql))?.n ?? 0;
   const [plans, statuses, charges, recentCharges, allCharges, activeMerchants, cursor] = await Promise.all([

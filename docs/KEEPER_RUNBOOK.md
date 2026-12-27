@@ -49,7 +49,8 @@ npm run cli -- due
 # On a running API, inspect keeper history (present when the keeper is enabled)
 curl -fsS http://localhost:8080/api/keeper | jq .
 
-# The API's health describes indexer/RPC state, not keeper liveness.
+# Indexer/RPC state; `keeper.lastSuccessfulRunAt` is the keeper's liveness
+# when the keeper runs in the same process as the API (see "Keeper stall").
 curl -fsS http://localhost:8080/health | jq .
 curl -fsS http://localhost:8080/ready | jq .
 ```
@@ -106,6 +107,107 @@ its `Index` and `Settle due mandates` steps in GitHub Actions. Never copy
 authorization headers, environment dumps, or secret key material into logs or
 incident reports.
 
+### Keeper stall
+
+A stall is a keeper that has stopped completing passes (a hung or dead
+process, a wedged RPC call, a scheduler that no longer fires), as opposed to a
+keeper that runs and fails charges, which the sections below cover. Tell them
+apart first.
+
+**Identify the stall**
+
+The keeper has no dedicated lag metric. Its liveness is the time since the
+last completed pass, and its lag is how long due mandates have been waiting.
+
+1. Liveness probe. When the keeper runs in the API process
+   (`KEEPER_ENABLED=true`), `GET /health` reports
+   `keeper.lastSuccessfulRunAt`, the unix-second time of the last completed
+   pass; `GET /api/keeper` reports the same value next to the last 20 passes.
+   The keeper is stalled when that timestamp is older than a few multiples of
+   `KEEPER_INTERVAL_MS` (60 seconds by default), or stays `null` after
+   startup. `keeper` is `null` in `/health` when this process does not run
+   the keeper, and `/api/keeper` is a 404 when `KEEPER_ENABLED=false`: use the
+   metrics or the scheduler's own run history instead. A dry run
+   (`KEEPER_DRY_RUN=true`) records no pass and does not move this value.
+2. Pass counter. With `METRICS_ENABLED=true`, `payflow_keeper_passes_total`
+   grows by one for every completed pass, including a pass with nothing due.
+   A flat counter for several intervals means no pass is completing:
+
+   ```bash
+   curl -fsS http://localhost:8080/metrics | grep -E '^payflow_(keeper_passes_total|keeper_in_flight|charges_settled_total)'
+   ```
+
+   Sample it twice, a few intervals apart. A `payflow_keeper_in_flight` that
+   stays above zero (at `KEEPER_CONCURRENCY` when it is at the cap) while the
+   counter is flat means a pass is hung on an RPC call or a transaction that
+   never confirms. Counters reset when the process restarts, so a compare
+   across a restart is meaningless.
+3. Logs. A healthy keeper logs `keeper pass` (with `settled` and `attempted`)
+   after any pass that attempted a charge, and `keeper pass settling due
+   mandates` when it starts submitting. `keeper pass` is not logged for a pass
+   with nothing due, so its absence alone is not a stall. `keeper pass failed`
+   (an error log) means passes run and crash; that is a failure, not a stall.
+4. Lag. Run `npm run cli -- due`. Mandates that stay due for much longer than
+   `KEEPER_INTERVAL_MS`, with funded vaults, while the pass counter is flat,
+   are the stall's cost. Check `payflow_indexer_lag` or
+   `indexer.lag` in `/health` too: an indexer that is behind makes the keeper
+   work from an old projection, which looks like missed mandates but is not a
+   stall of the keeper.
+
+**Restart without double-charging**
+
+The keeper submits only mandates that the local projection shows as due and
+that it has claimed in `keeper_claims`; a claim is held while a charge is in
+flight and for `KEEPER_CLAIM_TTL_S` (300 seconds) after a settlement, while
+the indexer catches up. The risk on restart is therefore a charge that was
+submitted before the stall and has not yet reached the projection.
+
+1. Do not start a second keeper next to the stalled one. Confirm which
+   process or scheduled run owns the keeper, and stop it through the platform
+   first: `SIGTERM` stops new work and waits for in-flight settlements until
+   `SHUTDOWN_TIMEOUT_MS`. Watch for `keeper stopping: in-flight settlements
+   will finish, no new ones start` and for a shutdown timeout before using a
+   hard kill.
+2. Before restarting, record what may be in flight: the mandate ids and
+   transaction hashes from the last log lines and from
+   `GET /api/mandates/<id>/attempts`. Look up any hash that has no outcome on
+   chain (an approved Stellar explorer or RPC `getTransaction`). A transaction
+   that is still pending or already succeeded must not be re-submitted.
+3. Make sure the indexer is current (`indexer.lag` in `/health` is small,
+   `payflow_indexer_lag` is not growing). A charge that settled on chain but
+   is not yet indexed still looks due; with a stale projection a restart can
+   offer it again once its claim has expired.
+4. Restart through the normal process (or let the scheduler fire). Do not
+   delete `keeper_claims` or `charge_attempts` rows and do not rebuild the
+   projection: the claims and the persisted backoff are what keep the new
+   process from repeating work. A mandate that was backing off stays backed
+   off after restart, and its claim lapses on its own.
+5. Do not use `npm run cli -- charge <id> --yes` or `POST /admin/keeper/run`
+   to catch up until the passes are confirmed healthy; both submit live
+   transactions. If a manual `POST /admin/keeper/run` is needed, use
+   `GET /admin/keeper/dry-run` first to see what it would charge.
+
+**Verify no mandates were missed**
+
+1. `/health` shows a fresh `keeper.lastSuccessfulRunAt`, `GET /api/keeper`
+   lists new passes, and `payflow_keeper_passes_total` is growing again.
+2. `npm run cli -- due` (or `GET /api/due`) shrinks to nothing that is funded
+   once the indexer catches up. A mandate that stays due is either
+   underfunded (`funded: false`; logged as `keeper skipped a mandate the vault
+   cannot cover`), backing off after a failure
+   (`GET /admin/keeper/backoff`), or still under a claim.
+3. For each mandate that was due during the stall, check
+   `GET /api/mandates/<id>/attempts` and `GET /api/mandates/<id>`: a
+   `settled` attempt, an advanced `next_charge` and a higher `charges_made`
+   mean it was charged exactly once. Compare `charges_made` with the count of
+   charges listed for that mandate to catch a repeat.
+4. `GET /admin/past-due` (admin credentials) lists mandates the indexer has
+   marked past due; each should clear after its next successful charge.
+5. Charges missed during the stall are not lost: a mandate stays due until it
+   is settled, so the next healthy passes pick it up in due order. Confirm
+   with step 2 that the due set is draining, and escalate as described below
+   if it does not.
+
 ## Diagnose the failure
 
 1. **Configuration and network.** Confirm the intended `STELLAR_NETWORK`,
@@ -113,7 +215,7 @@ incident reports.
    configured for the keeper's default network. In a multi-network service,
    the keeper settles only the default network. `doctor` checks the
    configuration, database and RPC. `/health` reports the active RPC endpoint
-   when one is available; it does not report keeper liveness.
+   when one is available.
 2. **Signing account and fees.** `KEEPER_ENABLED=true` requires
    `KEEPER_SECRET`. Confirm the configured account is funded with enough XLM
    for fees using an approved Stellar account/balance tool. Only public keys

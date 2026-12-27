@@ -4,6 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { TokenMetadataService } from "../lib/tokens.ts";
 import type { Storage } from "../lib/store/types.ts";
 import { asStorage } from "../lib/store/index.ts";
+import { auditWrites } from "../lib/audit.ts";
 import type { WebhookDispatcher } from "../lib/webhooks.ts";
 import { authRouter, type Sep10Auth } from "./auth.ts";
 import { mandatesRouter } from "./mandates.ts";
@@ -21,9 +22,13 @@ import { subscribersRouter } from "./subscribers.ts";
 import { tokensRouter } from "./tokens.ts";
 import { streamRouter } from "./stream.ts";
 import { vaultRouter } from "./vault.ts";
-import { webhooksRouter } from "./webhooks.ts";
+import { webhookEventsRouter, webhooksRouter } from "./webhooks.ts";
 import { notificationPreferencesRouter } from "./notification-preferences.ts";
 import { keysRouter } from "./keys.ts";
+import { monthlyReportsRouter } from "./monthly-reports.ts";
+import { batchCancelJobsRouter } from "./batch-cancel-jobs.ts";
+import { BatchCancelJobs } from "../lib/batch-cancel-jobs.ts";
+import type { RpcLike } from "../lib/stellar.ts";
 
 export { defaultMerchantSummaryCache, MerchantSummaryCache };
 
@@ -39,6 +44,10 @@ export interface NetworkRoutes {
   webhooks?: WebhookDispatcher | undefined;
   /** SEP-10 sign-in; merchant-only routes accept its JWTs. */
   auth?: Sep10Auth | undefined;
+  /** RPC client for merchant-signed cancellation transactions. */
+  transactionRpc?: RpcLike | undefined;
+  subscriptionId?: string | undefined;
+  networkPassphrase?: string | undefined;
 }
 
 /**
@@ -53,7 +62,19 @@ export function buildApiRouter(networks: NetworkRoutes[]): Router {
     throw new Error("at least one network is required");
   }
   const router = Router();
+  const jobsByNetwork = new Map<NetworkRoutes, BatchCancelJobs>();
   for (const network of networks) {
+    const jobs =
+      network.transactionRpc && network.subscriptionId && network.networkPassphrase
+        ? new BatchCancelJobs(
+            asStorage(network.db),
+            network.transactionRpc,
+            network.subscriptionId,
+            network.networkPassphrase,
+          )
+        : undefined;
+    if (jobs) jobsByNetwork.set(network, jobs);
+    jobs?.resumePending();
     router.use(
       `/${network.name}`,
       buildRoutes(
@@ -64,6 +85,7 @@ export function buildApiRouter(networks: NetworkRoutes[]): Router {
         network.events,
         network.webhooks,
         network.auth,
+        jobs,
       ),
     );
   }
@@ -76,6 +98,7 @@ export function buildApiRouter(networks: NetworkRoutes[]): Router {
       defaultNetwork.events,
       defaultNetwork.webhooks,
       defaultNetwork.auth,
+      jobsByNetwork.get(defaultNetwork),
     ),
   );
   return router;
@@ -104,8 +127,10 @@ export function buildRoutes(
   events?: EventEmitter,
   webhooks?: WebhookDispatcher,
   auth?: Sep10Auth,
+  jobs?: BatchCancelJobs,
 ): Router {
   const r = Router();
+  r.use(auditWrites(db));
   r.use((_req, res, next) => {
     res.setHeader("Cache-Control", "public, max-age=5");
     next();
@@ -121,8 +146,11 @@ export function buildRoutes(
   r.use(statsRouter(db));
   r.use(tokensRouter(db, tokens));
   r.use(keysRouter(db, auth));
+  if (webhooks) r.use(monthlyReportsRouter(db, webhooks, auth, defaultToken));
+  if (jobs) r.use(batchCancelJobsRouter(db, jobs, auth));
   if (events) r.use(streamRouter(events, db));
   if (auth) r.use(authRouter(auth));
+  r.use(webhookEventsRouter());
   if (webhooks) r.use(webhooksRouter(db, webhooks, auth));
   r.use(vaultRouter(db));
   return r;

@@ -194,6 +194,7 @@ written through the same code, so it cannot drift from what the service does.
 |---|---|
 | `status` | The indexer's and the API's health for a network: cursor, lag, counts, due mandates, keeper channels |
 | `doctor` | One line per check — environment, keeper key, database reachability, RPC connectivity and projection lag |
+| `check` | Whether the API, database and Soroban RPC are reachable; exit 0 or 1, `--json` for machines. `--api <url>` sets the API to probe (default `http://127.0.0.1:$PORT`), so an init container can point it at the service |
 | `mandate <id>` | One mandate, its plan, its token and the charges it has settled |
 | `due` | The mandates that are due for charging, each with the `funded` flag the last indexed vault balance gives |
 | `charge <id>` | Trigger a charge for one mandate, through the keeper |
@@ -255,20 +256,39 @@ rejected — which the projection file on its own does not hold.
 
 ### Running it in Docker
 
-The image carries the service, its dependencies and the Node runtime it needs
-(`node:sqlite` wants Node 22.5 or newer), so a checkout and a `.env` are all
-it takes:
+[`docker-compose.yml`](docker-compose.yml) brings up the whole service the way
+it runs in production: PostgreSQL, the API, and the indexer as their own
+containers, all from one image. A checkout and a `.env` are all it takes:
 
 ```bash
-cp .env.example .env      # the same file the compose file reads
-docker compose up         # builds the image and serves the API on :8080
-docker compose logs -f api
+cp .env.example .env              # the same file the compose file reads
+docker compose up --build --wait  # returns once every service is healthy
+curl localhost:8080/health
+docker compose logs -f api indexer
 ```
 
-The projection lives in the named volume `payflow-data`, so the container can
-be recreated without losing the indexer's cursor — it picks up where it left
-off instead of replaying the chain. `docker compose down` removes the
-container and keeps the data; `docker compose down -v` removes the data too.
+| Service | What it runs | Started |
+| --- | --- | --- |
+| `postgres` | `postgres:16` (the version CI uses), data in the `pgdata` volume, published on `127.0.0.1:${POSTGRES_PORT:-5432}` | always |
+| `api` | the HTTP API on `:8080` (`RUN_API` only) | always |
+| `indexer` | the indexer loop (`RUN_INDEXER` only) | always |
+| `keeper` | the keeper loop; needs `KEEPER_SECRET` in `.env` | `--profile keeper` |
+| `redis` | `redis:7`, shared rate limiting through `REDIS_URL` | `--profile redis` |
+
+```bash
+docker compose --profile keeper up -d   # also run the keeper
+docker compose --profile redis up -d    # also run Redis (set REDIS_URL=redis://redis:6379)
+```
+
+`/ready` answers `503` until the indexer has finished its first pass, so a
+fresh stack reports healthy before it reports ready. `docker compose down`
+removes the containers and keeps the data in `pgdata`, so the indexer picks up
+where it left off; `docker compose down -v` removes the data too.
+
+The compose file used to run one SQLite service with the `payflow-data`
+volume. It now uses PostgreSQL, and that volume is no longer read; a stack
+that should keep using SQLite can run the image directly, as in
+[Deployment](#deployment).
 
 The image runs `node dist/index.js` as the unprivileged `node` user, and
 [`Dockerfile`](Dockerfile) builds it in two stages: `npm ci && npm run build`
@@ -624,9 +644,15 @@ unversioned `/api/<network>/...` paths remain as aliases.
 | `GET` | `/metrics` | Prometheus metrics: the indexer's gauges, the business gauges (active mandates, active merchants, MRR per network) and the keeper's counters (only when `METRICS_ENABLED=true`) |
 | `GET` | `/api/openapi.json` | The OpenAPI 3.1 description of this API |
 | `GET` | `/api/docs` | Human-readable API reference, rendered by a self-hosted ReDoc bundle |
+| `GET` | `/api/plans?merchant=&limit=` | Published plans |
+| `GET` | `/api/plans?merchant=&limit=&sort=` | Published plans, each with its merchant's self-declared `merchantName` and distinct `activeSubscribers`; `sort=subscribers` ranks them by that maintained count (ties by plan id) |
+| `GET` | `/api/plans/:id` | One plan |
+| `GET` | `/api/plans/:id/stats` | Per-plan statistics: active and total mandates, cancellations, total collected, average charges per mandate, average and median lifetime value per subscriber net of fee |
+| `POST` | `/api/plans/:id/mandates/cancel-all` | Queue merchant-signed `end_mandate` transactions for every active mandate on a deprecated plan; requires SEP-10 or a `mandates:write` API key |
+| `GET` | `/api/jobs/:id` | Read a batch cancellation job and per-mandate transaction outcomes; merchant-only |
 | `GET` | `/api/plans?merchant=&limit=` | Published plans, each with `activeSubscribers` and `committedMrr` (active mandates normalised to a 30-day month) |
 | `GET` | `/api/plans?merchant=&limit=&sort=` | Published plans, each with its merchant's self-declared `merchantName`, distinct `activeSubscribers` and `committedMrr`; `sort=subscribers` ranks them by that maintained count (ties by plan id) |
-| `GET` | `/api/plans/:id` | One plan, including `committedMrr` |
+| `GET` | `/api/plans/:id` | One plan, including `committedMrr`. Every plan, here and in the list, carries `charge_success_rate_30d`: settled / (settled + failed) of the keeper's charge attempts over the last 30 days (0 to 1), or `null` when there were none |
 | `GET` | `/api/plans/:id/stats` | Per-plan statistics: active and total mandates, cancellations, total collected, `committedMrr`, average charges per mandate, average and median lifetime value per subscriber net of fee |
 | `GET` | `/api/dead-letters?limit=&cursor=` | Events whose projection failed, kept in the dead-letter table for inspection |
 | `POST` | `/api/plans/batch` | Look up up to 50 plan ids in one request; returns found plans and per-id errors, keyed by id |
@@ -639,7 +665,8 @@ unversioned `/api/<network>/...` paths remain as aliases.
 | `GET` | `/api/mandates/:id/attempts?limit=` | The keeper's charge attempts over the last 90 days, newest first: result (`settled`, `failed`, `skipped`), error code, tx hash, vault shortfall, failure streak and next retry |
 | `GET` | `/api/stream?merchant=&subscriber=` | Server-sent `charged`, `subscribed`, `cancelled` and `mandate_ended` events (25-second heartbeat) |
 | `POST` | `/api/webhooks` | Register a URL to receive signed merchant notifications; proves control of the merchant address with a signature |
-| `GET` / `PUT` | `/api/merchants/:address/notification-preferences` | Read or set the webhook events enabled for a merchant (`charged`, `charge.failing`, `charge.recovered`); signed merchant proof or SEP-10 bearer token required |
+| `GET` / `PUT` | `/api/merchants/:address/notification-preferences` | Read or set the webhook events enabled for a merchant (`charged`, `charge.failing`, `charge.recovered`, `monthly_report`); signed merchant proof or SEP-10 bearer token required |
+| `POST` | `/api/merchants/:address/reports/monthly` | Queue the current UTC month's MRR, new subscribers, churn and top plan for subscribed webhooks; one report per merchant per month |
 | `POST` | `/api/webhooks/:id/rotate` | Replace a webhook's signing secret; both secrets sign during the overlap |
 | `POST` | `/api/webhooks/:id/test` | Send a signed `ping` through the normal delivery path; returns status code and latency |
 | `GET` | `/api/webhooks/:id/deliveries?cursor=&limit=` | Paginated history of the webhook's last 100 attempts, including request hash, response snippet and latency |
@@ -660,17 +687,21 @@ unversioned `/api/<network>/...` paths remain as aliases.
 | `GET` | `/api/merchants/:address/subscribers?limit=` | The merchant's distinct subscribers, grouped by lifetime value, each with `ltv` net of fee |
 | `GET` | `/api/merchants/:address/churn?bucket=month&limit=` | Per-bucket churn: mandates started, cancelled, ended and completed, and the net |
 | `GET` | `/api/merchants/:address/cohorts?bucket=month&limit=` | Cohort retention: per signup bucket, the share of mandates still active after 1, 2, 3... buckets |
+| `GET` | `/api/merchants/:address/dau?from=&to=` | Distinct subscribers with an active mandate on each UTC day, as an array of `{date, active_subscribers}`; at most 90 days, the last 30 by default |
 | `GET` | `/api/merchants/:address/revenue?bucket=day&from=&to=` | Revenue over time: gross, fee and net per bucket |
+| `GET` | `/api/merchants/:address/volume?token=&from=&to=&granularity=day` | Billed volume per token over time: an array of `{date, token, volume}` per `hour`, `day` or `week` bucket |
 | `GET` | `/api/merchants/:address/forecast?days=30` | Projected charges over the next N days, net of fees |
 | `GET` | `/api/subscribers/:address/summary` | Mandates and total paid |
 | `GET` | `/api/subscribers/:address/dashboard` | A wallet home screen in one call: active mandates, the next charge of each (`dueAt`, `overdue`, `funded`) and the last indexed vault balances |
 | `GET` | `/api/subscribers/:address/charges.csv?from=&to=` | CSV of the subscriber's payments: date, merchant, plan, amount, fee and tx hash |
 | `GET` | `/api/subscribers/:address/upcoming?days=30` | Charges due over the next N days, with projected times |
+| `GET` | `/api/subscribers/:address/upcoming-charges` | The next three charges across all active mandates: `mandate_id`, `plan_name`, `amount`, `token`, `expected_at` (unix seconds) |
+| `GET` | `/api/webhooks/events` | Every webhook event type with the JSON Schema (draft-07) of its delivery body |
 | `DELETE` | `/api/subscribers/:address/data` | Soft-delete the subscriber's personal data from the projection (right to erasure; SEP-10 JWT required) |
-| `GET` | `/api/stats` | Protocol totals for a status page: mandates by status (active, paused, cancelled, completed), total charged per token, charge volume, fees and last indexed ledger |
+| `GET` | `/api/stats` | Protocol totals for a status page: mandates by status (active, paused, cancelled, completed), total charged per token, charge volume, fees and last indexed ledger, plus `total_active_mandates`, `total_volume_usd_30d` (tokens summed at par, no price feed), `total_merchants` and `indexed_through_ledger`; cached for one minute |
 
 Merchant webhook preferences default to all supported events:
-`charged`, `charge.failing` and `charge.recovered`. `PUT
+`charged`, `charge.failing`, `charge.recovered` and `monthly_report`. `PUT
 /api/merchants/:address/notification-preferences` replaces that list (an empty
 array disables deliveries); `GET` reads it. Both endpoints require either a
 SEP-10 bearer token for the merchant or a fresh ed25519 signature. The signed
@@ -679,6 +710,22 @@ GET message is
 PUT message is
 `payflow-notification-preferences:set:v1:<merchant>:<sorted comma-separated events>:<timestamp>`.
 
+The monthly report endpoint requires a SEP-10 bearer token for the merchant or
+a fresh ed25519 signature over
+`payflow-monthly-report:v1:<merchant>:<timestamp>`. Reports cover the current
+UTC calendar month to date and are sent only to webhooks subscribed to
+`monthly_report` while that event is enabled in the merchant's notification
+preferences. A repeat request in the same month returns `already_queued`
+without sending another report.
+
+To batch-cancel a deprecated plan, send one merchant-signed transaction XDR
+calling the subscription contract's `end_mandate` function for every active
+mandate to `POST /api/plans/:id/mandates/cancel-all`. The API verifies the
+network, contract, merchant signature and mandate arguments, then submits
+transactions in account-sequence order as a background job. Check progress at
+`GET /api/jobs/:id`; only the merchant that queued the job can read it. Both
+routes accept a SEP-10 bearer token or an API key created with the
+`mandates:write` scope. The body is limited to 8 MB.
 Every mandate carries `next_due_at`, the RFC 3339 time its next charge falls
 due. It is in the past when the charge is overdue, and null when no charge is
 due any more: the mandate is not `Active`, or it has used up `max_charges`.
@@ -786,7 +833,8 @@ deployment that does not scrape them should not expose them.
 | `payflow_indexer_cursor` | gauge | The ledger up to which events have been projected |
 | `payflow_indexer_reorgs_total` | counter | Ledger reorganisations detected and reconciled by the indexer |
 | `payflow_indexer_latest_ledger` | gauge | The latest ledger the RPC node reported |
-| `payflow_indexer_lag` | gauge | How many ledgers the projection trails the network by |
+| `payflow_indexer_lag` | gauge | How many ledgers the projection trails the network by; absent until the latest ledger is known |
+| `payflow_indexer_latest_ledger_timestamp_seconds` | gauge | When the latest ledger was last read (unix seconds); `0` when no read has succeeded yet. An old value means the lag is frozen, not current |
 | `payflow_active_mandates` | gauge | Mandates currently active in the projection |
 | `payflow_active_merchants` | gauge | Merchants with at least one active mandate |
 | `payflow_mrr` | gauge | Monthly recurring revenue of the active mandates, normalised to a 30-day month |
@@ -957,6 +1005,43 @@ lifetime totals of `/summary`.
   from when the indexer saw it, so the report is the chain's own history and
   replaying a ledger range leaves it unchanged.
 
+### Merchant volume per token
+
+`GET /api/merchants/:address/volume` shows how much of each token a merchant
+billed over time, as an array of points:
+
+```json
+[
+  { "date": "2025-01-15", "token": "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC", "volume": "10000000" }
+]
+```
+
+- `granularity` is `hour`, `day` (the default) or `week`. Buckets are UTC
+  calendar periods of the charge's ledger close time. `date` is the bucket
+  start: `2025-01-15` for a day, the Monday's date for a week and
+  `2025-01-15T09:00:00Z` for an hour.
+- `volume` is the gross amount billed in the bucket, the charge amount plus
+  the protocol fee (what the subscribers paid), as a decimal string in the
+  token's smallest unit. A charge's token is its plan's token.
+- `token` keeps one token (a `C...` contract id); without it every token the
+  merchant billed in appears, one point per bucket and token. `from` and `to`
+  bound the range in unix seconds, half-open, and `to` must be after `from`.
+- Only buckets that hold a charge appear, oldest first and by token within a
+  bucket; there is no zero-filling, so an hourly series stays small. `limit`
+  keeps the most recent points (1000 by default and at most).
+
+### Plan charge success rate
+
+Every plan from `GET /api/plans` and `GET /api/plans/:id` carries
+`charge_success_rate_30d`: `settled / (settled + failed)` over the keeper's
+charge attempts (`charge_attempts`) on the plan's mandates in the last 30
+days, a number from 0 to 1. Each attempt counts, so a mandate that fails and
+is retried is counted for each try; an attempt skipped because the vault could
+not cover the charge counts as neither. It is `null` when the window holds no
+settled or failed attempt. The attempts are recorded by the keeper that
+shares this database, and are kept for `CHARGE_ATTEMPT_RETENTION_DAYS`
+(90 by default), longer than the window.
+
 ### Error responses
 
 Every non-2xx response uses one structured envelope, so a client can branch on
@@ -1007,7 +1092,8 @@ HMAC-SHA256 secret used to sign deliveries; treat it as a secret and never
 log it.
 
 A registration may also carry `events`, an array of the event types that
-webhook should receive: `charged`, `charge.failing` and/or `charge.recovered`.
+webhook should receive: `charged`, `charge.failing`, `charge.recovered` and/or
+`monthly_report`.
 Omitting it subscribes the webhook to all three, the behaviour before
 filtering existed. An empty list, an unknown name or a duplicate is a `400
 invalid_request`. A webhook that does not list an event is never enqueued for
@@ -1237,8 +1323,9 @@ try {
 
 Every endpoint is covered: `health`, `plans`, `plan`, `planStats`, `mandates`,
 `mandate`, `charges`, `chargeAttempts`, `due`, `merchantSummary`,
-`merchantForecast`, `merchantSubscribers`, `merchantChurn`, `merchantRevenue`,
-`subscriberSummary`, `subscriberUpcoming`, `stats`, `protocol`, `vault`,
+`merchantForecast`, `merchantSubscribers`, `merchantChurn`, `merchantDailyActiveSubscribers`, `merchantRevenue`,
+`subscriberSummary`, `subscriberUpcoming`, `subscriberUpcomingCharges`,
+`webhookEvents`, `stats`, `protocol`, `vault`,
 `vaultEvents`, and `keeper`.
 The client calls the versioned `/api/v1` paths; `health` stays at the service
 root.
@@ -1336,6 +1423,7 @@ examined without API downtime.
 | `KEEPER_BATCH_SIZE` | `10` | Mandates per `charge_many` call (2–25); keep it at or below the contract's list cap |
 | `KEEPER_MAX_CHARGES_PER_RUN` | `25` | Most mandates one keeper pass settles, across every channel and batch (1–1000). A large backlog is spread over later passes |
 | `INDEXER_INTERVAL_MS` | `10000` | Indexing poll interval |
+| `INDEXER_LAG_ALERT_LEDGERS` | `100` | Log a stdout warning when the projected cursor falls this many ledgers behind the RPC; one warning per lag episode |
 | `INDEXER_BATCH_SIZE` | `8000` | Ledgers one batch reads and applies before the cursor moves (1–8000, the RPC's getEvents window) |
 | `INDEXER_FETCH_CONCURRENCY` | `4` | Ledger batches one pass may fetch at once (max 16). Applied in order; `1` is sequential |
 | `INDEXER_PROGRESS_LEDGERS` | `10000` | Ledgers between two `indexer progress` log lines (cursor, lag, events, ledgers per second); `0` turns them off |
@@ -1365,6 +1453,7 @@ examined without API downtime.
 | `WEBHOOK_MAX_RETRIES` | `5` | Number of webhook retries after the initial delivery attempt (0-100) |
 | `WEBHOOK_CIRCUIT_FAILURE_THRESHOLD` | `5` | Consecutive failures that pause deliveries to one webhook endpoint (1–100) |
 | `WEBHOOK_CIRCUIT_COOLDOWN_S` | `900` | Seconds an open webhook circuit is paused before a half-open retry (1–604800) |
+| `RESPONSE_SIGNING_KEY` | — | HMAC-SHA256 key for `X-Payflow-Response-Signature` on sensitive read responses (vault balances, subscriber receipts). Keep it separate from webhook secrets; unset uses an ephemeral per-process key |
 | `SEP10_SIGNING_KEY` | — | Secret seed of the SEP-10 server account. Unset keeps `/api/auth` disabled |
 | `SEP10_JWT_SECRET` | — | HMAC key for SEP-10 JWTs, at least 32 characters; required with `SEP10_SIGNING_KEY` |
 | `SEP10_HOME_DOMAIN` | — | Home domain of the challenge (`<home domain> auth`); required with `SEP10_SIGNING_KEY` |
@@ -1484,7 +1573,10 @@ requires.
 **Container image.** [`Dockerfile`](Dockerfile) builds a multi-stage image
 (`npm ci && npm run build`, then production dependencies only) that serves the
 API and runs the indexer loop on `node dist/index.js` as a non-root user.
-Pushing a `v*` tag publishes `ghcr.io/mmm-pay/payflow-backend:<version>` via
+Pushing a `vX.Y.Z` tag builds it for `linux/amd64` and `linux/arm64`, scans
+both with Trivy (a fixable `CRITICAL` vulnerability stops the release), and
+publishes `ghcr.io/mmm-pay/payflow-backend` with the semver tags (`X.Y.Z`,
+`X.Y`, `X`) via
 [`.github/workflows/release.yml`](.github/workflows/release.yml):
 
 ```bash
@@ -1492,7 +1584,7 @@ docker run --env-file .env -v payflow_data:/data ghcr.io/mmm-pay/payflow-backend
 ```
 
 For local work, [`docker-compose.yml`](docker-compose.yml) runs the same
-image with `.env` and a named volume (see [Running it in
+image with PostgreSQL next to it (see [Running it in
 Docker](#running-it-in-docker)).
 
 ## Related repositories

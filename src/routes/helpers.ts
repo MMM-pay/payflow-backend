@@ -13,6 +13,9 @@ export const MAX_CHURN_BUCKETS = 120;
 /** Upper bound on the buckets a revenue report may carry. */
 export const MAX_REVENUE_BUCKETS = 1_000;
 
+/** Upper bound on the points a volume series may carry, and the number it carries by default. */
+export const MAX_VOLUME_POINTS = 1_000;
+
 /** Buckets a revenue report carries when the caller does not say: a year of days. */
 export const DEFAULT_REVENUE_BUCKETS = 366;
 

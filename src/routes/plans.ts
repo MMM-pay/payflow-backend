@@ -8,6 +8,7 @@ import {
   listPlans,
   listPlansBySubscribers,
   merchantNamesByAddress,
+  planChargeSuccessRates,
   recordPlanView,
 } from "../lib/queries.ts";
 import type { TokenMetadataService } from "../lib/tokens.ts";
@@ -44,7 +45,9 @@ const tokenSchema = z.string().min(1, "must not be empty").max(128);
  * the token's `symbol` and `decimals` alongside it (resolved from the token
  * contract, cached). When the contract cannot be read those are `null` and the
  * amount stays a string — the endpoint never fails just because RPC is down.
- * Each row also carries the merchant's self-declared display name, or `null`.
+ * Each row also carries the merchant's self-declared display name, or `null`,
+ * and `charge_success_rate_30d`, the share of its keeper charge attempts that
+ * settled over the last 30 days (`null` when there were none).
  */
 export function plansRouter(db: Storage, tokens: TokenMetadataService): Router {
   const r = Router();
@@ -52,12 +55,14 @@ export function plansRouter(db: Storage, tokens: TokenMetadataService): Router {
   /** Join the token metadata and the merchant's display name onto a page of plans. */
   const enrich = async (rows: PlanRow[]): Promise<PlanRow[]> => {
     const names = await merchantNamesByAddress(db, rows.map((row) => row.merchant));
+    const rates = await planChargeSuccessRates(db, rows.map((row) => row.id));
     return Promise.all(
       rows.map(async (row) => ({
         ...row,
         ...(await tokenFields(tokens, row.token)),
         open: row.active === 1,
         merchantName: names.get(row.merchant) ?? null,
+        charge_success_rate_30d: rates.get(row.id) ?? null,
       })),
     );
   };

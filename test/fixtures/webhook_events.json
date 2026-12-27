@@ -1,0 +1,311 @@
+{
+  "events": [
+    {
+      "type": "charged",
+      "description": "A charge on one of the merchant's mandates settled on chain.",
+      "subscribable": true,
+      "schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "charged",
+        "type": "object",
+        "properties": {
+          "event": {
+            "type": "string",
+            "enum": [
+              "charged"
+            ]
+          },
+          "mandate_id": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "subscriber": {
+            "type": "string",
+            "description": "A Stellar account address."
+          },
+          "merchant": {
+            "type": "string",
+            "description": "A Stellar account address."
+          },
+          "amount": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "An integer in the token's smallest unit, as a decimal string."
+          },
+          "fee": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "An integer in the token's smallest unit, as a decimal string."
+          },
+          "ledger": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The ledger the charge was emitted in."
+          }
+        },
+        "required": [
+          "event",
+          "mandate_id",
+          "subscriber",
+          "merchant",
+          "amount",
+          "fee",
+          "ledger"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "type": "charge.failing",
+      "description": "A mandate's consecutive failed charge attempts reached the keeper's streak threshold.",
+      "subscribable": true,
+      "schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "charge.failing",
+        "type": "object",
+        "properties": {
+          "event": {
+            "type": "string",
+            "enum": [
+              "charge.failing"
+            ]
+          },
+          "mandate_id": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "subscriber": {
+            "type": "string",
+            "description": "A Stellar account address."
+          },
+          "merchant": {
+            "type": "string",
+            "description": "A Stellar account address."
+          },
+          "failures": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Consecutive failed charge attempts."
+          },
+          "shortfall": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How much the vault was short by, when that was the cause."
+          },
+          "next_retry_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Unix seconds of the next attempt, if one is scheduled."
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The keeper's code for the failure, when it has one."
+          }
+        },
+        "required": [
+          "event",
+          "mandate_id",
+          "subscriber",
+          "merchant",
+          "failures",
+          "shortfall",
+          "next_retry_at",
+          "error_code"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "type": "charge.recovered",
+      "description": "A charge settled after a `charge.failing` streak.",
+      "subscribable": true,
+      "schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "charge.recovered",
+        "type": "object",
+        "properties": {
+          "event": {
+            "type": "string",
+            "enum": [
+              "charge.recovered"
+            ]
+          },
+          "mandate_id": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "subscriber": {
+            "type": "string",
+            "description": "A Stellar account address."
+          },
+          "merchant": {
+            "type": "string",
+            "description": "A Stellar account address."
+          },
+          "failures": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Consecutive failed charge attempts."
+          },
+          "tx_hash": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The settling transaction."
+          }
+        },
+        "required": [
+          "event",
+          "mandate_id",
+          "subscriber",
+          "merchant",
+          "failures",
+          "tx_hash"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "type": "monthly_report",
+      "description": "The merchant queued a calendar-month summary with `POST /merchants/:address/reports/monthly`; one per merchant per UTC month.",
+      "subscribable": true,
+      "schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "monthly_report",
+        "type": "object",
+        "properties": {
+          "event": {
+            "type": "string",
+            "enum": [
+              "monthly_report"
+            ]
+          },
+          "merchant": {
+            "type": "string",
+            "description": "A Stellar account address."
+          },
+          "month": {
+            "type": "string",
+            "pattern": "^[0-9]{4}-[0-9]{2}$",
+            "description": "The UTC calendar month the report covers."
+          },
+          "mrr": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "An integer in the token's smallest unit, as a decimal string."
+          },
+          "new_subscribers": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Mandates that became active during the month."
+          },
+          "churn": {
+            "type": "object",
+            "description": "Mandates that stopped during the month, by reason.",
+            "properties": {
+              "cancelled": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "ended": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "completed": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "total": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "cancelled",
+              "ended",
+              "completed",
+              "total"
+            ],
+            "additionalProperties": false
+          },
+          "top_plan": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The merchant's plan with the most active subscribers, or null when it has none.",
+            "properties": {
+              "id": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "name": {
+                "type": "string"
+              },
+              "active_subscribers": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "active_subscribers"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "event",
+          "merchant",
+          "month",
+          "mrr",
+          "new_subscribers",
+          "churn",
+          "top_plan"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "type": "ping",
+      "description": "Sent by `POST /webhooks/:id/test`; always delivered, never subscribed to.",
+      "subscribable": false,
+      "schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "ping",
+        "type": "object",
+        "properties": {
+          "event": {
+            "type": "string",
+            "enum": [
+              "ping"
+            ]
+          },
+          "webhook_id": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "merchant": {
+            "type": "string",
+            "description": "A Stellar account address."
+          }
+        },
+        "required": [
+          "event",
+          "webhook_id",
+          "merchant"
+        ],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

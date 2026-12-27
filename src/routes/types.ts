@@ -137,6 +137,13 @@ export interface PlanRow extends TokenFields {
   merchantName?: string | null;
   /** The plan's self-declared payout address. */
   payoutAddress?: string | null;
+  /**
+   * Share of the keeper's charge attempts on this plan's mandates that settled
+   * over the last 30 days: settled / (settled + failed), between 0 and 1.
+   * Skipped attempts (an underfunded vault) count as neither. Null when the
+   * window holds no settled or failed attempt.
+   */
+  charge_success_rate_30d?: number | null;
 }
 
 /**
@@ -154,7 +161,7 @@ export interface MerchantProfile {
   ledger: number;
 }
 
-export type NotificationEvent = "charged" | "charge.failing" | "charge.recovered";
+export type NotificationEvent = "charged" | "charge.failing" | "charge.recovered" | "monthly_report";
 
 export interface MerchantNotificationPreferences {
   merchant: string;
@@ -776,6 +783,14 @@ export interface Cohort {
   retention: CohortRetention[];
 }
 
+/** One day of `GET /merchants/:address/dau`; the response is an array of these. */
+export interface DailyActiveSubscribers {
+  /** The UTC day, `YYYY-MM-DD`. */
+  date: string;
+  /** Distinct subscribers with a mandate active for any part of the day. */
+  active_subscribers: number;
+}
+
 export interface MerchantCohortsResponse {
   merchant: string;
   /** The bucket size cohorts and periods are measured in. */
@@ -821,6 +836,22 @@ export interface MerchantRevenueResponse {
   totals: Omit<RevenueBucket, "bucket">;
 }
 
+/** The sizes a volume series can be grouped by. */
+export type VolumeGranularity = "hour" | "day" | "week";
+
+/** One point of a merchant's per-token volume series. */
+export interface VolumePoint {
+  /**
+   * The start of the bucket, in UTC: `2025-01-15` for a day, the Monday's date
+   * (`2025-01-13`) for a week and `2025-01-15T09:00:00Z` for an hour.
+   */
+  date: string;
+  /** The token's contract id. */
+  token: string;
+  /** What was billed in the bucket (charge amount plus fee), token's smallest unit. */
+  volume: string;
+}
+
 export interface UpcomingCharge {
   mandateId: number;
   merchant: string;
@@ -837,6 +868,34 @@ export interface UpcomingChargesResponse {
   totalUpcoming: string;
   truncated: boolean;
   assumptions: string[];
+}
+
+/** One entry of `GET /webhooks/events`. */
+export interface WebhookEventCatalogueEntry {
+  /** The `event` value of a delivery body. */
+  type: string;
+  description: string;
+  /** Whether a webhook can opt in or out of it with `events`. */
+  subscribable: boolean;
+  /** JSON Schema draft-07 for the delivery body. */
+  schema: Record<string, unknown>;
+}
+
+export interface WebhookEventsResponse {
+  events: WebhookEventCatalogueEntry[];
+}
+
+/** One entry of `GET /subscribers/:address/upcoming-charges`. */
+export interface SubscriberUpcomingCharge {
+  mandate_id: number;
+  /** The plan's name; empty when the plan has none. */
+  plan_name: string;
+  /** Gross amount per charge, token's smallest unit. */
+  amount: string;
+  /** Token contract id. */
+  token: string;
+  /** Unix seconds the charge is expected. */
+  expected_at: number;
 }
 
 /** A registered webhook destination for charge events, returned to the
@@ -988,6 +1047,19 @@ export interface StatsResponse {
   /** Count of distinct merchants with at least one active mandate. */
   activeMerchants: number;
   lastIndexedLedger: number;
+  /** Same figure as `activeMandates`. */
+  total_active_mandates: number;
+  /**
+   * Gross charge volume over the last 30 days as a decimal in token units
+   * (seven decimals). Charges are summed across tokens at par: the backend
+   * has no price feed, so this is a USD figure only when every token is a
+   * USD-pegged stablecoin.
+   */
+  total_volume_usd_30d: string;
+  /** Distinct merchants that have created a plan. */
+  total_merchants: number;
+  /** Same figure as `lastIndexedLedger`. */
+  indexed_through_ledger: number;
 }
 
 export type HealthStatus = "starting" | "ok" | "catching_up";
@@ -1104,7 +1176,7 @@ export interface MerchantApiKey {
   keyPrefix: string;
   name: string;
   /** The operations this key permits; currently only "read". */
-  scopes: string[];
+  scopes: MerchantApiKeyScope[];
   /** Unix seconds. */
   createdAt: number;
   /** Unix seconds of the last authenticated request; null if never used. */
@@ -1112,6 +1184,8 @@ export interface MerchantApiKey {
 }
 
 /** `POST /merchants/:address/keys`: the new key, returned this once only. */
+export type MerchantApiKeyScope = "read" | "mandates:write";
+
 export interface ApiKeyCreateResponse extends MerchantApiKey {
   /** The full raw API key. Store it now — it cannot be recovered later. */
   key: string;

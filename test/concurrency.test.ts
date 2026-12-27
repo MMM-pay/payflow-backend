@@ -1,3 +1,4 @@
+import "./write-nonce.ts";
 import assert from "node:assert/strict";
 import { test, describe, before, after } from "node:test";
 import type { Server } from "node:http";
@@ -33,7 +34,12 @@ const testnet: NetworkConfig = {
 
 const config = { CORS_ORIGIN: "*" } as unknown as Config;
 
-const ALL_EVENTS: NotificationEvent[] = ["charged", "charge.failing", "charge.recovered"];
+const ALL_EVENTS: NotificationEvent[] = [
+  "charged",
+  "charge.failing",
+  "charge.recovered",
+  "monthly_report",
+];
 const EVENT_SETS: NotificationEvent[][] = [
   ["charged"],
   ["charge.failing", "charge.recovered"],

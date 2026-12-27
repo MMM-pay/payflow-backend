@@ -1,0 +1,10 @@
+{
+  "description": "Response-time SLO enforced by the perf CI job (npm run perf). Each endpoint is requested `requests` times, one request at a time after `warmup` unmeasured requests, against a deterministic seeded database. The job fails when an endpoint's p99 exceeds its p99Ms, or when any response is not a 2xx. Tune the limits here; CONTRIBUTING.md explains how they were chosen.",
+  "requests": 300,
+  "warmup": 30,
+  "endpoints": [
+    { "name": "GET /plans", "path": "/api/v1/plans", "p99Ms": 200 },
+    { "name": "GET /mandates", "path": "/api/v1/mandates", "p99Ms": 200 },
+    { "name": "GET /merchants/:address/revenue", "path": "/api/v1/merchants/{merchant}/revenue?bucket=day", "p99Ms": 500 }
+  ]
+}

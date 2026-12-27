@@ -1,6 +1,7 @@
 import { extname } from "node:path";
 import { BASE_FEE, StrKey } from "@stellar/stellar-sdk";
 import { z } from "zod";
+import { logger } from "./lib/logger.ts";
 import { isValidWebhookEncryptionKey } from "./lib/webhook-secrets.ts";
 
 /** Split a comma-separated URL list, dropping blanks and duplicates. */
@@ -325,6 +326,8 @@ const schema = z.object({
     .transform((v) => v === "true"),
 
   INDEXER_INTERVAL_MS: z.coerce.number().int().positive().default(10_000),
+  /** Emit a stdout warning when the projected cursor is at least this far behind the RPC. */
+  INDEXER_LAG_ALERT_LEDGERS: z.coerce.number().int().positive().default(100),
   /**
    * Ledgers between two `indexer progress` log lines when none is configured. */
   INDEXER_POLL_INTERVAL_MS: z.coerce.number().int().positive().default(5_000),
@@ -529,6 +532,19 @@ const schema = z.object({
   WEBHOOK_CIRCUIT_FAILURE_THRESHOLD: z.coerce.number().int().min(1).max(100).default(5),
   /** Seconds an open webhook circuit remains paused before a half-open probe. */
   WEBHOOK_CIRCUIT_COOLDOWN_S: z.coerce.number().int().min(1).max(604_800).default(900),
+
+  /**
+   * HMAC-SHA256 key for response signatures on sensitive read endpoints
+   * (#467), sent as `X-Payflow-Response-Signature: sha256=<hex>`. Keep it
+   * separate from every webhook signing secret. Leave empty to use a fresh
+   * random per-process key, which keeps the header present but cannot be
+   * verified by clients across restarts or instances.
+   */
+  RESPONSE_SIGNING_KEY: z
+    .string()
+    .optional()
+    .transform((value) => (value === "" ? undefined : value))
+    .refine((value) => value === undefined || value.length <= 4_096, "must be at most 4096 characters"),
 
   /**
    * SEP-10 sign-in (`GET`/`POST /api/auth`). The server account's secret seed

@@ -8,7 +8,7 @@ import { asStorage } from "../src/lib/store/index.ts";
 import { createApp } from "../src/app.ts";
 import { Indexer } from "../src/indexer.ts";
 import { Keeper, type KeeperRpc } from "../src/keeper.ts";
-import { metrics, MetricsRegistry, publishBuildInfo, publishBusinessMetrics, DEFAULT_MAX_SERIES } from "../src/lib/metrics.ts";
+import { metrics, MetricsRegistry, publishBuildInfo, publishBusinessMetrics, publishIndexerMetrics, DEFAULT_MAX_SERIES } from "../src/lib/metrics.ts";
 import type { Config, NetworkConfig } from "../src/config.ts";
 
 /**
@@ -211,6 +211,159 @@ describe("GET /metrics", () => {
     assert.match(body, /payflow_indexer_cursor\{network="testnet"\} 1000/);
     assert.match(body, /payflow_indexer_latest_ledger\{network="testnet"\} 1010/);
     assert.match(body, /payflow_indexer_lag\{network="testnet"\} 10/);
+  });
+});
+
+describe("the indexer lag metric (#239)", () => {
+  const labels = { network: "testnet" };
+  const LAG = /^payflow_indexer_lag\{network="testnet"\} (\d+)$/m;
+  const SEEN = /^payflow_indexer_latest_ledger_timestamp_seconds\{network="testnet"\} (\d+)$/m;
+
+  /** Scrape an app built around `indexer`, with the registry empty at the start. */
+  async function withApp(
+    indexer: Indexer,
+    overrides: Partial<Config>,
+    run: (scrape: (init?: RequestInit) => Promise<{ status: number; body: string }>) => Promise<void>,
+  ): Promise<void> {
+    metrics.reset();
+    const own = openDatabase(":memory:");
+    const app = createApp([{ config: testnet, db: own, indexer: indexer.status }], {
+      ...config,
+      METRICS_ENABLED: true,
+      ...overrides,
+    } as Config);
+    const local = await new Promise<Server>((resolve) => {
+      const s = app.listen(0, () => resolve(s));
+    });
+    const addr = local.address();
+    const url = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}/metrics`;
+    try {
+      await run(async (init) => {
+        const res = await fetch(url, init);
+        return { status: res.status, body: await res.text() };
+      });
+    } finally {
+      local.close();
+      own.close();
+      metrics.reset();
+    }
+  }
+
+  const unreachable = {
+    getLatestLedger: async () => {
+      throw new Error("rpc unavailable");
+    },
+  } as never;
+
+  test("an indexer that has not run exports no lag rather than a lag of zero", async () => {
+    const indexer = new Indexer(openDatabase(":memory:"), unreachable, testnet);
+    await withApp(indexer, {}, async (scrape) => {
+      const { status, body } = await scrape();
+      assert.equal(status, 200);
+      assert.doesNotMatch(body, LAG);
+      assert.doesNotMatch(body, SEEN);
+    });
+  });
+
+  test("an RPC that never answered leaves the lag absent and the head timestamp at zero", async () => {
+    const indexer = new Indexer(openDatabase(":memory:"), unreachable, testnet);
+    await withApp(indexer, {}, async (scrape) => {
+      await assert.rejects(indexer.tick(), /rpc unavailable/);
+      const { body } = await scrape();
+      assert.doesNotMatch(body, LAG);
+      assert.equal(SEEN.exec(body)?.[1], "0");
+    });
+  });
+
+  test("an RPC that stops answering freezes the head timestamp along with the lag", async () => {
+    let down = false;
+    const node = fakeRpc(100, 1, []) as { getLatestLedger: () => Promise<never> };
+    const answer = node.getLatestLedger;
+    node.getLatestLedger = async () => {
+      if (down) throw new Error("rpc unavailable");
+      return answer();
+    };
+    const indexer = new Indexer(openDatabase(":memory:"), node as never, testnet);
+    await withApp(indexer, {}, async (scrape) => {
+      const before = Math.floor(Date.now() / 1000);
+      await indexer.tick();
+      const seen = Number(SEEN.exec((await scrape()).body)?.[1]);
+      assert.ok(seen >= before && seen <= Date.now() / 1000, `${seen} is the time of the pass`);
+
+      down = true;
+      indexer.status.latestSeenAt = 1_000;
+      await assert.rejects(indexer.tick(), /rpc unavailable/);
+      const { body } = await scrape();
+      assert.equal(LAG.exec(body)?.[1], "0");
+      assert.equal(SEEN.exec(body)?.[1], "1000");
+    });
+  });
+
+  test("a paused indexer does not refresh the head timestamp", async () => {
+    const indexer = new Indexer(openDatabase(":memory:"), fakeRpc(100, 1, []), testnet);
+    await withApp(indexer, {}, async (scrape) => {
+      await indexer.tick();
+      indexer.status.latestSeenAt = 1_000;
+      indexer.pause();
+      await indexer.tick();
+      assert.equal(SEEN.exec((await scrape()).body)?.[1], "1000");
+      indexer.resume();
+      await indexer.tick();
+      assert.ok(Number(SEEN.exec((await scrape()).body)?.[1]) > 1_000);
+    });
+  });
+
+  test("a scrape during the first pass after a restart measures from the stored cursor", async () => {
+    const own = openDatabase(":memory:");
+    own.prepare("INSERT OR REPLACE INTO cursor (id, last_ledger) VALUES (1, 900)").run();
+    const node = fakeRpc(1_000, 1, []) as { getEvents: () => Promise<never> };
+    let during: string | undefined;
+    let scrapeNow: () => Promise<{ body: string }>;
+    node.getEvents = async () => {
+      during ??= (await scrapeNow()).body;
+      return { events: [] } as never;
+    };
+    const indexer = new Indexer(own, node as never, testnet);
+    await withApp(indexer, {}, async (scrape) => {
+      scrapeNow = scrape;
+      await indexer.tick();
+      assert.equal(LAG.exec(during ?? "")?.[1], "100");
+      assert.equal(LAG.exec((await scrape()).body)?.[1], "0");
+    });
+  });
+
+  test("a failed event fetch still reports the lag it leaves behind", async () => {
+    const node = fakeRpc(1_000, 1, []) as { getEvents: () => Promise<never> };
+    node.getEvents = async () => {
+      throw new Error("getEvents failed");
+    };
+    const indexer = new Indexer(openDatabase(":memory:"), node as never, testnet);
+    await withApp(indexer, {}, async (scrape) => {
+      await assert.rejects(indexer.tick(), /getEvents failed/);
+      assert.equal(LAG.exec((await scrape()).body)?.[1], "999");
+    });
+  });
+
+  test("the lag is never negative when the RPC reports an older head", () => {
+    metrics.reset();
+    publishIndexerMetrics({ cursor: 120, latest: 100 }, "testnet");
+    assert.equal(metrics.value("indexer_lag", labels), 0);
+    metrics.reset();
+  });
+
+  test("the scrape needs no credentials, and credentials do not reveal it while disabled", async () => {
+    const indexer = new Indexer(openDatabase(":memory:"), unreachable, testnet);
+    const token = "t".repeat(32);
+    const init = { headers: { authorization: `Bearer ${token}` } };
+    await withApp(indexer, { ADMIN_TOKEN: token }, async (scrape) => {
+      assert.equal((await scrape()).status, 200);
+      assert.equal((await scrape({ headers: { authorization: "Bearer wrong" } })).status, 200);
+    });
+    await withApp(indexer, { ADMIN_TOKEN: token, METRICS_ENABLED: false }, async (scrape) => {
+      const { status, body } = await scrape(init);
+      assert.equal(status, 404);
+      assert.doesNotMatch(body, /payflow_indexer/);
+    });
   });
 });
 

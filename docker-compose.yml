@@ -1,30 +1,115 @@
-# Local development with Docker.
+# The whole stack for local development: PostgreSQL, the API, the indexer, and
+# optionally the settlement keeper and a Redis cache. One process per role,
+# the way a deployment runs them (`RUN_API`, `RUN_INDEXER` and `RUN_KEEPER`
+# pick what each container does).
 #
-#   cp .env.example .env    # the file already points at the testnet contracts
-#   docker compose up       # builds the image and runs the API on :8080
-#   docker compose logs -f api
+#   cp .env.example .env     # already points at the deployed testnet contracts
+#   docker compose up        # builds the image; starts PostgreSQL, the API on
+#                            # :8080 and the indexer, and waits until they are up
+#   docker compose logs -f api indexer
 #
-# The projection lives in a named volume, so the container can be recreated
-# without losing the indexer's cursor: the indexer picks up where it left off
-# instead of replaying the whole chain.
+# What a plain `docker compose up` starts always reaches a healthy state. The
+# parts that need something from you are profiles:
+#
+#   docker compose --profile keeper up
+#       also runs the keeper. It needs KEEPER_SECRET in .env (the key of the
+#       account that pays the fees to settle due mandates); without one it
+#       has nothing to do and exits, which is why it is not on by default.
+#
+#   REDIS_URL=redis://redis:6379 docker compose --profile redis up
+#       also runs Redis and points the API and the indexer at it as the shared
+#       cache. Without REDIS_URL they keep an in-memory cache.
+#
+# `docker compose down` keeps the database in the `pgdata` volume, so the
+# indexer picks up where it left off; `docker compose down -v` removes it.
+#
+# The PostgreSQL credentials below are for this local stack only.
+
+x-payflow: &payflow
+  # One image for every role; only `api` builds it, the others reuse it.
+  image: payflow-backend:local
+  pull_policy: never
+  # The service reads its configuration from the environment; .env holds it.
+  # The file is optional so that `docker compose config` works before the
+  # first `cp .env.example .env`; the defaults then point at testnet.
+  env_file:
+    - path: .env
+      required: false
+  environment: &payflow-env
+    # Wins over a DATABASE_URL in .env: every service uses the stack's own database.
+    DATABASE_URL: postgres://payflow:payflow@postgres:5432/payflow
+    REDIS_URL: ${REDIS_URL:-}
+  restart: unless-stopped
+  depends_on:
+    postgres:
+      condition: service_healthy
+
 services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: payflow
+      POSTGRES_PASSWORD: payflow
+      POSTGRES_DB: payflow
+    # Bound to this machine only; set POSTGRES_PORT if 5432 is taken.
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U payflow -d payflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  # Serves the HTTP API. The image's own HEALTHCHECK asks GET /health.
   api:
+    <<: *payflow
     build:
       context: .
       dockerfile: Dockerfile
-    image: payflow-backend:local
-    # The service reads its configuration from the environment; .env holds it.
-    env_file:
-      - .env
     environment:
-      # The database is on the volume, not in the image.
-      DATABASE_PATH: /data/payflow.db
+      <<: *payflow-env
+      RUN_INDEXER: "false"
+      RUN_KEEPER: "false"
       PORT: "8080"
     ports:
       - "8080:8080"
-    volumes:
-      - payflow-data:/data
+
+  # Follows the chain and writes the projection. It serves no HTTP, so the
+  # image's HEALTHCHECK, which asks for /health, does not apply to it; the API's
+  # GET /ready reports how far behind the network the projection is.
+  indexer:
+    <<: *payflow
+    environment:
+      <<: *payflow-env
+      RUN_API: "false"
+      RUN_KEEPER: "false"
+    healthcheck:
+      disable: true
+
+  # Settles due mandates. Needs KEEPER_SECRET in .env, hence the profile.
+  keeper:
+    <<: *payflow
+    profiles: ["keeper"]
+    environment:
+      <<: *payflow-env
+      RUN_API: "false"
+      RUN_INDEXER: "false"
+    healthcheck:
+      disable: true
+
+  # Optional shared cache for merchant summaries and token metadata.
+  redis:
+    image: redis:7
+    profiles: ["redis"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
     restart: unless-stopped
 
 volumes:
-  payflow-data:
+  pgdata:

@@ -20,6 +20,7 @@ import type {
   ChargePage,
   DeadLetterPage,
   ChurnBucketSize,
+  DailyActiveSubscribers,
   DuePage,
   ForecastResponse,
   HealthResponse,
@@ -42,11 +43,15 @@ import type {
   SubscriberDashboard,
   SubscriberErasure,
   SubscriberSummary,
+  SubscriberUpcomingCharge,
   TokenMetadata,
   TokenPage,
   UpcomingChargesResponse,
+  WebhookEventsResponse,
   VaultBalancePage,
   VaultEventPage,
+  VolumeGranularity,
+  VolumePoint,
   WebhookDeliveriesResponse,
   WebhookListResponse,
   WebhookRegistration,
@@ -73,6 +78,7 @@ export type {
   ChurnBucket,
   DeadLetterPage,
   ChurnBucketSize,
+  DailyActiveSubscribers,
   DueMandateRow,
   DuePage,
   ForecastResponse,
@@ -112,12 +118,16 @@ export type {
   TokenPage,
   TokenRevenue,
   UpcomingCharge,
+  SubscriberUpcomingCharge,
   UpcomingChargesResponse,
+  WebhookEventsResponse,
   V2Response,
   VaultBalance,
   VaultBalancePage,
   VaultEventPage,
   VaultEventRow,
+  VolumeGranularity,
+  VolumePoint,
   WebhookDeliveriesResponse,
   WebhookListResponse,
   WebhookRegistration,
@@ -227,6 +237,35 @@ function rateLimitOf(headers: Headers): RateLimitInfo {
   };
 }
 
+/** Write methods that must carry the replay-prevention headers. */
+const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+/** A fresh random nonce for one write request. */
+function writeNonce(): string {
+  const c = globalThis.crypto;
+  if (c && typeof c.randomUUID === "function") return c.randomUUID();
+  return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+/** Merge the required replay headers into a write request's headers. */
+function withWriteNonce(headers?: HeadersInit): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (headers instanceof Headers) {
+    headers.forEach((value, key) => { out[key] = value; });
+  } else if (Array.isArray(headers)) {
+    for (const [key, value] of headers) out[key] = value;
+  } else if (headers) {
+    Object.assign(out, headers);
+  }
+  if (out["x-payflow-nonce"] === undefined && out["X-Payflow-Nonce"] === undefined) {
+    out["x-payflow-nonce"] = writeNonce();
+  }
+  if (out["x-payflow-timestamp"] === undefined && out["X-Payflow-Timestamp"] === undefined) {
+    out["x-payflow-timestamp"] = String(Math.floor(Date.now() / 1_000));
+  }
+  return out;
+}
+
 /** Raised when the API answers with a non-2xx status. */
 export class PayflowApiError extends Error {
   readonly status: number;
@@ -269,7 +308,11 @@ export class PayflowClient {
   }
 
   private async request<T>(url: URL, init?: RequestInit): Promise<T> {
-    const res = await this.fetchImpl(url.toString(), init);
+    const method = (init?.method ?? "GET").toUpperCase();
+    const withHeaders = WRITE_METHODS.has(method)
+      ? { ...init, method, headers: withWriteNonce(init?.headers) }
+      : init;
+    const res = await this.fetchImpl(url.toString(), withHeaders);
     const text = await res.text();
     let body: unknown = null;
     if (text) {
@@ -288,7 +331,7 @@ export class PayflowClient {
   private async post<T>(path: string, payload: unknown): Promise<T> {
     const res = await this.fetchImpl(this.baseUrl + path, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: withWriteNonce({ "content-type": "application/json" }),
       body: JSON.stringify(payload),
     });
     const text = await res.text();
@@ -309,7 +352,7 @@ export class PayflowClient {
   private put<T>(path: string, body: unknown): Promise<T> {
     return this.request<T>(new URL(this.baseUrl + path), {
       method: "PUT",
-      headers: { "content-type": "application/json" },
+      headers: withWriteNonce({ "content-type": "application/json" }),
       body: JSON.stringify(body),
     });
   }
@@ -456,6 +499,22 @@ export class PayflowClient {
   }
 
   /**
+   * Distinct subscribers with an active mandate on each UTC day, oldest first.
+   *
+   * `from` and `to` are unix seconds or ISO 8601 dates, at most 90 days apart;
+   * without them the report covers the last 30 days.
+   */
+  merchantDailyActiveSubscribers(
+    address: string,
+    query: { from?: number | string; to?: number | string } = {},
+  ): Promise<DailyActiveSubscribers[]> {
+    return this.get<DailyActiveSubscribers[]>(
+      `${API_PATH}/merchants/${encodeURIComponent(address)}/dau`,
+      query,
+    );
+  }
+
+  /**
    * The merchant's revenue over time: gross, fee and net per time bucket.
    *
    * `from` and `to` bound the range in unix seconds; without them the
@@ -467,6 +526,26 @@ export class PayflowClient {
   ): Promise<MerchantRevenueResponse> {
     return this.get<MerchantRevenueResponse>(
       `${API_PATH}/merchants/${encodeURIComponent(address)}/revenue`,
+      query,
+    );
+  }
+
+  /**
+   * How much of each token the merchant billed over time: one `{ date, token,
+   * volume }` point per bucket and token that holds a charge, oldest first.
+   */
+  merchantVolume(
+    address: string,
+    query: {
+      token?: string;
+      from?: number;
+      to?: number;
+      granularity?: VolumeGranularity;
+      limit?: number;
+    } = {},
+  ): Promise<VolumePoint[]> {
+    return this.get<VolumePoint[]>(
+      `${API_PATH}/merchants/${encodeURIComponent(address)}/volume`,
       query,
     );
   }
@@ -498,6 +577,18 @@ export class PayflowClient {
       `${API_PATH}/subscribers/${encodeURIComponent(address)}/upcoming`,
       days !== undefined ? { days } : undefined,
     );
+  }
+
+  /** The subscriber's next three charges across all active mandates, soonest first. */
+  subscriberUpcomingCharges(address: string): Promise<SubscriberUpcomingCharge[]> {
+    return this.get<SubscriberUpcomingCharge[]>(
+      `${API_PATH}/subscribers/${encodeURIComponent(address)}/upcoming-charges`,
+    );
+  }
+
+  /** Every webhook event type with the JSON Schema (draft-07) of its delivery body. */
+  webhookEvents(): Promise<WebhookEventsResponse> {
+    return this.get<WebhookEventsResponse>(`${API_PATH}/webhooks/events`);
   }
 
   /**

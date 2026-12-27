@@ -10,12 +10,15 @@ import {
   getMerchantChurn,
   getMerchantCohorts,
   getMerchantRevenue,
+  getMerchantVolume,
   listMerchantTokenRevenue,
 } from "../lib/queries.ts";
 import { listMerchantSubscribersPage } from "../lib/pagination.ts";
+import { DAY_S, getDailyActiveSubscribers } from "../lib/active-subscribers.ts";
 import { churnBucketSize } from "../lib/churn.ts";
 import { sendApiError } from "./errors.ts";
 import type {
+  DailyActiveSubscribers,
   ForecastResponse,
   MerchantChurnResponse,
   MerchantCohortsResponse,
@@ -25,6 +28,7 @@ import type {
   MerchantSubscribersResponse,
   MerchantSummary,
   MerchantUnpaidResponse,
+  VolumePoint,
 } from "./types.ts";
 import {
   decodeSortCursor,
@@ -33,12 +37,16 @@ import {
   limitOf,
   MAX_CHURN_BUCKETS,
   MAX_REVENUE_BUCKETS,
+  MAX_VOLUME_POINTS,
 } from "./helpers.ts";
 import { z } from "zod";
 import {
   addressSchema,
   bucketSchema,
+  contractIdSchema,
+  dateBoundSchema,
   daysSchema,
+  granularitySchema,
   limitSchema,
   present,
   queryOnly,
@@ -91,7 +99,6 @@ export class MerchantSummaryCache {
 
 export const defaultMerchantSummaryCache = new MerchantSummaryCache();
 
-const DAY_S = 86_400;
 /** Rows read per query while streaming the charges CSV. */
 const CSV_PAGE = 500;
 /** Every token Payflow settles in has seven decimals, as XLM does. */
@@ -128,6 +135,10 @@ const MAX_FORECAST_DAYS = 365;
 const MAX_CHURN_WINDOW_DAYS = 3_650;
 /** Buckets reported by the churn endpoint, and cohorts by the cohort endpoint, when the caller does not say. */
 const DEFAULT_CHURN_BUCKETS = 12;
+/** Longest range the daily active subscriber report covers. */
+const MAX_DAU_DAYS = 90;
+/** Days it reports when the caller gives no `from`. */
+const DEFAULT_DAU_DAYS = 30;
 const churnWindowDaysSchema = daysSchema.refine(
   (days) => days <= MAX_CHURN_WINDOW_DAYS,
   `must be at most ${MAX_CHURN_WINDOW_DAYS}`,
@@ -291,6 +302,49 @@ export function merchantsRouter(
   });
 
   /**
+   * `GET /merchants/:address/dau?from=&to=`: distinct subscribers with an
+   * active mandate on each UTC day, oldest first, days without any included.
+   *
+   * The range is half-open and at most 90 days long. `to` defaults to now and
+   * `from` to 30 days ending with `to`'s day. Days that have not begun are
+   * left out: nobody knows yet who will be active on them.
+   */
+  r.get("/merchants/:address/dau", queryOnly("from", "to"), async (req, res) => {
+    const address = validate(req, res, "address", addressSchema, req.params.address);
+    if (!address.ok) return;
+    const from = validate(req, res, "from", dateBoundSchema("from").optional(), present(req.query.from));
+    if (!from.ok) return;
+    const to = validate(req, res, "to", dateBoundSchema("to").optional(), present(req.query.to));
+    if (!to.ok) return;
+
+    const now = Math.floor(Date.now() / 1000);
+    const end = to.value ?? now;
+    const start =
+      from.value ?? Math.max(0, (Math.floor((end - 1) / DAY_S) - DEFAULT_DAU_DAYS + 1) * DAY_S);
+    // A `from` in the future without a `to` is a valid, empty range.
+    if (to.value !== undefined && end <= start) {
+      sendApiError(res, req, 400, "invalid_request", undefined, [
+        { path: "to", message: "must be after from" },
+      ]);
+      return;
+    }
+    if (end - start > MAX_DAU_DAYS * DAY_S) {
+      sendApiError(res, req, 400, "invalid_request", undefined, [
+        { path: "from", message: `the range must be at most ${MAX_DAU_DAYS} days` },
+      ]);
+      return;
+    }
+
+    const body: DailyActiveSubscribers[] = await getDailyActiveSubscribers(
+      db,
+      address.value,
+      start,
+      Math.min(end, now),
+    );
+    res.json(body);
+  });
+
+  /**
    * `GET /merchants/:address/churn?bucket=month&days=30`: how many mandates
    * started and departed in each time bucket, plus cancellations over the
    * trailing window divided by mandates active at its start.
@@ -361,6 +415,60 @@ export function merchantsRouter(
     );
     res.json(body);
   });
+
+  /**
+   * `GET /merchants/:address/volume?token=&from=&to=&granularity=day`: how
+   * much of each token the merchant billed over time, as an array of
+   * `{ date, token, volume }`.
+   *
+   * `volume` is the gross amount (charge plus protocol fee) of the settled
+   * charges in the bucket, in the token's smallest unit. `granularity` is
+   * `hour`, `day` (the default) or `week`; the buckets are UTC calendar
+   * periods of the ledger close time. `token` keeps one token, `from` and
+   * `to` bound the range in unix seconds (half-open) and `limit` keeps the
+   * most recent points. Only buckets with charges appear.
+   */
+  r.get(
+    "/merchants/:address/volume",
+    queryOnly("token", "from", "to", "granularity", "limit"),
+    async (req, res) => {
+      const address = validate(req, res, "address", addressSchema, req.params.address);
+      if (!address.ok) return;
+      const token = validate(req, res, "token", contractIdSchema.optional(), present(req.query.token));
+      if (!token.ok) return;
+      const from = validate(req, res, "from", unixSecondsSchema.optional(), present(req.query.from));
+      if (!from.ok) return;
+      const to = validate(req, res, "to", unixSecondsSchema.optional(), present(req.query.to));
+      if (!to.ok) return;
+      const granularity = validate(
+        req,
+        res,
+        "granularity",
+        granularitySchema.optional(),
+        present(req.query.granularity),
+      );
+      if (!granularity.ok) return;
+      const limit = validate(req, res, "limit", limitSchema.optional(), present(req.query.limit));
+      if (!limit.ok) return;
+      if (from.value !== undefined && to.value !== undefined && to.value <= from.value) {
+        sendApiError(res, req, 400, "invalid_request", undefined, [
+          { path: "to", message: "must be after from" },
+        ]);
+        return;
+      }
+
+      const body: VolumePoint[] = await getMerchantVolume(
+        db,
+        address.value,
+        granularity.value ?? "day",
+        { token: token.value, from: from.value, to: to.value },
+        limit.value === undefined
+          ? MAX_VOLUME_POINTS
+          : Math.min(limit.value, MAX_VOLUME_POINTS),
+      );
+      res.json(body);
+    },
+  );
 
   /**
    * `GET /merchants/:address/charges.csv?from=&to=`: every settled charge

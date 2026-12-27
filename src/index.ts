@@ -20,6 +20,7 @@ import { logger } from "./lib/logger.ts";
 import { drain, every, serial, type Loop } from "./lib/loop.ts";
 import { Reconciler } from "./reconcile.ts";
 import { initTelemetry, withSpan } from "./lib/telemetry.ts";
+import { IndexerLagAlert } from "./lib/indexer-lag-alert.ts";
 
 const config = loadConfig();
 const stopTelemetry = initTelemetry(config.OTEL_EXPORTER_OTLP_ENDPOINT);
@@ -56,6 +57,9 @@ const runtimes = await Promise.all(networks.map(async (network) => {
   if (!config.WEBHOOK_ENCRYPTION_KEY) {
     throw new Error("WEBHOOK_ENCRYPTION_KEY is required to run the webhook dispatcher");
   }
+  const lagAlert = new IndexerLagAlert(config.INDEXER_LAG_ALERT_LEDGERS, (progress) => {
+    logger.warn({ network: network.name, ...progress }, "indexer ledger lag alert");
+  });
   const dispatcher = new WebhookDispatcher({
     db,
     events: indexer.events,
@@ -70,6 +74,7 @@ const runtimes = await Promise.all(networks.map(async (network) => {
   const runPass = serial(async () => {
     try {
       const r = await withSpan(`indexer.pass.${network.name}`, () => indexer.tick());
+      lagAlert.check(r.cursor, r.latest);
       indexer.status.lastRunAt = Date.now();
       indexer.status.lastError = null;
       if (r.applied > 0) {
@@ -240,7 +245,8 @@ const adminHooks: AdminHooks = {
     const db = defaultRuntime.db;
     return db.all(
       `SELECT id, action, subject, details, success, error_msg as errorMsg,
-        created_at as createdAt FROM audit_logs ORDER BY created_at DESC LIMIT ?`,
+        created_at as createdAt, actor, resource, timestamp, ip_address as ipAddress, result
+        FROM audit_logs ORDER BY created_at DESC LIMIT ?`,
       [limit],
     );
   },
@@ -315,6 +321,7 @@ if (runApi) {
       indexer: rt.indexer.status,
       summaryCache: rt.summaryCache,
       rpc: rt.server,
+      transactionRpc: rt.server,
       tokens: rt.tokens,
       webhooks: rt.dispatcher,
       auth: rt.auth,

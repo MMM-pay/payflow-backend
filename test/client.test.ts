@@ -180,7 +180,7 @@ describe("typed api client", () => {
       timestamp,
       signature: getSignature,
     });
-    assert.deepEqual(initial.events, ["charged", "charge.failing", "charge.recovered"]);
+    assert.deepEqual(initial.events, ["charged", "charge.failing", "charge.recovered", "monthly_report"]);
     assert.equal(initial.updatedAt, null);
 
     const events: NotificationEvent[] = ["charged"];
@@ -210,6 +210,15 @@ describe("typed api client", () => {
     assert.equal(churn.buckets[0]?.started, 1);
     assert.equal(churn.totals.started, 1);
     assert.equal(churn.totals.net, 1);
+  });
+
+  test("fetches the merchant's daily active subscribers", async () => {
+    const days = await client.merchantDailyActiveSubscribers(MERCHANT, {
+      from: "2025-01-01",
+      to: "2025-01-03",
+    });
+    assert.deepEqual(days.map((d) => d.date), ["2025-01-01", "2025-01-02", "2025-01-03"]);
+    assert.ok(days.every((d) => Number.isInteger(d.active_subscribers)));
   });
 
   test("fetches the merchant revenue report", async () => {

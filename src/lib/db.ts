@@ -255,6 +255,37 @@ CREATE TABLE IF NOT EXISTS merchant_notification_preferences (
   updated_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS merchant_monthly_report_receipts (
+  merchant   TEXT NOT NULL,
+  month      TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (merchant, month)
+);
+
+CREATE TABLE IF NOT EXISTS merchant_jobs (
+  id         TEXT    PRIMARY KEY,
+  merchant   TEXT    NOT NULL,
+  plan_id    INTEGER NOT NULL,
+  status     TEXT    NOT NULL,
+  lease_owner TEXT,
+  lease_until INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS merchant_jobs_status ON merchant_jobs(status, created_at);
+
+CREATE TABLE IF NOT EXISTS merchant_job_transactions (
+  job_id         TEXT    NOT NULL,
+  mandate_id     INTEGER NOT NULL,
+  transaction_xdr TEXT   NOT NULL,
+  position       INTEGER NOT NULL,
+  status         TEXT    NOT NULL,
+  tx_hash        TEXT,
+  error          TEXT,
+  updated_at     INTEGER NOT NULL,
+  PRIMARY KEY (job_id, mandate_id)
+);
+
 -- Right-to-erasure ledger. Operational state: kept across projection
 -- rebuilds so a replay cannot resurrect a subscriber's erased rows. The
 -- subscriber id is retained only to keep the erasure applied.
@@ -274,7 +305,7 @@ CREATE TABLE IF NOT EXISTS webhooks (
   previous_secret_expires_at INTEGER,
   -- Event types this webhook receives, as a JSON array (#271); an event
   -- outside the list is not enqueued for it at all.
-  events      TEXT    NOT NULL DEFAULT '["charged","charge.failing","charge.recovered"]',
+  events      TEXT    NOT NULL DEFAULT '["charged","charge.failing","charge.recovered","monthly_report"]',
   active      INTEGER NOT NULL DEFAULT 1,
   failed      INTEGER NOT NULL DEFAULT 0,
   failures    INTEGER NOT NULL DEFAULT 0,
@@ -399,7 +430,12 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   details     TEXT    NOT NULL DEFAULT '{}',
   success     INTEGER NOT NULL,
   error_msg   TEXT,
-  created_at  INTEGER NOT NULL
+  created_at  INTEGER NOT NULL,
+  actor       TEXT    NOT NULL DEFAULT 'internal',
+  resource    TEXT,
+  timestamp   INTEGER NOT NULL DEFAULT 0,
+  ip_address  TEXT,
+  result      TEXT    NOT NULL DEFAULT 'success'
 );
 CREATE INDEX IF NOT EXISTS audit_logs_action ON audit_logs(action, created_at DESC);
 CREATE INDEX IF NOT EXISTS audit_logs_created_at ON audit_logs(created_at DESC);
@@ -454,6 +490,11 @@ CREATE INDEX IF NOT EXISTS merchant_api_keys_hash ON merchant_api_keys(key_hash)
  * startups a no-op.
  */
 const ADDED_COLUMNS: ReadonlyArray<[table: string, column: string, decl: string]> = [
+  ["audit_logs", "actor", "TEXT NOT NULL DEFAULT 'internal'"],
+  ["audit_logs", "resource", "TEXT"],
+  ["audit_logs", "timestamp", "INTEGER NOT NULL DEFAULT 0"],
+  ["audit_logs", "ip_address", "TEXT"],
+  ["audit_logs", "result", "TEXT NOT NULL DEFAULT 'success'"],
   ["plans", "name", "TEXT NOT NULL DEFAULT ''"],
   ["plans", "payout_address", "TEXT NOT NULL DEFAULT ''"],
   ["mandates", "fee_bps", "INTEGER NOT NULL DEFAULT 0"],
@@ -473,7 +514,7 @@ const ADDED_COLUMNS: ReadonlyArray<[table: string, column: string, decl: string]
   ["webhook_attempts", "response_body_snippet", "TEXT"],
   ["webhook_attempts", "latency_ms", "INTEGER"],
   // Every existing webhook keeps receiving every event after the upgrade.
-  ["webhooks", "events", 'TEXT NOT NULL DEFAULT \'["charged","charge.failing","charge.recovered"]\''],
+  ["webhooks", "events", 'TEXT NOT NULL DEFAULT \'["charged","charge.failing","charge.recovered","monthly_report"]\''],
 ];
 
 /**
@@ -569,6 +610,17 @@ export function migrate(db: DatabaseSync): void {
     if (!columns.some((c) => c.name === column)) {
       db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${decl}`);
     }
+  }
+
+  // A database created before audit_logs existed has nothing to backfill;
+  // the SCHEMA run on first open creates the table with its current columns.
+  const hasAuditLogs = db
+    .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'audit_logs'")
+    .get();
+  if (hasAuditLogs) {
+    db.exec(`UPDATE audit_logs SET timestamp = created_at WHERE timestamp = 0;
+    UPDATE audit_logs SET result = CASE WHEN success != 0 THEN 'success' ELSE 'error' END
+      WHERE result = 'success' AND success = 0;`);
   }
 
   for (const [table, name, columns] of ADDED_INDEXES) {
@@ -704,20 +756,44 @@ export interface AuditLogEntry {
   details?: Record<string, unknown> | undefined;
   success: boolean;
   errorMsg?: string | undefined;
+  actor?: string | undefined;
+  resourceType?: string | undefined;
+  resourceId?: string | null | undefined;
+  ipAddress?: string | null | undefined;
+  result?: string | undefined;
+  timestamp?: number | undefined;
 }
 
 export async function logAuditEvent(db: Storage, entry: AuditLogEntry): Promise<void> {
+  const timestamp = entry.timestamp ?? Math.floor(Date.now() / 1000);
+  const resource = entry.resourceType === undefined
+    ? null
+    : JSON.stringify({ type: entry.resourceType, id: entry.resourceId ?? null });
   await db.run(`INSERT INTO audit_logs
-    (action, subject, details, success, error_msg, created_at)
-    VALUES (?, ?, ?, ?, ?, ?)`, [
+    (action, subject, details, success, error_msg, created_at, actor, resource, timestamp, ip_address, result)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
     entry.action,
     // SQLite takes NULL, not undefined, for an absent value.
     entry.subject ?? null,
     JSON.stringify(entry.details ?? {}),
     entry.success ? 1 : 0,
-    entry.errorMsg ?? null,
-    Math.floor(Date.now() / 1000),
+    entry.errorMsg === undefined ? null : redactAuditError(entry.errorMsg),
+    timestamp,
+    entry.actor ?? "internal",
+    resource,
+    timestamp,
+    entry.ipAddress ?? null,
+    entry.result ?? (entry.success ? "success" : "error"),
   ]);
+}
+
+function redactAuditError(value: string): string {
+  return value
+    .replace(/\bS[A-Z2-7]{55}\b/g, "[Redacted]")
+    .replace(
+      /\b(private[_-]?key|secret|seed|signing[_-]?key|keeper_secret|sep10_signing_key)\s*[:=]\s*(['"]?)[^\s,;}'"]+/gi,
+      "$1=[Redacted]",
+    );
 }
 
 /**

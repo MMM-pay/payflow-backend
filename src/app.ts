@@ -22,15 +22,18 @@ import { serializeApiResponses } from "./routes/serializers.ts";
 import { asReader, TokenMetadataService } from "./lib/tokens.ts";
 import { sendApiError } from "./routes/errors.ts";
 import type { HealthResponse, ServerInfoResponse, SyncResponse } from "./routes/types.ts";
-import type { RpcStatus } from "./lib/stellar.ts";
+import type { RpcLike, RpcStatus } from "./lib/stellar.ts";
 import type { WebhookDispatcher } from "./lib/webhooks.ts";
 import type { Sep10Auth } from "./routes/auth.ts";
 import { logger, requestForLog } from "./lib/logger.ts";
+import { auditWrites } from "./lib/audit.ts";
 import { queryOnly, rejectReadBody } from "./routes/validate.ts";
 import { metrics, publishBuildInfo, publishBusinessMetrics, publishIndexerMetrics } from "./lib/metrics.ts";
 import { withSpan } from "./lib/telemetry.ts";
 import { getVersionInfo } from "./lib/version.ts";
 import { deprecationForPath, deprecationHeaders } from "./lib/deprecations.ts";
+import { createNonceStore, writeNonceGuard } from "./lib/nonces.ts";
+import { responseSigningKey, signResponses } from "./lib/response-signing.ts";
 
 /**
  * ReDoc's standalone browser bundle, read once when the app module loads.
@@ -206,6 +209,7 @@ export interface NetworkRuntime {
   indexer?: IndexerStatus | undefined;
   summaryCache?: MerchantSummaryCache | undefined;
   rpc?: RpcStatus | undefined;
+  transactionRpc?: RpcLike | undefined;
   /** Delivers charge events to registered webhooks. */
   webhooks?: WebhookDispatcher | undefined;
   /** SEP-10 sign-in (`/api/auth`); absent when it is not configured. */
@@ -517,6 +521,7 @@ export function createApp(
         // Browsers hide non-safelisted response headers from scripts unless exposed.
         exposedHeaders: [
           "X-Request-Id",
+          "X-Payflow-Response-Signature",
           "RateLimit",
           "RateLimit-Policy",
           "Retry-After",
@@ -554,8 +559,16 @@ export function createApp(
     next();
   });
 
-  app.use(express.json({ limit: "64kb" }));
+  app.use((req, res, next) => {
+    const batchCancellation =
+      req.method === "POST"
+      && /^\/api(?:\/v[12])?(?:\/[^/]+)?\/plans\/\d+\/mandates\/cancel-all$/.test(req.path);
+    express.json({ limit: batchCancellation ? "8mb" : "64kb" })(req, res, next);
+  });
   app.use(rejectReadBody);
+  // Replay protection on API writes (#469): POST/PUT/PATCH/DELETE under /api
+  // must carry a fresh nonce and a timestamp within five minutes.
+  app.use(writeNonceGuard(createNonceStore(config.REDIS_URL)));
 
   // Count every completed request and record its latency. The finish event
   // fires once the response is sent, so the status code and route are final.
@@ -837,7 +850,7 @@ export function createApp(
     ...((config.ADMIN_TOKENS ?? []) as AdminToken[]),
   ];
   if (adminTokens.length > 0 && admin) {
-    app.use("/admin", buildAdminRoutes(adminTokens, admin));
+    app.use("/admin", auditWrites(asStorage(defaultRuntime.db)), buildAdminRoutes(adminTokens, admin));
   }
 
   if (config.KEEPER_ENABLED && admin?.keeperHistory) {
@@ -869,8 +882,14 @@ export function createApp(
       tokens: tokenServiceOf(rt),
       webhooks: rt.webhooks,
       auth: rt.auth,
+      transactionRpc: rt.transactionRpc,
+      subscriptionId: rt.config.subscriptionId,
+      networkPassphrase: rt.config.networkPassphrase,
     })),
   );
+  // Sensitive read responses carry an HMAC signature over their exact body
+  // bytes (#467), with a key dedicated to response signing.
+  app.use(signResponses(responseSigningKey(config.RESPONSE_SIGNING_KEY)));
   app.use(API_V1, apiRouter);
   app.use(API_V2, apiRouter);
   app.use(API_ALIAS, apiRouter);

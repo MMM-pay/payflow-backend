@@ -87,6 +87,14 @@ export const addressSchema = z.string().refine(
   "must be a Stellar address (a G... account or a C... contract)",
 );
 
+/** A token's contract address (`C...`). */
+export const contractIdSchema = z
+  .string()
+  .refine((value) => StrKey.isValidContract(value), "must be a Stellar contract address (C...)");
+
+/** The sizes a volume series can be grouped by. */
+export const granularitySchema = z.enum(["hour", "day", "week"]);
+
 /** The statuses a mandate can be in; any other value matches no mandate. */
 export const mandateStatusSchema = z.enum(["Active", "Paused", "Cancelled", "Completed"]);
 

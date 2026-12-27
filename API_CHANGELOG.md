@@ -79,6 +79,9 @@ Use `/api/v2/openapi.yaml` (also available at `/v2/openapi.yaml`) to generate
 or validate a v2 client. Review this guide and the v2 OpenAPI document when
 upgrading to later releases for any v2-specific response changes.
 
+Breaking changes in v2 are listed in
+[docs/MIGRATION_V2.md](docs/MIGRATION_V2.md).
+
 ## Since 0.2.0 (unreleased)
 
 Compiled from the `[Unreleased]` section of [CHANGELOG.md](CHANGELOG.md); the
@@ -86,6 +89,11 @@ release that ships them numbers them here.
 
 ### Added
 
+- `GET /api/merchants/:address/dau?from=&to=` — distinct subscribers with an
+  active mandate on each UTC day, as an array of `{ date, active_subscribers }`,
+  oldest first. `from` and `to` take unix seconds or ISO 8601 dates; the range
+  defaults to the last 30 days and a range over 90 days is `400
+  invalid_request` (#456).
 - `POST /api/plans/batch` — look up up to 50 plans in one request. The body is
   `{ "ids": ["1", "2"] }`; the response is `{ "plans": { "1": {...} }, "errors":
   { "999": { "code": "plan_not_found", "message": "..." } } }`. Deactivated
@@ -130,6 +138,13 @@ release that ships them numbers them here.
   "errors": { "999": { "code": "mandate_not_found", "message": "..." } } }`.
   More than 50 ids is `400` with `error.code = "too_many_ids"`; a malformed
   body or id is `400` with `error.code = "invalid_ids"`.
+- `charge_success_rate_30d` on every plan in `/api/plans` and
+  `/api/plans/:id` — `settled / (settled + failed)` of the keeper's charge
+  attempts on the plan's mandates over the last 30 days, between 0 and 1;
+  `null` when there were none.
+- `GET /api/merchants/:address/volume?token=&from=&to=&granularity=` — the
+  gross amount billed per token as an array of `{ date, token, volume }`
+  points, grouped by `hour`, `day` (the default) or `week`.
 - `events` on webhook registration — `POST /api/webhooks` accepts an optional
   `events` array (`charged`, `charge.failing`, `charge.recovered`) so a
   webhook can subscribe to specific event types instead of every one (#271).
@@ -139,8 +154,12 @@ release that ships them numbers them here.
 - `GET` and `PUT /api/merchants/:address/notification-preferences` — read or
   replace the merchant's persisted webhook event preferences. Defaults keep
   all supported notifications enabled; updates accept `charged`,
-  `charge.failing` and `charge.recovered`, and require a merchant signature or
-  a SEP-10 bearer token.
+  `charge.failing`, `charge.recovered` and `monthly_report`, and require a
+  merchant signature or a SEP-10 bearer token.
+- `POST /api/merchants/:address/reports/monthly` — queue the current UTC
+  calendar month's MRR, new subscribers, churn and top plan for subscribed
+  webhooks. Requires a merchant signature or SEP-10 bearer token; one report
+  per merchant is queued each calendar month.
 - `open` on every plan in `/api/plans` — true while the plan accepts new
   subscribers, false once it is closed (#358).
 - `410 plan_gone` for `GET /api/plans/:id` and `/stats` on a deactivated
@@ -241,6 +260,15 @@ release that ships them numbers them here.
 - `/api/stats` reports charge volume and fees; `/api/due` gained `funded`;
   `/api/merchants/:address/summary` gained `arr` and per-token totals;
   `/health` reports the active RPC endpoint and the full list.
+- `GET /api/webhooks/events` — the webhook event types, each with a JSON
+  Schema draft-07 of its delivery body (#481).
+- `GET /api/subscribers/:address/upcoming-charges` — the next three charges
+  across a subscriber's active mandates (#483).
+- `/api/stats` gained `total_active_mandates`, `total_volume_usd_30d`,
+  `total_merchants` and `indexed_through_ledger`, and its answer is now cached
+  for one minute, so existing fields can trail the projection by that long
+  (#484).
+
 
 ### Deprecated
 
