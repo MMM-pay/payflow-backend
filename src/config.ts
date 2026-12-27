@@ -517,6 +517,19 @@ const schema = z.object({
   WEBHOOK_CIRCUIT_COOLDOWN_S: z.coerce.number().int().min(1).max(604_800).default(900),
 
   /**
+   * HMAC-SHA256 key for response signatures on sensitive read endpoints
+   * (#467), sent as `X-Payflow-Response-Signature: sha256=<hex>`. Keep it
+   * separate from every webhook signing secret. Leave empty to use a fresh
+   * random per-process key, which keeps the header present but cannot be
+   * verified by clients across restarts or instances.
+   */
+  RESPONSE_SIGNING_KEY: z
+    .string()
+    .optional()
+    .transform((value) => (value === "" ? undefined : value))
+    .refine((value) => value === undefined || value.length <= 4_096, "must be at most 4096 characters"),
+
+  /**
    * SEP-10 sign-in (`GET`/`POST /api/auth`). The server account's secret seed
    * signs challenge transactions; its public key is the `SIGNING_KEY` the
    * home domain's stellar.toml publishes. Leave empty to disable sign-in.
