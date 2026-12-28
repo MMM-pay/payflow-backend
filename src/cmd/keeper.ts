@@ -5,12 +5,13 @@
  * up, in-flight charges finish and are recorded, and the database is closed
  * only after that — or after `SHUTDOWN_TIMEOUT_MS`, whichever comes first.
  */
-import { loadConfig, networkConfigs } from "../config.ts";
+import { loadConfig, loadDotEnv, networkConfigs } from "../config.ts";
 import { openStorage } from "../lib/store/index.ts";
 import { makeRpc } from "../lib/stellar.ts";
 import { Keeper, settleOnce } from "../keeper.ts";
 import { logger, maskAccount } from "../lib/logger.ts";
 
+loadDotEnv();
 const config = loadConfig();
 const network = networkConfigs(config)[0]!;
 const db = await openStorage(network);

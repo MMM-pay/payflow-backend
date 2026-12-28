@@ -18,6 +18,7 @@
     "build": "tsc -p tsconfig.json",
     "build:client": "tsc -p client/tsconfig.json",
     "start": "node dist/index.js",
+    "setup": "node --experimental-strip-types src/cmd/setup.ts",
     "dev": "node --watch --experimental-strip-types src/index.ts",
     "api": "node --experimental-strip-types src/index.ts",
     "indexer": "node --experimental-strip-types src/cmd/indexer.ts",

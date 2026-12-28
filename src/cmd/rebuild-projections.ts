@@ -4,7 +4,7 @@
  * Usage: npm run rebuild:projections
  */
 import { StrKey } from "@stellar/stellar-sdk";
-import { loadConfig, networkConfigs } from "../config.ts";
+import { loadConfig, loadDotEnv, networkConfigs } from "../config.ts";
 import { openStorage } from "../lib/store/index.ts";
 import type { Storage } from "../lib/store/types.ts";
 import { Indexer } from "../indexer.ts";
@@ -23,6 +23,7 @@ if (args.length > 0) {
   }
 }
 
+loadDotEnv();
 const config = loadConfig();
 let failed = false;
 for (const network of networkConfigs(config)) {

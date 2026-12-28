@@ -683,6 +683,23 @@ export function keeperBackoffProblem(
   return null;
 }
 
+/**
+ * Load `.env` into `process.env` when the file exists, without overriding a
+ * variable the environment already sets. The README's quick start is
+ * `cp .env.example .env && npm run dev`, so every entry point calls this
+ * before `loadConfig()`; in CI and containers there is no file and the
+ * process environment stays the only source. Returns whether a file was read.
+ */
+export function loadDotEnv(path = ".env"): boolean {
+  try {
+    process.loadEnvFile(path);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return false;
+    throw error;
+  }
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const parsed = schema.safeParse(
     env.SOROBAN_RPC_URLS === undefined

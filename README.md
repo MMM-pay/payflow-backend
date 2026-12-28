@@ -1,4 +1,4 @@
-<h1 align="center">Payflow â€” Backend</h1>
+<h1 align="center">Payflow — Backend</h1>
 
 
 <p align="center">
@@ -16,7 +16,7 @@
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-green"/>
 </p>
 
-> **Live demo:** https://mmm-pay.github.io/payflow-frontend/ Â·
+> **Live demo:** https://mmm-pay.github.io/payflow-frontend/ ·
 > **Docs:** https://mmm-pay.github.io/payflow-docs/ ·
 > **Architecture:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) ·
 > **Database schema:** [docs/DATABASE.md](docs/DATABASE.md) ·
@@ -50,7 +50,7 @@ Merchant summaries and token metadata are cached to reduce repeated projection a
 
 
 `charge` is permissionless on-chain. This keeper holds no user funds and has no
-privileged role â€” it only pays the transaction fee to trigger settlement. If it
+privileged role — it only pays the transaction fee to trigger settlement. If it
 stops running, merchants and subscribers can settle their own mandates directly.
 Nothing is lost but timeliness.
 
@@ -134,12 +134,26 @@ On multi-network deployments, the same feed is also available at
 
 ## Quick start
 
+Node 22.5 or newer. No database server, Docker or keys are needed: SQLite is
+embedded, and the defaults point at the contracts deployed on testnet.
+
 ```bash
-npm install
-cp .env.example .env      # already points at the deployed testnet contracts
-npm test                  # Tests run without external network access
+npm ci
+npm run setup             # writes .env from .env.example and generates a local WEBHOOK_ENCRYPTION_KEY
+npm run dev               # brings up the full local stack (API, indexer, keeper) on :8080
+```
+
+Then `curl localhost:8080/health` and `curl localhost:8080/api/plans`. A fresh
+index starts at the oldest ledger the public testnet RPC still serves (about a
+week back; `setup` sets `ALLOW_GAPS=true` for that reason) and catches up at
+roughly 150 ledgers a second, so plans and mandates fill in within about ten
+minutes. The keeper stays idle until you put a funded testnet key in
+`KEEPER_SECRET`. Run the frontend with `NEXT_PUBLIC_API_URL=http://localhost:8080`
+to see the indexed lists and counters.
+
+```bash
+npm test                  # tests run without external network access
 npm run test:coverage     # the same tests, with a coverage report and a threshold
-npm run dev               # brings up the full local stack (API, indexer, keeper)
 ```
 
 Index until caught up with the network, then exit (cron, backfills):
@@ -488,7 +502,7 @@ missing or underfunded the pass is skipped and logged.
 
 ### Rotating the keeper key without downtime
 
-`charge` is permissionless, so the keeper key is only a fee payer â€” but losing
+`charge` is permissionless, so the keeper key is only a fee payer — but losing
 it used to mean an outage until someone edited the config and restarted. It no
 longer does:
 
@@ -501,7 +515,7 @@ longer does:
    retired` names both public keys.
 3. Promote the standby: make it `KEEPER_SECRET`, drop `KEEPER_SECRET_NEXT`,
    and send the process `SIGHUP` (`kill -HUP <pid>`). Node re-reads `.env`,
-   the config is re-validated and the running keeper swaps its signing keys â€”
+   the config is re-validated and the running keeper swaps its signing keys —
    no restart, and the next successful pass confirms the old key can be
    retired. A leaked key can be abandoned mid-pass the same way; nothing is
    lost but a few seconds of timeliness.
@@ -1305,7 +1319,7 @@ regression the fixture exists to catch.
 Response shapes are declared once, in `src/routes/types.ts`. The route
 handlers annotate their bodies with those types, one router per resource
 lives in `src/routes/*.ts`, and the client in `src/client/index.ts`
-re-exports the same declarations â€” types are shared, not copied, so backend
+re-exports the same declarations — types are shared, not copied, so backend
 and frontend cannot drift.
 
 ```ts
