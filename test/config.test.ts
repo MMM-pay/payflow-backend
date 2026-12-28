@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { test, describe } from "node:test";
-import { readFileSync } from "node:fs";
+import { test, describe, it } from "node:test";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { parseEnv } from "node:util";
 import { Keypair, StrKey } from "@stellar/stellar-sdk";
-import { loadConfig, networkConfigs } from "../src/config.ts";
+import { loadConfig, loadDotEnv, networkConfigs } from "../src/config.ts";
 
 /** The minimum viable environment: contract ids pass the 56-char check. */
 const VALID_CONTRACT_ID = StrKey.encodeContract(Buffer.alloc(32));
@@ -709,5 +711,27 @@ describe("zod 4 url validation", () => {
       () => loadConfig({ ...BASE, OTEL_EXPORTER_OTLP_ENDPOINT: "definitely not a url" }),
       /OTEL_EXPORTER_OTLP_ENDPOINT/,
     );
+  });
+});
+
+describe("loadDotEnv", () => {
+  it("reads a .env file without overriding variables the environment already sets", () => {
+    const dir = mkdtempSync(join(tmpdir(), "payflow-dotenv-"));
+    const file = join(dir, ".env");
+    writeFileSync(file, "PAYFLOW_DOTENV_TEST_NEW=from-file\nPAYFLOW_DOTENV_TEST_SET=from-file\n");
+    process.env.PAYFLOW_DOTENV_TEST_SET = "from-env";
+    try {
+      assert.equal(loadDotEnv(file), true);
+      assert.equal(process.env.PAYFLOW_DOTENV_TEST_NEW, "from-file");
+      assert.equal(process.env.PAYFLOW_DOTENV_TEST_SET, "from-env");
+    } finally {
+      delete process.env.PAYFLOW_DOTENV_TEST_NEW;
+      delete process.env.PAYFLOW_DOTENV_TEST_SET;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("is a no-op when there is no file", () => {
+    assert.equal(loadDotEnv(join(tmpdir(), "payflow-no-such-dir", ".env")), false);
   });
 });

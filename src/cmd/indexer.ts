@@ -1,10 +1,11 @@
 /** Index every configured network until caught up, then exit. For cron and backfills. */
-import { loadConfig, networkConfigs } from "../config.ts";
+import { loadConfig, loadDotEnv, networkConfigs } from "../config.ts";
 import { openStorage } from "../lib/store/index.ts";
 import { makeRpc } from "../lib/stellar.ts";
 import { Indexer } from "../indexer.ts";
 import { logger } from "../lib/logger.ts";
 
+loadDotEnv();
 const config = loadConfig();
 let failed = false;
 

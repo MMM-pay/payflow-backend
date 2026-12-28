@@ -1,5 +1,5 @@
 import { Server } from "node:http";
-import { loadConfig, networkConfigs } from "./config.ts";
+import { loadConfig, loadDotEnv, networkConfigs } from "./config.ts";
 import { openStorage } from "./lib/store/index.ts";
 import { SqliteStorage } from "./lib/store/sqlite.ts";
 import { pruneOldEvents, pruneChargeAttempts, getPastDueMandates as getPastDueMandatesFromDb, logAuditEvent, vacuumDatabase } from "./lib/db.ts";
@@ -22,6 +22,7 @@ import { Reconciler } from "./reconcile.ts";
 import { initTelemetry, withSpan } from "./lib/telemetry.ts";
 import { IndexerLagAlert } from "./lib/indexer-lag-alert.ts";
 
+loadDotEnv();
 const config = loadConfig();
 const stopTelemetry = initTelemetry(config.OTEL_EXPORTER_OTLP_ENDPOINT);
 
