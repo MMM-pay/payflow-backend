@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import type { DatabaseSync } from "node:sqlite";
 import {
+  Address,
   BASE_FEE,
   Contract,
   Keypair,
@@ -107,14 +108,14 @@ function hostErrorCode(message: string): string | undefined {
 
 /**
  * Whether a refused simulation means the vault cannot pay the charge: the
- * vault's `InsufficientBalance` (#3004) or `AllowanceInsufficient` (#3009),
+ * vault's `InsufficientBalance` (#204) or `AllowanceInsufficient` (#209),
  * or a host message naming either. Such a mandate is skipped without being
  * submitted, so no fee is spent on a charge already known to fail (#251).
  */
 function isVaultShortfall(error: string | undefined): boolean {
   if (!error) return false;
   const code = hostErrorCode(error);
-  if (code === "Error(Contract, #3004)" || code === "Error(Contract, #3009)") return true;
+  if (code === "Error(Contract, #204)" || code === "Error(Contract, #209)") return true;
   return /insufficient ?balance|allowance ?insufficient|insufficient ?allowance/i.test(error);
 }
 
@@ -188,14 +189,16 @@ export type FailureClass = "mandate" | "permanent" | "keeper" | "infrastructure"
 
 /** Subscription contract errors that mean the mandate cannot be charged at all. */
 const PERMANENT_CONTRACT_ERRORS = new Set([
-  2003, // MandateNotFound
-  2005, // MandateNotActive
-  2009, // MaxChargesReached
-  2036, // PlanNotFound
+  303, // MandateNotFound
+  305, // MandateNotActive
+  309, // MaxChargesReached
+  336, // PlanNotFound
+  350, // MandatePastDue: the grace period has run out
 ]);
 /** Subscription contract errors that hold every mandate back alike. */
 const GLOBAL_CONTRACT_ERRORS = new Set([
-  2039, // ProtocolPaused
+  235, // Paused (the vault)
+  339, // ProtocolPaused
 ]);
 /** Transaction result codes that blame the keeper's own source account or signature. */
 const KEEPER_RESULT_CODES = new Set(["txBadAuth", "txBadAuthExtra", "txNoAccount", "txInsufficientBalance"]);
@@ -1332,13 +1335,15 @@ export class Keeper {
   private async simulateCharge(mandateId: number): Promise<{ ok: boolean; error?: string }> {
     if (typeof this.server.simulateTransaction !== "function") return { ok: true };
     try {
+      const source = simulationSource(`keeper-charge:${mandateId}`);
       const tx = new TransactionBuilder(
-        simulationSource(`keeper-charge:${mandateId}`),
+        source,
         { fee: "100", networkPassphrase: this.config.NETWORK_PASSPHRASE },
       )
         .addOperation(
           new Contract(this.config.SUBSCRIPTION_ID).call(
             "charge",
+            new Address(source.accountId()).toScVal(),
             nativeToScVal(mandateId, { type: "u64" }),
           ),
         )
@@ -1818,7 +1823,12 @@ export class Keeper {
       networkPassphrase: this.config.NETWORK_PASSPHRASE,
     })
       .addOperation(
-        contract.call("charge", nativeToScVal(mandateId, { type: "u64" })),
+        // The keeper is named so the contract can pay it the plan's tip.
+        contract.call(
+          "charge",
+          new Address(key.publicKey()).toScVal(),
+          nativeToScVal(mandateId, { type: "u64" }),
+        ),
       )
       .setTimeout(30)
       .build();

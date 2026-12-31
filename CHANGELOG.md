@@ -6,6 +6,21 @@ All notable changes to payflow-backend. The format follows
 
 ## [Unreleased]
 
+### Changed
+- **Runs against the v0.3.x contracts.** The bundled event spec, indexer and
+  keeper follow the suite deployed on testnet on 2026-12-31, and the shipped
+  configuration points at it. The keeper calls `charge(keeper, mandate_id)`, so
+  its own address earns the plan's keeper tip, and reads the per-contract error
+  codes (vault 2xx, subscription 3xx). The indexer projects plan changes,
+  mandate transfers, charge-cap changes and contract upgrades, and stores the
+  protocol fee, keeper tip and referral share together as a charge's `fee`.
+
+### Fixed
+- **Reorg detection works on testnet.** Ledger hashes were read 64 at a time,
+  tens of megabytes of metadata that ran into the RPC timeout, so none was ever
+  stored. Pages are now 10 ledgers, only missing ledgers are read, and the
+  whole window is compared only when the newest stored hash has changed.
+
 ### Added
 - **Monthly merchant summary webhook (#460).**
   `POST /api/merchants/:address/reports/monthly` queues the current UTC month's

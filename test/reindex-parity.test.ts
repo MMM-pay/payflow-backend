@@ -174,7 +174,7 @@ function seededEvents(): rpc.Api.EventResponse[] {
     { amount: 5_000_000n, balance: 10_000_000n },
     { amount: ["symbol", "i128"], balance: ["symbol", "i128"] },
   ));
-  push("upgraded", "upgrade-1", [], map(
+  push("contract_upgraded", "upgrade-1", [address(MERCHANT)], map(
     { new_wasm_hash: Buffer.from("ab".repeat(32), "hex") },
     { new_wasm_hash: ["symbol", "bytes"] },
   ));

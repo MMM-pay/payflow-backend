@@ -70,7 +70,7 @@ function mandatesOf(tx: Transaction): number[] {
   // SDK 17 exposes the decoded host function as plain fields.
   const op = tx.operations[0] as Operation.InvokeHostFunction;
   const call = (op.func as unknown as { invokeContract: { args: xdr.ScVal[] } }).invokeContract;
-  const native: unknown = scValToNative(call.args[0]!);
+  const native: unknown = scValToNative(call.args.at(-1)!);
   return Array.isArray(native) ? native.map(Number) : [Number(native)];
 }
 

@@ -647,7 +647,7 @@ describe("the shipped .env.example", () => {
     const config = loadConfig(parseEnv(contents));
     assert.equal(
       config.PLAN_REGISTRY_ID,
-      "CDQ5EJTVXXX2CBMHWP3BGGUDHSK6D4I25IF5XXH3QGL2TNTBMJUOFKDB",
+      "CAWYEDOVCMOGCATG4GQ6DLDZBDDMEU5IM56UOCU4N4VGLGJVKFH5CWEF",
     );
     assert.equal(config.KEEPER_ENABLED, false);
     assert.equal(config.OTEL_EXPORTER_OTLP_ENDPOINT, undefined);

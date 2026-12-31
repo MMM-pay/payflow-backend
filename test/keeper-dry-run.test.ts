@@ -154,7 +154,7 @@ describe("keeper dry-run report (#250)", () => {
     seed(db);
     const keeper = new Keeper(
       db,
-      simulationRpc({ balance: 1_000n, charge: "HostError: Error(Contract, #3004)" }),
+      simulationRpc({ balance: 1_000n, charge: "HostError: Error(Contract, #204)" }),
       config(),
     );
 
@@ -162,7 +162,7 @@ describe("keeper dry-run report (#250)", () => {
 
     const row = report.due[0]!;
     assert.equal(row.outcome, "would_fail");
-    assert.match(row.error ?? "", /3004/);
+    assert.match(row.error ?? "", /204/);
     assert.equal(report.chargeable, 1, "the pass would try it for real");
     db.close();
   });
@@ -194,7 +194,7 @@ describe("keeper simulation short skips (#251)", () => {
       // The vault view cannot answer, so the charge simulation decides.
       simulationRpc({
         balance: null,
-        charge: "HostError: Error(Contract, #3009)",
+        charge: "HostError: Error(Contract, #209)",
         submitted,
         simulated,
       }),
@@ -211,7 +211,7 @@ describe("keeper simulation short skips (#251)", () => {
         mandateId: 1,
         required: "1000",
         reason: "simulation",
-        error: "HostError: Error(Contract, #3009)",
+        error: "HostError: Error(Contract, #209)",
       },
     ]);
     const attempt = db
@@ -238,7 +238,7 @@ describe("keeper simulation short skips (#251)", () => {
       db,
       simulationRpc({
         balance: null,
-        charge: "HostError: Error(Contract, #2005)",
+        charge: "HostError: Error(Contract, #305)",
         submitted,
       }),
       config(),

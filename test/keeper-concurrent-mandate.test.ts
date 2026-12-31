@@ -54,7 +54,7 @@ function insertDue(db: ReturnType<typeof openDatabase>, id: number, nextCharge: 
 function extractMandateIds(tx: Transaction): number[] {
   const op = tx.operations[0] as Operation.InvokeHostFunction;
   const call = (op.func as unknown as { invokeContract: { args: xdr.ScVal[] } }).invokeContract;
-  const native = scValToNative(call.args[0]!);
+  const native = scValToNative(call.args.at(-1)!);
   return Array.isArray(native) ? native.map(Number) : [Number(native)];
 }
 
