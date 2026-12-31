@@ -3,8 +3,7 @@
  *
  * The RPC layer hands the indexer a `DecodedEvent`: a name, an untyped list of
  * topics and an untyped bag of data. This module gives every event the
- * contract spec (`event_spec.json`) covers, plus the admin `upgraded` event, its
- * own interface, and joins them into one discriminated union keyed on `name`.
+ * contract spec (`event_spec.json`) covers its own interface, and joins them into one discriminated union keyed on `name`.
  * A handler that takes one of these interfaces reads named, typed fields, and a
  * `switch` over the union is checked for exhaustiveness by the compiler, so a
  * new event type cannot be added to the union without a handler for it.
@@ -32,7 +31,14 @@ export interface TypedEvent<N extends string, T extends readonly unknown[], D>
 export type PlanCreatedEvent = TypedEvent<
   "plan_created",
   [merchant: string, planId: Numeric],
-  { token: string; amount: Numeric; period: Numeric; name?: string }
+  {
+    /** v0.2.0 plans have one token; v0.3.0 plans list the ones they accept. */
+    token?: string;
+    accepted_tokens?: string[];
+    amount: Numeric;
+    period: Numeric;
+    name?: string;
+  }
 >;
 export type PlanStatusChangedEvent = TypedEvent<
   "plan_status_changed",
@@ -59,7 +65,17 @@ export type SubscribedEvent = TypedEvent<
 export type ChargedEvent = TypedEvent<
   "charged",
   [mandateId: Numeric, subscriber: string, merchant: string],
-  { amount: Numeric; fee: Numeric; charges_made: Numeric; next_charge: Numeric }
+  {
+    /** What the merchant received. */
+    amount: Numeric;
+    /** The protocol's share. */
+    fee: Numeric;
+    /** The keeper's and the referrer's shares (v0.3.0). */
+    tip?: Numeric;
+    referral?: Numeric;
+    charges_made: Numeric;
+    next_charge: Numeric;
+  }
 >;
 export type CancelledEvent = TypedEvent<
   "cancelled",
@@ -95,11 +111,33 @@ export type VaultEvent<N extends "deposit" | "withdraw" | "debit"> = TypedEvent<
 export type DepositEvent = VaultEvent<"deposit">;
 export type WithdrawEvent = VaultEvent<"withdraw">;
 export type DebitEvent = VaultEvent<"debit">;
-/** Emitted by a contract's admin-gated upgrade; not part of `event_spec.json`. */
-export type UpgradedEvent = TypedEvent<
+/** A mandate moved onto another plan of the same merchant. */
+export type PlanChangedEvent = TypedEvent<
   "upgraded",
-  readonly unknown[],
-  { new_wasm_hash?: Uint8Array | string }
+  [mandateId: Numeric, subscriber: string, merchant: string],
+  { new_plan_id: Numeric; new_amount: Numeric; period: Numeric; next_charge: Numeric }
+>;
+export type MandateTransferredEvent = TypedEvent<
+  "mandate_transferred",
+  [mandateId: Numeric, oldSubscriber: string],
+  { new_subscriber: string }
+>;
+export type MaxChargesChangedEvent = TypedEvent<
+  "max_charges_changed",
+  [mandateId: Numeric, subscriber: string],
+  { max_charges: Numeric }
+>;
+/** A scheduled protocol fee change took effect. */
+export type FeeActivatedEvent = TypedEvent<
+  "fee_activated",
+  [],
+  { old_fee_bps: Numeric; new_fee_bps: Numeric }
+>;
+/** Emitted by a contract's admin-gated code upgrade. */
+export type ContractUpgradedEvent = TypedEvent<
+  "contract_upgraded",
+  [admin: string],
+  { new_wasm_hash: Uint8Array | string }
 >;
 
 /** Every event the indexer knows how to project. */
@@ -117,7 +155,11 @@ export type KnownEvent =
   | DepositEvent
   | WithdrawEvent
   | DebitEvent
-  | UpgradedEvent;
+  | PlanChangedEvent
+  | MandateTransferredEvent
+  | MaxChargesChangedEvent
+  | FeeActivatedEvent
+  | ContractUpgradedEvent;
 
 /** The names in `KnownEvent`. */
 export type KnownEventName = KnownEvent["name"];
@@ -138,6 +180,10 @@ const KNOWN_NAMES: Record<KnownEventName, true> = {
   withdraw: true,
   debit: true,
   upgraded: true,
+  mandate_transferred: true,
+  max_charges_changed: true,
+  fee_activated: true,
+  contract_upgraded: true,
 };
 
 /** Is `name` one of the events the indexer projects? */

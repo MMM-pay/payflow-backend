@@ -113,7 +113,7 @@ describe("contract upgrades", () => {
     const ix = new Indexer(db, {} as never, {} as never);
     const hash = Buffer.alloc(32, 0xab);
     const event = (ledger: number, tx: string, h: Buffer): DecodedEvent =>
-      ({ name: "upgraded", contractId: C, ledger, txHash: tx, topics: [], data: { new_wasm_hash: h }, closeTime: 1_800_000_000 }) as unknown as DecodedEvent;
+      ({ name: "contract_upgraded", contractId: C, ledger, txHash: tx, topics: [C], data: { new_wasm_hash: h }, closeTime: 1_800_000_000 }) as unknown as DecodedEvent;
     assert.equal(await ix.apply(event(10, "tx-a", Buffer.alloc(32, 0x01))), "applied");
     assert.equal(await ix.apply(event(20, "tx-b", hash)), "applied");
     await ix.apply(event(20, "tx-b", hash)); // replay is a no-op

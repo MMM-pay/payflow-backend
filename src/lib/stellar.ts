@@ -339,7 +339,9 @@ export type SpecFieldType =
   | "u32"
   | "u64"
   | "i128"
-  | "timepoint";
+  | "timepoint"
+  | "address[]"
+  | "bytes32";
 
 export interface SpecField {
   name: string;
@@ -372,6 +374,10 @@ function valueMatchesType(value: unknown, type: SpecFieldType): boolean {
       return typeof value === "string";
     case "boolean":
       return typeof value === "boolean";
+    case "address[]":
+      return Array.isArray(value) && value.every((item) => typeof item === "string");
+    case "bytes32":
+      return value instanceof Uint8Array ? value.length === 32 : typeof value === "string";
     case "u32":
     case "u64":
     case "i128":
@@ -404,6 +410,8 @@ function checkFields(kind: "topic" | "data", fields: SpecField[], read: (field: 
       }
       return;
     }
+    // An absent `Option` decodes to null (or undefined), not to a missing key.
+    if (field.optional && (slot.value === null || slot.value === undefined)) return;
     if (!valueMatchesType(slot.value, field.type)) {
       const shown =
         slot.value === null
@@ -452,6 +460,10 @@ export function specProblems(e: DecodedEvent): string[] | null {
       field.name in e.data ? { present: true, value: e.data[field.name] } : { present: false },
     ),
   );
+  // Each contract version names the token its own way, so both are optional.
+  if (e.name === "plan_created" && !("token" in e.data) && !("accepted_tokens" in e.data)) {
+    problems.push("data field 'token' or 'accepted_tokens' is missing");
+  }
   return problems;
 }
 

@@ -26,11 +26,6 @@ describe("typed event union", () => {
     }
   });
 
-  test("the admin upgraded event is known although the spec does not cover it", () => {
-    assert.equal(EVENT_SPECS.has("upgraded"), false);
-    assert.equal(isKnownEventName("upgraded"), true);
-  });
-
   test("names outside the union are not known, including Object.prototype keys", () => {
     for (const name of ["some_future_event", "", "toString", "__proto__", "constructor"]) {
       assert.equal(isKnownEventName(name), false, name);
@@ -74,6 +69,10 @@ describe("typed event union", () => {
       "withdraw",
       "debit",
       "upgraded",
+      "mandate_transferred",
+      "max_charges_changed",
+      "fee_activated",
+      "contract_upgraded",
     ];
     for (const name of names) assert.ok(isKnownEventName(name), name);
   });
@@ -106,12 +105,12 @@ describe("indexer catch-all for unknown events", () => {
     db.close();
   });
 
-  test("an upgraded event without a hash is skipped as unknown", async () => {
+  test("a contract upgrade without a hash is reported, not recorded", async () => {
     const db = openDatabase(":memory:");
     const ix = new Indexer(db, {} as never, {} as never);
-    assert.equal(await ix.apply(event("upgraded", [], {})), "unknown");
+    assert.equal(await ix.apply(event("contract_upgraded", [MERCHANT], {})), "mismatched");
     assert.equal(
-      await ix.apply(event("upgraded", [], { new_wasm_hash: "abcd" })),
+      await ix.apply(event("contract_upgraded", [MERCHANT], { new_wasm_hash: "abcd" })),
       "applied",
     );
     db.close();

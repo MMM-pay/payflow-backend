@@ -248,6 +248,32 @@ describe("indexer ledger reorganisations (#236)", () => {
     assert.equal(ix.status.reorgs, 1);
   });
 
+  test("reads small pages and only the ledgers it has not stored yet", async () => {
+    // A page carries each ledger's full metadata, so a 64-ledger page runs into
+    // the RPC timeout on testnet and reorg detection never gets a hash.
+    const db = openDatabase(":memory:");
+    const chain = chainFixture({ latest: 50, withLedgers: true });
+    const server = fakeRpc(chain);
+    const getLedgers = server.getLedgers!.bind(server);
+    let requested: number[] = [];
+    server.getLedgers = (async (req: Record<string, unknown>) => {
+      requested.push((req.pagination as { limit: number }).limit);
+      return getLedgers(req as never);
+    }) as never;
+    const ix = new Indexer(db, server, net());
+
+    await ix.tick();
+    assert.ok(requested.length > 1 && Math.max(...requested) <= 10, String(requested));
+
+    requested = [];
+    chain.latest = 53;
+    await ix.tick();
+    const total = requested.reduce((sum, limit) => sum + limit, 0);
+    assert.ok(total <= 5, `read ${total} ledgers for 3 new ones`);
+    const { n } = db.prepare("SELECT COUNT(*) AS n FROM ledger_hashes").get() as { n: number };
+    assert.ok(n >= 52, `${n} hashes stored`);
+  });
+
   test("a saved cursor and hash rows survive a restart", async () => {
     const db = openDatabase(":memory:");
     const chain = chainFixture({ latest: 6, withLedgers: true });

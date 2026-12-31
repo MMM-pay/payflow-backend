@@ -35,6 +35,10 @@ import {
   type DebitEvent,
   type DepositEvent,
   type FeeChangedEvent,
+  type FeeActivatedEvent,
+  type MandateTransferredEvent,
+  type MaxChargesChangedEvent,
+  type PlanChangedEvent,
   type MandateCompletedEvent,
   type MandateEndedEvent,
   type PauseChangedEvent,
@@ -137,8 +141,12 @@ const LEDGER_WINDOW_MAX = 8_000;
  * the RPC cannot provide the old chain's hashes for an exact fork point.
  */
 export const REORG_WINDOW_LEDGERS = 64;
-/** Ledgers requested per `getLedgers` page when tracking hashes. */
-const LEDGER_HASH_PAGE = 200;
+/**
+ * Ledgers requested per `getLedgers` page when tracking hashes. The answer
+ * carries each ledger's full metadata (hundreds of kilobytes on testnet), so a
+ * larger page runs into the RPC timeout and no hash is ever stored.
+ */
+const LEDGER_HASH_PAGE = 10;
 /** Ledgers per batch when `INDEXER_BATCH_SIZE` is not set. */
 const DEFAULT_BATCH_SIZE = LEDGER_WINDOW_MAX;
 const PAGE_LIMIT = 200;
@@ -266,6 +274,17 @@ function storedEvent(row: StoredEventRow): rpc.Api.EventResponse {
     value: xdr.ScVal.fromXDR(row.data, "base64"),
     ledgerClosedAt: row.close_time === null ? undefined : new Date(row.close_time * 1000).toISOString(),
   } as unknown as rpc.Api.EventResponse;
+}
+
+/**
+ * Everything taken out of a charge before the merchant's share: the protocol
+ * fee plus any keeper tip and referral share. Stored as the charge's `fee`, so
+ * `amount + fee` stays what the subscriber paid.
+ */
+function deductions(e: ChargedEvent): string {
+  return String(
+    BigInt(big(e.data.fee)) + BigInt(big(e.data.tip ?? 0)) + BigInt(big(e.data.referral ?? 0)),
+  );
 }
 
 /** The plan or mandate an event belongs to, or null for any other event. */
@@ -805,8 +824,17 @@ export class Indexer {
     if (!this.server.getLedgers || cursor <= 1) return;
     try {
       const oldest = await this.knownOldestLedger();
-      const end = cursor;
-      const start = Math.max(oldest, end - REORG_WINDOW_LEDGERS);
+      // Ledgers already stored were checked by `detectReorg` in this pass, so
+      // only the ones missing from the window are read.
+      const stored = new Set(
+        (
+          await this.db.all<{ ledger: number | string }>("SELECT ledger FROM ledger_hashes")
+        ).map((row) => Number(row.ledger)),
+      );
+      let start = Math.max(oldest, cursor - REORG_WINDOW_LEDGERS);
+      let end = cursor;
+      while (start < end && stored.has(start)) start += 1;
+      while (end > start && stored.has(end - 1)) end -= 1;
       if (start >= end) return;
       const hashes = await this.fetchLedgerHashes(start, end);
       if (hashes.size === 0) return;
@@ -815,7 +843,7 @@ export class Indexer {
           await this.saveLedgerHash(ledger, hash, storage);
         }
         await storage.run("DELETE FROM ledger_hashes WHERE ledger < ?", [
-          end - REORG_WINDOW_LEDGERS,
+          cursor - REORG_WINDOW_LEDGERS,
         ]);
       });
     } catch (err) {
@@ -855,6 +883,13 @@ export class Indexer {
       const end = Math.min(latest, last) + 1;
       if (start < end && end > oldest) {
         try {
+          // Every ledger hash commits to the one before it, so when the newest
+          // stored hash is still on the chain, so are all the older ones. The
+          // whole window is read only when it is not.
+          if (end === last + 1) {
+            const tip = await this.fetchLedgerHashes(last, end);
+            if (tip.get(last) === stored[stored.length - 1]!.hash) return null;
+          }
           const fetched = await this.fetchLedgerHashes(start, end);
           for (const [ledger, hash] of fetched) chain.set(ledger, hash);
         } catch (err) {
@@ -1862,6 +1897,7 @@ export class Indexer {
         await this.recordTimeline(event, storage);
         return "applied";
       case "fee_changed":
+      case "fee_activated":
         await this.onFeeChanged(event, storage);
         return "applied";
       case "deposit":
@@ -1869,12 +1905,19 @@ export class Indexer {
       case "debit":
         await this.onVaultEvent(event, storage);
         return "applied";
-      case "upgraded": {
+      case "upgraded":
+        await this.onPlanChanged(event, storage);
+        return "applied";
+      case "mandate_transferred":
+        await this.updateMandate(event, { subscriber: str(event.data.new_subscriber) }, storage);
+        return "applied";
+      case "max_charges_changed":
+        await this.updateMandate(event, { max_charges: num(event.data.max_charges) }, storage);
+        return "applied";
+      case "contract_upgraded": {
         // Emitted by a contract's admin-gated upgrade with the new wasm hash.
         const raw = event.data.new_wasm_hash;
-        const hash =
-          raw instanceof Uint8Array ? Buffer.from(raw).toString("hex") : typeof raw === "string" ? raw : "";
-        if (!hash) return "unknown";
+        const hash = typeof raw === "string" ? raw : Buffer.from(raw).toString("hex");
         await this.recordContractUpgrade(event.contractId, event.txHash, event.ledger, event.closeTime ?? null, hash, storage);
         return "applied";
       }
@@ -1908,7 +1951,7 @@ export class Indexer {
         num(planId),
         str(merchant),
         str(e.data.name),
-        str(e.data.token),
+        str(e.data.token ?? e.data.accepted_tokens?.[0]),
         big(e.data.amount),
         num(e.data.period),
         e.ledger,
@@ -1928,7 +1971,7 @@ export class Indexer {
       details.paused = e.data.paused === true;
     } else if (e.name === "charged") {
       details.amount = big(e.data.amount);
-      details.fee = big(e.data.fee);
+      details.fee = deductions(e);
       details.chargesMade = String(e.data.charges_made);
     }
     const erased = await storage.get<{ erased_at: number | null }>(
@@ -2092,6 +2135,43 @@ export class Indexer {
     return closeTime * 1000;
   }
 
+  /** The mandate now follows another plan: its price, period and seat move. */
+  private async onPlanChanged(e: PlanChangedEvent, storage: Storage): Promise<void> {
+    await this.merchantCache.invalidate(str(e.topics[2]));
+    await this.updateMandate(
+      e,
+      {
+        plan_id: num(e.data.new_plan_id),
+        amount: big(e.data.new_amount),
+        period: num(e.data.period),
+        next_charge: num(e.data.next_charge),
+      },
+      storage,
+    );
+  }
+
+  /** Change some of a mandate's terms and keep the plan's subscriber count right. */
+  private async updateMandate(
+    e: PlanChangedEvent | MandateTransferredEvent | MaxChargesChangedEvent,
+    changes: Partial<
+      Record<"subscriber" | "plan_id" | "amount" | "period" | "next_charge" | "max_charges", string | number>
+    >,
+    storage: Storage,
+  ): Promise<void> {
+    const id = num(e.topics[0]);
+    const read = () =>
+      storage.get<ActivePlanSubscriber>("SELECT plan_id, subscriber, status FROM mandates WHERE id = ?", [id]);
+    const previous = await read();
+    if (!previous) return;
+    const columns = Object.keys(changes);
+    await storage.run(
+      `UPDATE mandates SET ${columns.map((column) => `${column} = ?`).join(", ")} WHERE id = ?`,
+      [...Object.values(changes), id],
+    );
+    const row = await read();
+    if (row) await updateActivePlanSubscriber(storage, previous, row);
+  }
+
   private async onCharged(e: ChargedEvent, storage: Storage): Promise<void> {
     const [mandateId, subscriber, merchant] = e.topics;
     const id = num(mandateId);
@@ -2110,7 +2190,7 @@ export class Indexer {
         str(subscriber),
         str(merchant),
         big(e.data.amount),
-        big(e.data.fee),
+        deductions(e),
         num(e.data.charges_made),
         num(e.data.next_charge),
         e.ledger,
@@ -2271,7 +2351,7 @@ export class Indexer {
     }
   }
 
-  private async onFeeChanged(e: FeeChangedEvent, storage: Storage): Promise<void> {
+  private async onFeeChanged(e: FeeChangedEvent | FeeActivatedEvent, storage: Storage): Promise<void> {
     await storage.run(
       `INSERT INTO fee_history (tx_hash, old_fee_bps, new_fee_bps, ledger)
          VALUES (?, ?, ?, ?) ON CONFLICT (tx_hash) DO NOTHING`,

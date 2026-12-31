@@ -1,15 +1,17 @@
 {
   "$comment": [
     "Committed contract event spec for the Payflow protocol on Stellar.",
-    "Mirrors the Soroban contract spec of the v0.2.0 testnet deployment",
+    "Mirrors the Soroban contract spec of the v0.3.0 testnet deployment",
     "(payflow-contract): one entry per #[contractevent] struct, topics after",
     "the event-name symbol in declaration order, then the non-topic data",
     "fields. The indexer validates every decoded event against this spec",
     "before projecting it: a renamed or retyped contract field is reported and",
     "counted, never silently stored as zero. Update this file together with",
-    "the contracts, and deploy the indexer before the new contract build."
+    "the contracts, and deploy the indexer before the new contract build.",
+    "Fields added since v0.2.0 are optional, so events of either version pass.",
+    "plan_created carries `token` in v0.2.0 and `accepted_tokens` in v0.3.0."
   ],
-  "version": "v0.2.0",
+  "version": "v0.3.0",
   "types": {
     "address": "G.../C... strkey",
     "string": "utf8 string",
@@ -17,7 +19,9 @@
     "u32": "unsigned 32-bit integer",
     "u64": "unsigned 64-bit integer",
     "i128": "signed 128-bit integer (money: keep as string/bigint)",
-    "timepoint": "u64 ledger timestamp"
+    "timepoint": "u64 ledger timestamp",
+    "address[]": "list of G.../C... strkeys",
+    "bytes32": "32 bytes, or their hex string"
   },
   "events": [
     {
@@ -28,10 +32,22 @@
         { "name": "id", "type": "u64" }
       ],
       "data": [
-        { "name": "token", "type": "address" },
+        { "name": "token", "type": "address", "optional": true },
         { "name": "amount", "type": "i128" },
         { "name": "period", "type": "u64" },
-        { "name": "name", "type": "string", "optional": true }
+        { "name": "name", "type": "string", "optional": true },
+        { "name": "accepted_tokens", "type": "address[]", "optional": true },
+        { "name": "description", "type": "string", "optional": true },
+        { "name": "keeper_bps", "type": "u32", "optional": true },
+        { "name": "category", "type": "string", "optional": true },
+        { "name": "terms_uri", "type": "string", "optional": true },
+        { "name": "available_until", "type": "u64", "optional": true },
+        { "name": "referral_bps", "type": "u32", "optional": true },
+        { "name": "payout", "type": "address", "optional": true },
+        { "name": "max_subscribers", "type": "u32", "optional": true },
+        { "name": "retry_window_ledgers", "type": "u32", "optional": true },
+        { "name": "trial_period_secs", "type": "u64", "optional": true },
+        { "name": "setup_fee", "type": "i128", "optional": true }
       ]
     },
     {
@@ -41,12 +57,16 @@
         { "name": "merchant", "type": "address" },
         { "name": "id", "type": "u64" }
       ],
-      "data": [{ "name": "active", "type": "boolean" }]
+      "data": [
+        { "name": "active", "type": "boolean" }
+      ]
     },
     {
       "name": "profile_updated",
       "contract": "plan_registry",
-      "topics": [{ "name": "merchant", "type": "address" }],
+      "topics": [
+        { "name": "merchant", "type": "address" }
+      ],
       "data": [
         { "name": "name", "type": "string" },
         { "name": "url", "type": "string" }
@@ -66,7 +86,15 @@
         { "name": "period", "type": "u64" },
         { "name": "next_charge", "type": "timepoint" },
         { "name": "max_charges", "type": "u32", "optional": true },
-        { "name": "fee_bps", "type": "u32", "optional": true }
+        { "name": "fee_bps", "type": "u32", "optional": true },
+        { "name": "max_total", "type": "i128", "optional": true },
+        { "name": "keeper_bps", "type": "u32", "optional": true },
+        { "name": "referrer", "type": "address", "optional": true },
+        { "name": "referral_bps", "type": "u32", "optional": true },
+        { "name": "minimum_commitment", "type": "u32", "optional": true },
+        { "name": "start_ledger", "type": "u32", "optional": true },
+        { "name": "trial_period_secs", "type": "u64", "optional": true },
+        { "name": "setup_fee", "type": "i128", "optional": true }
       ]
     },
     {
@@ -81,7 +109,12 @@
         { "name": "amount", "type": "i128" },
         { "name": "fee", "type": "i128" },
         { "name": "charges_made", "type": "u32" },
-        { "name": "next_charge", "type": "timepoint" }
+        { "name": "next_charge", "type": "timepoint" },
+        { "name": "token", "type": "address", "optional": true },
+        { "name": "tip", "type": "i128", "optional": true },
+        { "name": "keeper", "type": "address", "optional": true },
+        { "name": "referral", "type": "i128", "optional": true },
+        { "name": "referrer", "type": "address", "optional": true }
       ]
     },
     {
@@ -91,7 +124,10 @@
         { "name": "id", "type": "u64" },
         { "name": "subscriber", "type": "address" }
       ],
-      "data": [{ "name": "charges_made", "type": "u32", "optional": true }]
+      "data": [
+        { "name": "charges_made", "type": "u32", "optional": true },
+        { "name": "reason", "type": "u32", "optional": true }
+      ]
     },
     {
       "name": "mandate_ended",
@@ -112,7 +148,9 @@
         { "name": "id", "type": "u64" },
         { "name": "subscriber", "type": "address", "optional": true }
       ],
-      "data": [{ "name": "charges_made", "type": "u32", "optional": true }]
+      "data": [
+        { "name": "charges_made", "type": "u32", "optional": true }
+      ]
     },
     {
       "name": "pause_changed",
@@ -121,12 +159,16 @@
         { "name": "id", "type": "u64" },
         { "name": "subscriber", "type": "address" }
       ],
-      "data": [{ "name": "paused", "type": "boolean" }]
+      "data": [
+        { "name": "paused", "type": "boolean" }
+      ]
     },
     {
       "name": "fee_changed",
       "contract": "subscription",
-      "topics": [{ "name": "admin", "type": "address" }],
+      "topics": [
+        { "name": "admin", "type": "address" }
+      ],
       "data": [
         { "name": "old_fee_bps", "type": "u32" },
         { "name": "new_fee_bps", "type": "u32" }
@@ -169,6 +211,66 @@
       "data": [
         { "name": "amount", "type": "i128" },
         { "name": "balance", "type": "i128" }
+      ]
+    },
+    {
+      "name": "upgraded",
+      "contract": "subscription",
+      "topics": [
+        { "name": "id", "type": "u64" },
+        { "name": "subscriber", "type": "address" },
+        { "name": "merchant", "type": "address" }
+      ],
+      "data": [
+        { "name": "old_plan_id", "type": "u64" },
+        { "name": "new_plan_id", "type": "u64" },
+        { "name": "old_amount", "type": "i128" },
+        { "name": "new_amount", "type": "i128" },
+        { "name": "charged", "type": "i128" },
+        { "name": "period", "type": "u64" },
+        { "name": "next_charge", "type": "u64" }
+      ]
+    },
+    {
+      "name": "mandate_transferred",
+      "contract": "subscription",
+      "topics": [
+        { "name": "id", "type": "u64" },
+        { "name": "old_subscriber", "type": "address" }
+      ],
+      "data": [
+        { "name": "new_subscriber", "type": "address" }
+      ]
+    },
+    {
+      "name": "max_charges_changed",
+      "contract": "subscription",
+      "topics": [
+        { "name": "id", "type": "u64" },
+        { "name": "subscriber", "type": "address" }
+      ],
+      "data": [
+        { "name": "max_charges", "type": "u32" }
+      ]
+    },
+    {
+      "name": "fee_activated",
+      "contract": "subscription",
+      "topics": [],
+      "data": [
+        { "name": "old_fee_bps", "type": "u32" },
+        { "name": "new_fee_bps", "type": "u32" },
+        { "name": "effective_at", "type": "u64" }
+      ]
+    },
+    {
+      "name": "contract_upgraded",
+      "contract": "all",
+      "topics": [
+        { "name": "admin", "type": "address" }
+      ],
+      "data": [
+        { "name": "new_wasm_hash", "type": "bytes32" }
       ]
     }
   ]

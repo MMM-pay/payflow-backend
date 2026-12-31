@@ -723,11 +723,11 @@ describe("keeper due-mandate ordering", () => {
     const server = {
       ...fakeRpc(new Set([keyA.publicKey()])),
       prepareTransaction: async (tx: Transaction) => {
-        // The charge call is operations[0].func.invokeContract.args[0].
+        // The charge call is operations[0].func.invokeContract.args[1].
         const { func } = tx.operations[0] as unknown as {
           func: { invokeContract: { args: Parameters<typeof scValToNative>[0][] } };
         };
-        const mandateId = Number(scValToNative(func.invokeContract.args[0]!));
+        const mandateId = Number(scValToNative(func.invokeContract.args.at(-1)!));
         if (mandateId === 1) throw new Error("Simulation failed: InsufficientFunds");
         return tx;
       },
@@ -1262,7 +1262,7 @@ describe("keeper dry run", () => {
         const { func } = tx.operations[0] as unknown as {
           func: { invokeContract: { args: Parameters<typeof scValToNative>[0][] } };
         };
-        const mandateId = Number(scValToNative(func.invokeContract.args[0]!));
+        const mandateId = Number(scValToNative(func.invokeContract.args.at(-1)!));
         if (mandateId === 2) throw new Error("Simulation failed: InsufficientBalance");
         return tx;
       },
@@ -2160,7 +2160,7 @@ describe("keeper per-mandate backoff (#248)", () => {
   });
 
   test("a permanent contract refusal waits the maximum at once", async () => {
-    for (const code of [2003, 2005, 2009, 2036]) {
+    for (const code of [303, 305, 309, 336, 350]) {
       const db = dueDb(1);
       const keeper = new Keeper(db, scriptedRpc({ outcome: `contract:${code}` }), backoffConfig());
       await keeper.tick(START);
@@ -2174,8 +2174,8 @@ describe("keeper per-mandate backoff (#248)", () => {
   });
 
   test("a vault refusal surfaced by the simulation grows like a shortfall", async () => {
-    // 3004 InsufficientBalance and 3009 AllowanceInsufficient, from the vault.
-    for (const code of [3004, 3009]) {
+    // 204 InsufficientBalance and 209 AllowanceInsufficient, from the vault.
+    for (const code of [204, 209]) {
       const db = dueDb(1);
       const keeper = new Keeper(db, scriptedRpc({ outcome: `contract:${code}` }), backoffConfig());
       await keeper.tick(START);
@@ -2239,14 +2239,14 @@ describe("keeper per-mandate backoff (#248)", () => {
   test("failures are classified by who is at fault", () => {
     const cases: [string | null, string | null, string][] = [
       ["INSUFFICIENT_BALANCE", null, "mandate"],
-      ["Error(Contract, #3004)", "HostError: Error(Contract, #3004)", "mandate"],
+      ["Error(Contract, #204)", "HostError: Error(Contract, #204)", "mandate"],
       ["Error(Contract, #3)", null, "mandate"],
       ["CHARGE_MANY_SKIPPED", null, "mandate"],
       ["FAILED", "FAILED", "mandate"],
       ["SUBMIT_FAILED", "Simulation failed: InsufficientBalance", "mandate"],
-      ["Error(Contract, #2005)", null, "permanent"],
-      ["Error(Contract, #2003)", null, "permanent"],
-      ["Error(Contract, #2039)", null, "infrastructure"],
+      ["Error(Contract, #305)", null, "permanent"],
+      ["Error(Contract, #303)", null, "permanent"],
+      ["Error(Contract, #339)", null, "infrastructure"],
       ["Error(Auth, InvalidAction)", null, "keeper"],
       ["txBadAuth", null, "keeper"],
       ["txInsufficientBalance", null, "keeper"],
